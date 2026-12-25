@@ -34,6 +34,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 
+mod agent;
+pub mod ssh_config;
+
+pub use ssh_config::{ImportedSshHop, SshConfigError, SshConfigImportResult};
+
 /// SSH 隧道空闲超时（russh 心跳与断连判定的兜底）。
 /// 注意：russh 在收到任意数据 / 发送 keepalive 时都会重置该计时器，
 /// 所以活跃会话不会被它误杀，仅用于彻底空闲的兜底回收。
@@ -77,6 +82,8 @@ pub enum SshAuth {
         path: String,
         passphrase: Option<String>,
     },
+    /// 使用本机 SSH Agent 公钥签名握手（Unix 读 SSH_AUTH_SOCK；Windows 走 named pipe / Pageant）
+    Agent,
 }
 
 /// SSH keepalive 运行参数。
@@ -148,6 +155,9 @@ pub enum SshTunnelError {
     /// 配置里 auth_type 字段不是合法值
     #[error("error.ssh.invalid_auth_type (hop {hop_index})")]
     InvalidAuthType { hop_index: usize },
+    /// 本机 SSH Agent 不可用（未设置 SSH_AUTH_SOCK 或 socket 连接失败）
+    #[error("error.ssh.agent_unavailable (hop {hop_index})")]
+    AgentUnavailable { hop_index: usize },
     /// 已信任 host 的公钥指纹被改 —— 硬拒绝，不允许 UI 忽略
     #[error("error.ssh.host_key_mismatch (hop {hop_index}): {host}:{port}")]
     HostKeyMismatch {
@@ -181,6 +191,7 @@ impl SshTunnelError {
             Self::ChannelOpenFailed { .. } => "error.ssh.channel_open_failed",
             Self::LocalListenFailed => "error.ssh.local_listen_failed",
             Self::InvalidAuthType { .. } => "error.ssh.invalid_auth_type",
+            Self::AgentUnavailable { .. } => "error.ssh.agent_unavailable",
             Self::HostKeyMismatch { .. } => "error.ssh.host_key_mismatch",
             Self::HostKeyRejected { .. } => "error.ssh.host_key_rejected",
             Self::TunnelLost { .. } => "error.ssh.tunnel_lost",
@@ -199,6 +210,7 @@ impl SshTunnelError {
             | Self::KeyNotFound { hop_index }
             | Self::ChannelOpenFailed { hop_index, .. }
             | Self::InvalidAuthType { hop_index }
+            | Self::AgentUnavailable { hop_index }
             | Self::HostKeyMismatch { hop_index, .. }
             | Self::HostKeyRejected { hop_index }
             | Self::TunnelLost { hop_index, .. }
@@ -502,7 +514,7 @@ async fn run_rtt_probe(
 ///
 /// 无 verifier 时接受任意 key（仅限受信测试环境）；有 verifier 时把指纹交给
 /// 上层判定，拒绝则把精确错误写进 `reject_slot` 供 [`open`] 在握手失败后读取。
-struct TunnelHandler {
+pub(crate) struct TunnelHandler {
     hop_index: usize,
     host: String,
     port: u16,
@@ -876,7 +888,7 @@ where
         reject_slot: reject_slot.clone(),
         runtime_reporter,
     };
-    let mut session = match client::connect_stream(config, stream, handler).await {
+    let session = match client::connect_stream(config, stream, handler).await {
         Ok(h) => h,
         Err(e) => {
             if let Some(err) = reject_slot.lock().unwrap().take() {
@@ -888,16 +900,15 @@ where
             });
         }
     };
-    authenticate_hop(&mut session, hop, hop_index).await?;
-    Ok(session)
+    authenticate_hop(session, hop, hop_index).await
 }
 
-/// 对一个 SSH session 执行该跳的认证（密码 / 私钥），`hop_index` 用于错误归因
-async fn authenticate_hop<H: Handler>(
-    session: &mut Handle<H>,
+/// 对一个 SSH session 执行该跳的认证（密码 / 私钥 / Agent），`hop_index` 用于错误归因
+async fn authenticate_hop(
+    mut session: Handle<TunnelHandler>,
     hop: &SshHop,
     hop_index: usize,
-) -> Result<(), SshTunnelError> {
+) -> Result<Handle<TunnelHandler>, SshTunnelError> {
     let result: AuthResult = match &hop.auth {
         SshAuth::Password(pwd) => session
             .authenticate_password(hop.username.clone(), pwd.clone())
@@ -932,10 +943,13 @@ async fn authenticate_hop<H: Handler>(
                 .await
                 .map_err(|_| SshTunnelError::AuthFailed { hop_index })?
         }
+        SshAuth::Agent => {
+            return agent::authenticate_with_agent(session, hop.username.clone(), hop_index).await;
+        }
     };
 
     if result.success() {
-        Ok(())
+        Ok(session)
     } else {
         Err(SshTunnelError::AuthFailed { hop_index })
     }
@@ -1001,6 +1015,10 @@ mod tests {
             SshTunnelError::AcceptLoopDied { hop_index: 2 }.i18n_key(),
             "error.ssh.accept_loop_died"
         );
+        assert_eq!(
+            SshTunnelError::AgentUnavailable { hop_index: 0 }.i18n_key(),
+            "error.ssh.agent_unavailable"
+        );
     }
 
     #[test]
@@ -1023,6 +1041,10 @@ mod tests {
             }
             .hop_index(),
             Some(1)
+        );
+        assert_eq!(
+            SshTunnelError::AgentUnavailable { hop_index: 2 }.hop_index(),
+            Some(2)
         );
     }
 
@@ -1118,5 +1140,17 @@ mod tests {
             events[0].reason.as_deref(),
             Some("error.ssh.accept_loop_died")
         );
+    }
+
+    #[test]
+    fn open_future_with_borrowed_args_is_send_for_tokio_spawn() {
+        async fn call_open(hops: &[SshHop], host: &str, ctx: &TunnelContext) {
+            let _ = open(hops, host, 3306, ctx).await;
+        }
+        fn assert_send<F: Future + Send>(_f: F) {}
+
+        let hops: Vec<SshHop> = Vec::new();
+        let ctx = TunnelContext::default();
+        assert_send(call_open(&hops, "127.0.0.1", &ctx));
     }
 }
