@@ -1,15 +1,15 @@
 ---
 title: tiny-sql 需求文档
 version: 0.8.0
-status: awaiting-acceptance
-last_updated: 2026-08-28
+status: released
+last_updated: 2026-12-25
 ---
 
 # tiny-sql 需求文档
 
 > 配套文档：[PLAN.md](./PLAN.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [ROADMAP.md](./ROADMAP.md)
 
-> **实现快照（2026-08-28）**：四文件版本号已切到 `v0.8.0-rc2`（tag `v0.8.0-rc2`，2026-08-28）；GitHub 稳定 Release 仍为 `v0.7.0`。main 含 v0.8 全部功能编码、SQLite driver 与应用设置弹窗（前后端仍各 54 个 command，v0.8 / SQLite / 设置均未新增 command）。v0.8 范围见 §3.8，SQLite 见 §5.1。
+> **实现快照（2026-12-25）**：`v0.8.0` 已于 2026-08-29 正式发布（tag `v0.8.0`，提交 `12d3aae`，含 ER 画布重做与 `db_schema_overview`）；`main` 在其后已落地 `[Unreleased]` 体验优化与 **Phase 0～2** 全部功能（SSH 信任主机/Config 只读导入/Agent 认证、SQL 收藏夹 `snippets.enc`、连接单层分组与 `⌘K` 面板、PostgreSQL SSL 与完整 DDL/Dump、小表主键级单向 Data Diff `FR-261c`、Quick Chart `FR-264` 与 BYOK AI 副驾驶 `FR-265`），前后端共注册 **69** 个 Tauri command。**Phase 3（`ssh-multihop` crates.io 发包与中英双语 UI）明确排除**。v0.8 范围见 §3.8，Phase 1–2 见 §3.9，SQLite 见 §5.1。
 
 ## 1. 项目愿景
 
@@ -83,7 +83,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-001 [P0] 连接配置 CRUD**
 
 - 用户能创建、编辑、删除、列出 MySQL 连接配置。
-- 单条配置含：name / host / port / user / password / database（可选默认） / ssh（可选多跳）/ ssl / advanced。
+- 单条配置含：name / host / port / user / password / database（可选默认） / ssh（可选多跳）/ ssl / advanced。其中 `advanced.autoConnect` 已接通启动自动连接（主密码未锁定且连接列表首轮加载完成后按序打开，遇 passphrase 弹窗或连接错误即中止，已有打开会话时跳过）；暂未接入驱动的 `readTimeout*` / `writeTimeout*` / `compressionEnabled` 在表单上置灰禁用并标注「规划中」，同时保留持久化字段兼容旧配置。
 - 配置以 AES-GCM 加密落盘到 `~/Library/Application Support/tiny-sql/connections.enc`。
 - **验收标准**：
   - 新建一个 3 跳 + MySQL 配置，重启应用后配置仍在列表中。
@@ -102,7 +102,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 **FR-003 [P1] 连接列表排序**
 
-- 连接列表按用户手动顺序排列：按住列表项上下拖动即可调整位置，松手落位，顺序随连接配置持久化。
+- 连接列表按用户手动顺序排列：按住列表项上下拖动即可调整位置，松手落位，经 `connection_reorder` 持久化 `sortOrder` 到连接配置。
 - 从未参与过手动排序的连接（旧记录、新建、导入）排在已排序的连接之后，彼此之间按"最近使用时间"倒序，从未使用的排最后。
 - **验收标准**：把连接 A 拖到列表顶部，重启应用后 A 仍在顶部；双击连接 B 建立连接后回到列表，顺序不变。
 
@@ -111,7 +111,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-010 [P0] 配置 N 跳 SSH 隧道**
 
 - UI 上"SSH 跳板"区块是动态数组，用户可以"+"添加 hop、删除 hop，并用上移 / 下移按钮调整顺序。
-- 单条持久化 hop 含：host / port（默认 22） / username / auth_type（password / privateKey） / password? / private_key_path?；passphrase 不属于 hop 配置。正式打开由 `connection_open` 参数传入并按 connection_id 缓存在本会话内存，测试连接则作为瞬时参数使用后丢弃。
+- 单条持久化 hop 含：host / port（默认 22） / username / auth_type（password / privateKey / agent） / password? / private_key_path?；passphrase 不属于 hop 配置。正式打开由 `connection_open` 参数传入并按 connection_id 缓存在本会话内存，测试连接则作为瞬时参数使用后丢弃。选择 `agent` 时通过本机 `SSH_AUTH_SOCK`（Windows 为 named pipe / Pageant）完成公钥签名握手；另可在 SSH 页从 `~/.ssh/config` 单次只读导入 Host 与递归 `ProxyJump`。
 - v0.1 测试到 3 跳；理论上无硬上限（性能限制留待 v0.2 评估）。
 - **验收标准**：
   - 配置 1 跳能连。
@@ -131,7 +131,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-012 [P0] TOFU 流程**
 
 - 首次连接未知 host 时，弹窗显示 host / port / 公钥指纹（SHA256），让用户选"信任并继续" / "拒绝"。
-- 用户信任后，指纹写入 `~/Library/Application Support/tiny-sql/known_hosts.json`（自有 store，**不污染** `~/.ssh/known_hosts`）。
+- 用户信任后，指纹写入 `~/Library/Application Support/tiny-sql/known_hosts.json`（自有 store，**不污染** `~/.ssh/known_hosts`）。设置弹窗「信任主机」页支持检索与移除指纹；移除后下次连接仍强制重新走 TOFU 确认。
 - TOFU 弹窗 120s 无响应自动按拒绝处理，避免连接流程永久挂起。
 - **验收标准**：
   - 首次连新 host → 弹窗，显示正确的指纹。
@@ -245,8 +245,8 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 **FR-027 [P1] MySQL SSL/TLS 连接配置**
 
-- 新建 / 编辑连接的 SSL 标签页支持 Disabled / Preferred / Required / Verify CA / Verify Identity。
-- CA、客户端证书、客户端私钥路径随连接加密保存；`connection_test` 与 `connection_open` 都把同一配置传给 `MySqlDriver::connect_with_settings`。
+- 新建 / 编辑连接的 SSL 标签页对 MySQL 与 PostgreSQL 均支持 Disabled / Preferred / Required / Verify CA / Verify Identity（SQLite 等文件型禁用）。
+- CA、客户端证书、客户端私钥路径随连接加密保存；`connection_test` 与 `connection_open` 都把同一配置传给 `MySqlDriver::connect_with_settings` 与 `PostgresDriver::connect_with_settings`（映射为 `PgConnectOptions`）。
 - 默认 Disabled，避免部分内网 MySQL 声明 SSL 能力但握手配置不完整时连接失败。
 - **当前验收状态**：配置持久化、模式解析与 driver 接线已有代码/单测；真实 TLS 服务端与双向证书正反例、错误提示已于 v0.2 验收通过（V2-T4.3）。
 
@@ -256,7 +256,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 - v0.1 UI 全中文。
 - 后端错误对外返回稳定 i18n key，前端 v0.1 用静态 `ERROR_ZH` map 翻译。
-- 英文 UI 与 i18next / react-i18next runtime 留到 v0.2+。
+- 英文 UI 与 i18next / react-i18next runtime 属于 Phase 3，**当前明确排除**。
 - **验收标准**：
   - 切换语言下拉框只能选"中文"（en 选项灰色 + tooltip "v0.2"）。**v0.1 实际未实现语言下拉框**（UI 固定全中文，无 locale 状态；此验收项推 v0.2）。
 
@@ -387,7 +387,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 非详细需求，仅锚点。详见 [ROADMAP.md](./ROADMAP.md) 与 [progress.md v0.8 归档](../memory-bank/archive/2026-08/progress.md#v08-已交付周计划归档)。
 
-> **实现状态（2026-08-28）**：六项 FR 编码与单测已完成；2026-08-25 追加 SQLite driver；2026-08-26 发布 `v0.8.0-rc1`；2026-08-28 追加应用设置弹窗（localStorage 偏好，非 FR 项）并发布 `v0.8.0-rc2`（prerelease，`just check` 全绿：vitest 190 / db-driver 单测 47 + SQLite integration 23）。GUI/RC 正式切版由用户验收。
+> **实现状态（2026-08-29 正式发布，含后续 `[Unreleased]` 优化）**：六项 FR 与 SQLite driver、应用设置弹窗、ER 画布重做及 `db_schema_overview` 均已随 `v0.8.0`（2026-08-29，提交 `12d3aae`）正式发布。`v0.8.0` 之后在 `main` 上已合入连接列表拖拽排序（`connection_reorder`）、工作台工具栏合并、测试连接分段延迟、编辑器光标单句执行（`⌘↩`）、编辑器高度拖拽、MySQL 5.7 `CHANGE COLUMN`（`db_server_version`）、SQLite `temp` / `SCAN CONSTANT` 修复与 Phase 0 收口（`autoConnect` 接线 + 高级页占位项标注「规划中」）。
 
 - **FR-270** 连接只读开关（P0）：连接配置增加应用层 `readOnly`。打开后前端禁用写入口，后端所有写 command（含导入、恢复、拷贝目标、权限变更、ANALYZE、结构同步目标）返回 `error.connection.read_only`。不替代数据库账号权限。浏览、导出、备份导出、以只读连接为对比源仍可用。
 - **FR-271** 连接环境色 / 标签（P1）：`none | prod | staging | dev` 展示在列表、标题、tab 与破坏性确认框。不做自定义调色板，不按环境自动只读。
@@ -397,6 +397,18 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 - **FR-275** EXPLAIN 读后提示（P1）：在已有计划树上标注全表扫描 / filesort / Seq Scan 等，不改写 SQL，不做采集。可整项降级。
 
 验收见 [PLAN](./PLAN.md) 与 [RELEASE_CHECKLIST v0.8](./RELEASE_CHECKLIST.md#v08-发布检查清单)。
+
+### 3.9 Phase 1–2 范围（v0.9 候选，main 已编码落地）
+
+- **SSH 信任主机管理、Config 导入与 Agent（R2）**：设置页支持查看、搜索与移除自有 `known_hosts.json` 指纹（移除后重连重走 TOFU）；SSH 标签页支持从 `~/.ssh/config` 单次只读导入目标 Host 与递归 `ProxyJump`（严禁写回）；`SshAuth::Agent` 支持本机 SSH Agent 公钥签名握手。
+- **加密 SQL 收藏夹（R3.1）**：SQL 收藏片段加密落盘 `snippets.enc`（随主密码系统 v1↔v2 迁移与锁门），支持全局或绑定特定连接、`:param` 命名参数填参执行，以及在加密连接分享中可选随连接打包导入导出。
+- **单层连接分组折叠与 `⌘K` 快速面板（R3.2）**：连接新增可选 `group` 字段支持侧栏单层分组折叠与组内拖拽排序（不做多级目录树）；全局快捷键 `⌘K`（`Ctrl+K`）即时匹配连接、当前库表与收藏 SQL 片段并回车直达。
+- **PostgreSQL 短板补齐（R3.3）**：SSL 模式与 CA/客户端证书路径正式接入 `PgConnectOptions`；PG 建表 DDL 预览、同库复制表与 SQL Dump 完整纳入 `CREATE INDEX`、`PRIMARY KEY`、`UNIQUE`、`FOREIGN KEY` 与 `CHECK`（全库 Dump 拆分为尾部 `ALTER TABLE ... ADD CONSTRAINT` 并带 schema 限定）。
+- **小表主键级单向 Data Diff（FR-261c）**：限定同方言已打开连接、显式主键、非二进制/不可解码列且 ≤ 1 万行的表；归并「新增 / 修改 / 删除」差异，勾选后生成参数化 DML 预览并在单事务内执行（不支持双向冲突合并）。
+- **查询结果 Quick Chart（FR-264）**：仅 SQL 查询结果工具栏提供「图表 / 表格」切换开关，自动识别 1 个维度列与 N 个数值列渲染折线图 / 柱状图 / 饼图，并支持复制/下载 PNG；不做持久化 Dashboard。
+- **隐私优先 BYOK AI 副驾驶（FR-265）**：默认完全关闭；支持自填 OpenAI 兼容接口或本地 Ollama，API Key 加密存 `secrets.enc`；硬隔离数据边界，仅发送选中表 DDL 摘要与 SQL / 报错 / EXPLAIN 文本（零业务行数据访问），全模式发送前展示上下文预览，返回 SQL 仅填回不自动执行。
+
+验收见 [PLAN](./PLAN.md)。
 
 ---
 

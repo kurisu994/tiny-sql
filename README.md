@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml)
 
-**状态：稳定 Release 为 v0.8.0（含 SQLite driver、应用设置与 ER 画布）；`main` 上还有 v0.8.0 之后的未发布体验优化（连接列表拖拽排序、工作台工具栏合并、测试连接延迟），落在 CHANGELOG 的 `[Unreleased]` 段。** GitHub Actions 为 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 产出安装包与签名更新包；正式版附四平台 `latest.json`。历史与计划见 [CHANGELOG.md](./CHANGELOG.md) 与 [docs/ROADMAP.md](./docs/ROADMAP.md)。
+**状态：稳定 Release 为 v0.8.0（含 SQLite driver、应用设置与 ER 画布）；`main` 上已落地 Phase 0~2 新特性与优化（SSH 信任主机 / `~/.ssh/config` 只读导入 / SSH Agent、加密 SQL 收藏夹与 `:param` 参数、单层连接分组与 `⌘K` 面板、PostgreSQL SSL 与完整 DDL/Dump、小表主键级单向 Data Diff、Quick Chart 图表、隐私优先 BYOK AI 副驾驶、启动自动连接、拖拽排序与光标单句执行 `⌘↩` 等），落在 CHANGELOG 的 `[Unreleased]` 段。** GitHub Actions 为 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 产出安装包与签名更新包；正式版附四平台 `latest.json`。历史与计划见 [CHANGELOG.md](./CHANGELOG.md) 与 [docs/ROADMAP.md](./docs/ROADMAP.md)。
 
 ## 为什么又造一个 SQL 客户端
 
@@ -23,32 +23,33 @@ tiny-sql 把每一跳都当成 UI 上的一等公民：
 
 **连接与 SSH**
 
-- N 跳 SSH：密码 / 私钥认证、passphrase 会话缓存（可选加密持久化）、TOFU host key 校验、指纹变更硬拒绝。
+- N 跳 SSH：密码 / 私钥 / SSH Agent 认证、passphrase 会话缓存（可选加密持久化）、TOFU host key 校验、指纹变更硬拒绝；支持设置页管理「信任主机」指纹与从 `~/.ssh/config` 单次只读导入 `ProxyJump` 链路；连接配置支持启动自动连接与侧栏单层分组折叠。
 - 可视化拓扑：本机 → N 跳 → 数据库，展示每跳 `pending / connected / failed / lost` 状态与累计协议 RTT；keepalive 默认 180s 内感知断开，支持手动幂等重连。
 
 **数据库**
 
-- 三 driver：MySQL（5.7 / 8.0 / 8.4）、PostgreSQL、SQLite，编辑器按连接切换方言。
+- 三 driver：MySQL（5.7 / 8.0 / 8.4）、PostgreSQL、SQLite，编辑器按连接切换方言；PostgreSQL 支持 SSL 模式与 CA / 客户端证书配置，建表 DDL 预览、同库复制表与 SQL Dump 均完整包含索引、`PRIMARY KEY`、`UNIQUE`、`CHECK` 与 `FOREIGN KEY`。
 - SQLite 直接打开本地 `.db` 文件：不需要主机 / 账号，也不经过 SSH 隧道。
 - 元数据树：database / schema / table / column / index / constraint 按需展开 + 对象搜索。
 - 数据浏览：服务端筛选 / 排序 / 分页（不整拉全表），结果上限 10 万行。
 
 **SQL 编辑器**
 
-- CodeMirror 三方言高亮（MySQL / PostgreSQL / SQLite）、schema-aware 补全、多语句执行与格式化；写操作二次确认；网络型独立 control pool 取消（SQLite 走原生 progress handler）。
+- CodeMirror 三方言高亮（MySQL / PostgreSQL / SQLite）、schema-aware 补全、多语句执行与格式化；「执行」/ ⌘↩ 默认只执行光标所在语句或选区，「全部」执行整段脚本；编辑器高度可拖拽调整并记住；写操作二次确认；网络型独立 control pool 取消（SQLite 走原生 progress handler）。
 - 可靠事务：独占 session 上 `BEGIN` / `COMMIT` / `ROLLBACK`。
-- SQL 文件打开 / 保存 / 最近文件；SQL 历史（最近 100 条加密落盘）。
+- SQL 文件打开 / 保存 / 最近文件；SQL 历史（最近 100 条加密落盘）；加密 SQL 收藏夹（`snippets.enc`，支持全局或绑定连接、`:param` 命名参数填参执行及随连接加密分享）；`⌘K` 全局快速面板直达连接、表与收藏 SQL。
+- 隐私优先 BYOK AI 副驾驶（默认关闭）：支持 OpenAI 兼容接口或本地 Ollama（API Key 加密存 `secrets.enc`），严禁读取或发送任何业务表行数据，仅发送 DDL 摘要与 SQL / 报错 / EXPLAIN 文本（全模式发送前先预览上下文），`⌘I` 内联生成、报错诊断修复与索引优化建议；返回 SQL 仍 100% 受本地只读与写确认护栏控制。
 
 **数据工作流**
 
-- 查询结果导出 CSV / Excel（后端流式写文件，区分 SQL NULL 与空字符串）。
+- 查询结果导出 CSV / Excel（后端流式写文件，区分 SQL NULL 与空字符串）；SQL 结果工具栏提供「图表」切换（Quick Chart），自动识别维度列与数值列绘制折线图 / 柱状图 / 饼图并支持复制或导出 PNG。
 - 表格安全编辑：仅带主键单表，dirty 暂存 + 单事务批量提交。
 - 结构查看 / DDL 预览 / 新建表 / 修改表与索引。
 - CSV 导入 + SQL dump 导入导出；官方 mysqldump/pg_dump/sqlite3 备份恢复（需本机工具）。
-- 加密分享连接（独立口令）；双连接结构对比与可审阅同步 SQL；只读 ER 关系图。
+- 加密分享连接（独立口令，可选打包绑定连接的 SQL 收藏夹）；双连接结构对比、可审阅同步 SQL 与小表主键级单向数据对比/同步（Data Diff，≤ 1 万行、单事务参数化 DML）；只读 ER 关系图。
 - 同方言表数据拷贝（追加或先清空再插入，须手输目标表）；MySQL 权限预览（PG 角色只读）；EXPLAIN 计划树（ANALYZE 需确认）。
-- 连接可设应用只读与生产/预发/开发标签；同库复制为新表；结果格检查器与外键跳转；非主键列可预览重命名。
-- 应用设置弹窗（macOS 菜单 `⌘,`）：自动检查更新、更新代理、数据浏览默认每页行数、SQL 编辑器字号、写操作二次确认开关与主密码管理入口，改动即时生效。
+- 连接可设应用只读与生产/预发/开发标签；同库复制为新表；结果格检查器与外键跳转；非主键列可预览重命名（MySQL 8.0+ / PostgreSQL / SQLite 生成 `RENAME COLUMN`，MySQL 5.7 生成 `CHANGE COLUMN`）。
+- 应用设置弹窗（macOS 菜单 `⌘,`）：自动检查更新、更新代理、数据浏览默认每页行数、SQL 编辑器字号、写操作二次确认开关、主密码入口、SSH 信任主机管理与 BYOK AI 设置，改动即时生效。
 
 **安全与分发**
 
@@ -132,7 +133,7 @@ src/                        # 前端源码（Next.js App Router）
 ├── components/             # 业务组件（连接表单 / schema 树 / SQL 编辑器 / 拓扑图等）
 ├── lib/                    # tauri-api / ddl / connection-meta / clone-table / cell-inspect / explain 等
 ├── stores/                 # zustand（connection / security / session / confirm）
-└── hooks/                  # use-update-checker / use-column-widths
+└── hooks/                  # use-auto-connect / use-drag-sort / use-update-checker / use-column-widths
 
 docs/                       # 项目文档
 ├── REQUIREMENTS.md         # 需求文档
@@ -150,7 +151,7 @@ justfile                    # 项目命令入口
 
 v0.8.0 提供 **macOS（Apple Silicon + Intel）** `.dmg`、**Windows x64** `.exe` 和 **Linux x64** `.AppImage`。
 
-v0.8.0 之后的体验优化（连接列表拖拽排序、工作台工具栏合并、测试连接延迟）尚未发版，暂需自行构建。
+v0.8.0 之后的未发布改动（Phase 0~2：SSH 信任主机/Config 导入/Agent、加密 SQL 收藏夹、连接分组与 `⌘K` 面板、PG SSL 与完整 DDL/Dump、Data Diff、Quick Chart、BYOK AI 副驾驶、启动自动连接、拖拽排序、光标单句执行 `⌘↩` 等）暂需自行构建。
 
 正式版会在 GitHub Release 中附带 `latest.json` 与签名更新包，应用内自动更新只跟随 GitHub 的 latest 正式版。`v*-rc*`、beta、alpha 预发布版本仍需手动下载验证。
 

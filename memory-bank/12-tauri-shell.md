@@ -12,12 +12,13 @@ paths:
 
 ## 文件职责
 
-- `src/lib.rs` · `main.rs`：setup 装配 store / known_hosts + 注册 command；
-- `src/state.rs`：`AppState`（pool / 隧道注册表 / passphrase 缓存）、`ActiveDriver` 注册表 + security / history 注入；
-- `src/security.rs`：主密码状态机、v1↔v2 迁移回滚、secrets map（FR-102）；
+- `src/lib.rs` · `main.rs`：setup 装配 store / snippets / known_hosts + 注册 command；
+- `src/state.rs`：`AppState`（pool / 隧道注册表 / passphrase 缓存）、`ActiveDriver` 注册表 + security / history / snippets 注入；
+- `src/security.rs`：主密码状态机、v1↔v2 迁移回滚（含 `snippets.enc`）、secrets map（FR-102 SSH passphrase 要求主密码；BYOK AI API Key 允许 v1/v2 加密落盘）；
+- `src/ai.rs`：OpenAI 兼容 / Ollama HTTP 客户端（**零引用 `db-driver` / `RowSet`**，编译期硬隔离业务行数据）；
 - `src/tofu.rs`：`SshTofuManager`；
-- `src/commands/`：`connection` / `query` / `copy` / `privilege` / `backup` / `share` / `dump` / `export` / `import` / `transaction` / `sql_file` / `history` / `security` / `ssh_tofu`；
-- `src/config/`：`encryption` · `store` · `history` · `recent_files` · `ssh_known_hosts`。
+- `src/commands/`：`connection` / `query` / `copy` / `data_diff` / `privilege` / `backup` / `share` / `snippets` / `ssh` / `ai` / `dump` / `export` / `import` / `transaction` / `sql_file` / `history` / `security` / `ssh_tofu`；
+- `src/config/`：`encryption` · `store` · `history` · `snippets` · `recent_files` · `ssh_known_hosts`。
 
 ## 连接生命周期
 
@@ -37,11 +38,11 @@ paths:
 
 | 项 | 值 |
 |---|---|
-| 加密 store 路径 | `~/Library/Application Support/tiny-sql/{connections.enc, master.key, security.json, secrets.enc, history.enc}`（AES-GCM / Argon2id，整体加密） |
+| 加密 store 路径 | `~/Library/Application Support/tiny-sql/{connections.enc, master.key, security.json, secrets.enc, history.enc, snippets.enc}`（AES-GCM / Argon2id，整体加密） |
 | known_hosts 路径 | `~/Library/Application Support/tiny-sql/known_hosts.json`（明文，自有库，**不碰** `~/.ssh`，NFR-012） |
 | 连接 driver 持久化值 | `mysql` / `postgresql` / `sqlite`；旧记录缺字段默认 `mysql`，兼容读取**不主动重写密文** |
 | SQLite 字段映射 | 复用 `database` 字段存 `.db` 路径，`host` / `port` / `user` / `password` / `ssh` / `ssl` 均不参与 |
-| 连接只读 / 环境 | `readOnly` 缺省 `false`；`env` 为 `none` / `prod` / `staging` / `dev`（FR-270 / FR-271） |
+| 连接只读 / 环境 / 分组 | `readOnly` 缺省 `false`；`env` 为 `none` / `prod` / `staging` / `dev`；`group: Option<String>` 单层分组 |
 | 排序 | `StoredConnection.sort_order: Option<i64>`；`None` 排在其后并回落到最近使用倒序 |
 
 规则：
@@ -57,14 +58,15 @@ paths:
 - 指纹变更**硬拒绝**，UI 不提供「忽略」按钮。
 - 事件 `ssh:tofu-request`；决策命令 `ssh_tofu_decision`。
 
-## command 清单（src-tauri 实际，56 个）
+## command 清单（src-tauri 实际，69 个）
 
 - **连接**：`connection_create/list/update/delete`、`connection_test(input, passphrase?)`、`connection_open(id, passphrase?, remember_passphrase?)`、`connection_reconnect(id, expected_session_id?, passphrase?, database_override?)`、`connection_close(id, expected_session_id?)`、`connection_reorder(ids)`（拖拽排序，`StoredConnection.sort_order` 落盘）。
-- **分享**：`connection_share_export/preview/import`。
-- **元数据与查询**：`db_list_databases/schemas/tables/columns/indexes/constraints`、`db_create_database`、`db_query`、`db_query_cancel`、`db_query_many`、`db_browse_table`、`db_apply_table_edits`、`db_schema_overview`（表/列/索引/约束全库批量拉取：MySQL 4 条 information_schema / PG 3 条 pg_catalog，SQLite 逐表但收敛成 1 次 IPC）。
-- **导入导出与备份**：`csv_import_preview`、`db_import_csv`、`db_export_dump`、`db_import_dump`、`backup_probe_tools`、`db_backup_export`、`db_backup_restore`、`db_export_query`。
-- **拷贝与权限**：`db_copy_preview`、`db_copy_table_rows`、`db_list_accounts`、`db_show_grants`。
-- **事务 / SQL 文件 / 安全 / 历史 / TOFU**：`transaction_*`（5）、`sql_file_*`（5）、`security_*`（6）、`history_list/clear`、`ssh_tofu_decision`。
+- **SSH 信任与配置导入**：`ssh_tofu_decision`、`ssh_known_hosts_list/remove`（移除后重连重走 TOFU）、`ssh_config_list_hosts/resolve_host`（单次只读解析 `~/.ssh/config` 与递归 `ProxyJump`）。
+- **分享与收藏夹**：`connection_share_export/preview/import`（可选打包收藏片段）、`snippet_list/upsert/delete`（`snippets.enc`）。
+- **元数据与查询**：`db_list_databases/schemas/tables/columns/indexes/constraints`、`db_server_version`、`db_create_database`、`db_query`、`db_query_cancel`、`db_query_many`、`db_browse_table`、`db_apply_table_edits`、`db_schema_overview`（表/列/索引/约束全库批量拉取）。
+- **导入导出与备份**：`csv_import_preview`、`db_import_csv`、`db_export_dump`（PG 含完整索引与约束，整库外键拆至尾部）、`db_import_dump`、`backup_probe_tools`、`db_backup_export`、`db_backup_restore`、`db_export_query`。
+- **拷贝、数据对比与权限**：`db_copy_preview`、`db_copy_table_rows`、`db_data_diff_compare/apply`（FR-261c 主键级 ≤ 1 万行单向对比与单事务同步）、`db_list_accounts`、`db_show_grants`。
+- **事务 / SQL 文件 / 安全 / 历史 / AI**：`transaction_*`（5）、`sql_file_*`（5）、`security_*`（6）、`history_list/clear`、`ai_get_key_status/set_api_key/assist`（FR-265 仅 DDL 摘要 + SQL/错误/EXPLAIN）。
 
 **事件**：`ssh:tofu-request`、`ssh:hop-status`、`ssh:hop-rtt`、`db:rtt`、`backup:progress`、`copy:progress`、`app:check-update`、`app:open-settings`。
 

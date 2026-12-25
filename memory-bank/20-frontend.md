@@ -12,9 +12,9 @@ paths:
 ## 基本形态
 
 - Next.js App Router + 静态导出到 `out/`，组件一律 `"use client"`。
-- 调后端用 `invoke<T>()`（`src/lib/tauri-api.ts`），事件用 `listen(event)`。
-- 状态用 zustand（`src/stores/`：`connection-store` / `session-store` / `security-store`，以及命令式全局 `confirm-store`）。
-- 结果表格用 `react-virtuoso` 虚拟滚动；拓扑图 / 链路图用**纯 CSS 静态布局 + 画布式平移缩放**（不引 `@xyflow/react`）。
+- 调后端用 `invoke<T>()`（`src/lib/tauri-api.ts` 与新增域拆分目录 `src/lib/api/{ssh,snippets,data-diff,ai}.ts`），事件用 `listen(event)`。
+- 状态用 zustand（`src/stores/`：`connection-store` / `session-store` / `security-store` / `snippet-store` / `settings-store`，以及命令式全局 `confirm-store`）。
+- 结果表格用 `react-virtuoso` 虚拟滚动（`result-table.tsx`，查询结果工具栏附 `quick-chart-panel.tsx` 一键切折线/柱状/饼图并复制/下载 PNG）；拓扑图 / 链路图用**纯 CSS 静态布局 + 画布式平移缩放**（不引 `@xyflow/react`）。
 
 ## 错误展示
 
@@ -37,7 +37,8 @@ paths:
 
 - 组件库用 **shadcn/ui**（radix base，组件源码落 `src/components/ui/`，用 `cn()` 合并 className）：新建 / 编辑表单用 `Dialog`、右键菜单用 `ContextMenu`、二次确认用 `AlertDialog`。
 - 确认统一走全局命令式 `confirm-store`（`await confirm({...})`）替代 `window.confirm`。
-- 多视图布局：工作台顶部一栏放「浏览 / 关系图 / 对比 / 权限」+ 竖分隔线 + 对象树操作（新建表 / 复制表 / 导入 SQL / 官方备份 / 刷新），对象树操作**只在 `workspace === "browse"` 时渲染**（这些操作作用于左侧树，别的视图有自己的工具栏）。
+- 多视图布局：工作台顶部一栏放「浏览 / 关系图 / 对比（含结构对比与 Data Diff 数据对比）/ 权限」+ 竖分隔线 + 对象树操作（新建表 / 复制表 / 导入 SQL / 官方备份 / 刷新），对象树操作**只在 `workspace === "browse"` 时渲染**；全局 `⌘K`（`command-palette.tsx`）在捕获阶段拦截并即时跳转连接、已打开库表与收藏 SQL（支持 `:param` 词法填参）；连接侧栏支持单层 `group` 折叠与组内拖拽排序；启动后由 `use-auto-connect.ts` 在解锁态按序打开 `autoConnect` 连接。
+- BYOK AI 副驾驶：默认 `aiEnabled: false`（`tiny-sql:settings` 仅存开关/endpoint/model，API Key 绝不进前端或 `localStorage`，统一存后端 `secrets.enc`）；`ai-context.ts` + `ai-inline-bar.tsx` 仅组装 DDL 摘要与 SQL/错误/EXPLAIN 并在发送前预览，返回 SQL 只填回不自动执行。
 
 ## 拖拽排序（`src/hooks/use-drag-sort.ts`）
 

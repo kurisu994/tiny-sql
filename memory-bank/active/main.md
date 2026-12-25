@@ -1,85 +1,62 @@
 # 当前任务（main）
 
-**最后更新**：2026-10-05
+**最后更新**：2026-12-25
 
 ## 目标
 
-1. 收尾 `v0.8.0` 之后的 `[Unreleased]` 体验优化（三项均已在 `495fde2` 提交，等 GUI 验收）。
-2. 完成 `v0.8.0` 功能验收 + SQLite 全链路 GUI 实测。
+1. 完成 **Phase 0～2** 全部开发交付（含 `v0.8.0` 之后 `[Unreleased]` 收口清理、Phase 1 效率工作台与 PG 补齐、Phase 2 Data Diff / Quick Chart / BYOK AI 副驾驶），**明确排除 Phase 3**（`ssh-multihop` 独立发布 crates.io 与中英双语 UI）。
+2. 全量对齐项目文档（`docs/`、`README*.md`、`CHANGELOG.md`、`memory-bank/active/main.md`），记录待人工 GUI 点检清单，为后续门禁与切版做好准备。
 
 ## 验收标准
 
 | 项 | 验收方式 | 状态 |
 |---|---|---|
-| 连接列表拖拽排序 | 拖拽手感；重启后顺序保持；未拖过的连接仍按最近使用倒序 | ⏳ 待用户 GUI 实测 |
-| 工作台工具栏合并 | 顶部一栏含视图切换 + 对象树操作；对象树操作只在浏览视图出现 | ⏳ 待用户 GUI 实测 |
-| 测试连接延迟 | 主行显示总延迟，次行列隧道 / 建立连接 / 总计；分段数值合理 | ⏳ 待用户 GUI 实测 |
-| SQLite 全链路 | 新建连接 → 选文件 → 库树 / 结构 / 浏览编辑 / SQL 编辑器 / CSV 导入 / dump 导出导入 | ⏳ 待用户 GUI 实测 |
-| v0.8 功能 | 只读 / 环境色 / 复制表 / 检查器 / RENAME / EXPLAIN 提示 | ⏳ 待用户 GUI 实测 |
-
-自动化门禁本轮全绿：`cargo fmt --check` / `clippy -D warnings` / `cargo test --workspace`；vitest 218（新增 hook 6 例 + store 3 例）；`tsc` 与 `pnpm build` 通过。
+| Phase 0 收口清理 | `autoConnect` 启动自动连接（遇 passphrase/错误中止，已有会话跳过）；高级页 `readTimeout*`/`writeTimeout*`/`compressionEnabled` 置灰标「规划中」 | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| Phase 1A SSH 增强 | 设置页「信任主机」搜索/移除指纹（移除后重走 TOFU）；`~/.ssh/config` 单次只读导入（递归 `ProxyJump`）；`SshAuth::Agent` 握手 | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| Phase 1B 效率工作台 | 加密 SQL 收藏夹 `snippets.enc`（全局/绑定连接、`:param` 占位符、分享可选打包）；单层连接分组折叠与组内拖拽排序；`⌘K` 全局面板 | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| Phase 1C PostgreSQL 补齐 | SSL 模式与 CA/客户端证书路径接入 `PgConnectOptions`；PG 建表 DDL 预览、同库复制表与 SQL Dump 含索引/`PK`/`UNIQUE`/`CHECK`/`FK` | ⚙️ 代码与真库实现已完成，待 GUI 实测 |
+| Phase 2 Data Diff（`FR-261c`） | 同方言、显式主键、非不透明列且 ≤ 1 万行表主键级单向对比与勾选单事务 DML 同步（含 PG 类型感知绑定） | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| Phase 2 Quick Chart（`FR-264`） | 仅 SQL 结果工具栏「图表 / 表格」切换，自动识别维度列与数值列画折线/柱状/饼图并复制/下载 PNG | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| Phase 2 BYOK AI（`FR-265`） | 默认关闭；API Key 加密存 `secrets.enc`；零业务行数据隔离（仅 DDL 摘要+SQL/错误/EXPLAIN），全模式发送前上下文预览，不自动执行 | ⚙️ 代码与单测已完成，待 GUI 实测 |
+| 文档与契约对齐 | `docs/{ARCHITECTURE,REQUIREMENTS,PLAN,ROADMAP}.md`、`README*.md`、`CHANGELOG.md` 对齐 69 个 Tauri command 与 Phase 0–2 状态 | ✅ 已完成（69/69 command 核对一致） |
 
 > 记忆银行已于 2026-09-10 迁到四层结构（旧 6 枢纽 → `00-project` / `1X-*` / `active/` / `journal/` / `archive/`），细节见 [[journal/kurisu]] 与 [[README]]。
 
 ## 本轮决策
 
-- **手动排序取代 `last_used_at` 自动排序**。原 FR-003 是「按 `last_used_at` 倒序」，双击连接后会自动跳顶，与手动排序直接冲突。已与用户确认：`StoredConnection` 新增 `sort_order: Option<i64>`，`connection_list` 先按序号升序，`None`（旧记录 / 新建 / 分享导入）排在其后并保留最近使用倒序作兜底，因此升级后首屏顺序与升级前一致，用户第一次拖动就把全量顺序写实。
-- **拖拽不引 dnd 依赖、不用 HTML5 draggable**。理由见 [[20-frontend]]。
-- **`connection_test` 返回 `ConnectionTestReport`**（`tunnelMs?` / `connectMs` / `pingMs` / `totalMs`，f64 毫秒）。分段是准的——sqlx 的 `connect_with` 是 eager 建池，握手确实发生在 connect 阶段，随后的 `Driver::ping` 走热连接，测到的才是纯往返延迟。
+- **Phase 0～2 范围边界**：明确排除 Phase 3（`ssh-multihop` crates.io 发包与双语 UI）；未接入后端驱动的高级选项（`readTimeout*` / `writeTimeout*` / `compressionEnabled`）保留序列化字段兼容旧配置，仅在 UI 置灰并标注「规划中」。
+- **安全与数据隔离边界**：
+  - SSH 信任主机管理继续严格隔离于自有 `known_hosts.json`，移除指纹后下次连接必重新走 TOFU 确认，不提供绕过开关；`~/.ssh/config` 导入为单次只读解析，绝不写回或监听源文件。
+  - SQL 收藏夹落盘至 `snippets.enc`，纳入 `SecurityManager` 的 v1↔v2 主密码迁移/回滚/重置清单。
+  - BYOK AI 默认关闭；`secrets.enc` 允许在 v1（`Disabled`）与 v2（`Unlocked`）模式加密存 AI API Key，但 SSH passphrase 仍严格保留 `error.security.master_required` 不变量；`src-tauri/src/ai.rs` 编译期不依赖 `db-driver`，严禁访问任何业务行数据。
+- **防大文件膨胀拆分**：`data_diff.rs`、`postgres_ssl.rs`、`agent.rs`、`ssh_config.rs`、`src/lib/api/{ssh,snippets,data-diff,ai}.ts`、`connection-form-{ssh,ssl,advanced}.tsx`、`result-table.tsx`、`quick-chart-panel.tsx`、`ai-inline-bar.tsx`、`data-diff-view.tsx`、`command-palette.tsx` 等均已拆分为独立子模块。
 
 ## 活跃文件
 
-### 本轮改动
+### 本轮关键新增 / 修改入口
 
-- `src-tauri/src/commands/connection.rs`：`connection_reorder` + `ConnectionTestReport`（原先返回 `Result<(), String>`）。
-- `src-tauri/src/config/store.rs`：`sort_order` 落盘与 `ConnectionStore::reorder`（未出现的 id 保持原值，未知 id 忽略）。
-- `src/hooks/use-drag-sort.ts`：拖拽 hook 本体（+ `.test.tsx`）。
-- `src/components/schema-browser.tsx`、`src/app/page.tsx`：工具栏合并与对象树操作搬家；`dumpMsg` 提示状态保留在原位置（aside 顶部 sticky 条整块删除）。
-- `src/lib/tauri-api.ts`、`src/stores/connection-store.ts`：类型与乐观更新。
-- `docs/{ARCHITECTURE,REQUIREMENTS}.md`、`CHANGELOG.md`、`memory-bank/`：已同步。
-- `crates/db-driver/src/lib.rs`：`MySqlDriver::list_constraints` 两条等值查询（结构页卡死修复）。
-- `crates/db-driver/tests/integration.rs`：结构页 MySQL 元数据 3s 超时回归。
-
-### 长期活跃（常被引用的入口）
-
-- `crates/ssh-multihop/src/lib.rs`：N 跳隧道、session actor、keepalive、RTT / 断链监控、host key verifier。
-- `crates/db-driver/src/{lib,postgres}.rs`：Driver 契约、MySQL（含 TLS 错误分类）、PostgreSQL、SQL guard；SQLite 在 `src/sqlite.rs`。
-- `src-tauri/src/state.rs`：`ActiveDriver::{MySql, PostgreSql, Sqlite}` 注册表 + security / history 注入。
-- `src-tauri/src/security.rs`：主密码状态机、v1↔v2 迁移回滚、secrets map（FR-102）。
-- `src-tauri/src/config/{encryption,store,history,ssh_known_hosts}.rs`：v2 envelope / Argon2id KDF、连接配置与 SQL 历史加密存储、SSH 信任库。
-- `src-tauri/src/commands/{connection,query,security,history,export}.rs`：连接生命周期、查询与取消、主密码命令、历史命令、流式导出。
-- `src/stores/{session-store,security-store}.ts`：多 tab 查询工作台、主密码前端状态。
-- `src/components/{schema-browser,security-dialogs,history-panel,connection-dialogs,connection-form,topology-graph}.tsx`：tab 条与结果区、解锁 / 安全设置、历史面板、passphrase 记住选项、证书浏览、拓扑。
-- `.github/workflows/{ci,release}.yml`、`justfile`：质量检查、全平台发布、版本脚本。
-- `docs/{ARCHITECTURE,REQUIREMENTS,ROADMAP}.md`、`README.md` / `README_EN.md`、`CHANGELOG.md`、`memory-bank/*`：以代码为准对齐 56 个 command、三 driver 与已落地能力。
-
-### 其他备忘
-
-- SQLite 备份 / 恢复走 `sqlite3 <file> ".dump"`；结构页不列 CHECK 约束（只有 `sqlite_master.sql` 原文有，不做 DDL 解析）。
-- 只改文档时也会扫 `docs/*`，但历史里程碑已归档到 `archive/`，不要再往 `progress-legacy` 里追加流水。
+- `crates/ssh-multihop/src/{lib,agent,ssh_config}.rs`：`SshAuth::Agent`、`AgentUnavailable`、`~/.ssh/config` 只读解析与递归 `ProxyJump`。
+- `crates/db-driver/src/{lib,postgres,postgres_ssl,data_diff}.rs`：PG SSL 接线、类型感知 `apply_table_edits`、小表主键级单向 Data Diff 引擎。
+- `src-tauri/src/{lib,state,security,ai}.rs` & `src-tauri/src/config/{store,snippets,ssh_known_hosts}.rs`：69 个 command 注册、`snippets.enc`、连接 `group` 字段、AI API Key 存储与 HTTP 客户端。
+- `src-tauri/src/commands/{ssh,snippets,share,dump,data_diff,ai,connection}.rs`：信任主机/Config 导入、收藏夹与分享打包、PG 完整 DDL/尾部外键 Dump、Data Diff 与 BYOK AI 命令。
+- `src/hooks/use-auto-connect.ts`、`src/stores/{connection,session,snippet,settings}-store.ts`、`src/lib/{connection-groups,command-palette,snippet-params,quick-chart,ai-context,ddl,clone-table}.ts`、`src/lib/api/*.ts`：Phase 0–2 前端状态与纯逻辑模块。
+- `src/components/{connection-form-*,connection-sidebar,command-palette,snippet-*,settings-trusted-hosts,settings-ai-tab,ssh-config-import-dialog,data-diff-view,result-table,quick-chart-panel,ai-inline-bar,compare-view,schema-browser,sql-code-editor}.tsx`：Phase 0–2 UI 组件。
+- `docs/{ARCHITECTURE,REQUIREMENTS,PLAN,ROADMAP}.md`、`README.md`、`README_EN.md`、`CHANGELOG.md`：全量对齐 Phase 0–2 与 69 个 Tauri command 契约。
 
 ## 下一步（按优先级）
 
-1. GUI 验收还没关账。2026-10-05 dogfood 写在 gitignore 的 `docs/dogfooding-log.md`。已按日志修：MySQL 5.7 改列名改走 `CHANGE COLUMN`（8+ 仍是 `RENAME COLUMN`）、SQLite `temp` 标成临时库且对比默认选当前库、`SCAN CONSTANT` 不再提示全表扫描、updater Rust 侧对齐 2.11。拖拽、只读、导出、MySQL 工作台、主密码、多跳 SSH 仍未测。
-2. GUI 验收 v0.8（只读 / 环境色 / 复制表 / 检查器 / RENAME / EXPLAIN 提示）+ 上面没点完的 SQLite / MySQL 窗口路径。
-3. 验收通过后由用户决定 `[Unreleased]` 三项的发布版本（预计并入下一个小版本）。
-4. 之后才谈双向同步 / BI / AI（挂 v0.9+）。
+1. 运行全仓自动化门禁 `just check` 与真实数据库集成测试 `just test-integration`（验证 MySQL / PostgreSQL 真库回归）。
+2. 按 `docs/PLAN.md` 的 Phase 0–2 GUI 手验清单在桌面端逐项点检：
+   - Phase 0：`autoConnect` 顺序打开及遇 passphrase/错误中止、高级页三项「规划中」置灰、连接拖拽排序、测试分段延迟、编辑器高度拖拽与光标单句执行（`⌘↩`）。
+   - Phase 1：设置页信任主机搜索/移除重弹 TOFU、SSH Config 导入与 `ProxyJump` 填充、`SSH Agent` 握手；收藏夹增删改与 `:param` 填参、分享打包收藏夹、单层分组折叠与组内拖拽、`⌘K` 面板跳转；PG SSL 连接及 DDL/复制表/Dump 索引与约束重建。
+   - Phase 2：对比台「数据对比」差异预览与单事务同步（含 >1 万行与无主键表拦截）；结果工具栏「图表」切换与复制 PNG；设置页启用 BYOK AI 后 `⌘I` / 报错诊断 / EXPLAIN 优化上下文预览与仅填回不自动执行。
+3. 门禁与 GUI 验收通过后，由用户决定是否执行 `just release v0.9.0` 打 tag 发版。
 
 ## 阻塞 / 风险
 
-- **高级设置仅部分生效**：连接超时与 SSH keepalive 已接线；读取 / 写入超时、压缩、自动连接仍只持久化，**不能描述成已生效**。
-- **正式版未经历完整 RC 试用周期**：T8.2 提前关闭，若 `v0.8.0` 后出现 P0/P1 需随时准备补丁版本并优先于下一个 minor。
-- **PG session 客户端截断 / 取消后事务大概率保不住**：协议残留低频路径，session 验证失败即 `session_broken`，前端引导重建；已如实写入 `ARCHITECTURE` 与 `PLAN` 风险。
-- **SQLite 备份 / 恢复**依赖用户机器上有 `sqlite3` 命令行。
-- **CP-4 / GUI dogfooding**：用户提交 `4f54f02` 已标记完成；真实记录在 ignored `docs/dogfooding-log.md`。
-- **CP-2** Week 2/3 累计工时未正式记录；该历史检查点不再进入当前待办计划。
-- **CP-3** MySQL 5.7 兼容已由用户提交 `4f54f02` 标记完成；不进入 CI 的策略不变。
-- **R-001** Tauri + workspace 摩擦：已规避（CP-1 通过）。
-- **R-002** caching_sha2 握手：MySQL 5.7 兼容已验证完成。
-- **R-keepalive** keepalive 在某些 server 不响应 / drop 后 task leak：60s + 3 次阈值留缓冲；`Drop` 已 abort 全部 keepalive task。
-- **R-ssh-runtime-errors 已关闭**：首跳掉线、嵌套 channel 断开与 accept worker 异常均有运行路径、去重和正常关闭抑制测试。
-- **R-passphrase-test** `connection_test` 不接收 passphrase，带口令私钥只能在正式打开连接时验证完整链路。
-- **R-query-error-contract 已关闭**：前端仅接收稳定 key 与可选正整数行号。
-- **R-updater-release 已关闭**：云端全平台 artifact、正式版 `latest.json` 及应用内发现 / 下载 / 安装 / 重启全链路均已验证。
+- **高级设置仅部分生效**：`keepAlive*`、`connectTimeout*` 与 `autoConnect` 已接线生效；`readTimeout*`、`writeTimeout*` 与 `compressionEnabled` 仍未接入驱动，UI 已置灰禁用并标注「规划中」（保留序列化字段向后兼容）。
+- **Data Diff 硬边界**：严格限同方言、显式主键、非二进制/不透明列且 ≤ 1 万行表，不做双向冲突合并。
+- **PostgreSQL 协议与工具边界**：PG session 客户端截断 / 取消后若连接验证失败报 `session_broken` 需重建；官方备份 / 恢复仍依赖本机 `mysqldump` / `pg_dump` / `sqlite3`。
+- **已知历史检查点**：`v0.8.0` 已于 2026-08-29 正式发布；Tauri + workspace 摩擦、SSH 断链三变体归因、Query 错误稳定 i18n key 契约与正式版 updater 全链路均已关闭。
 
 相关：[[00-project]] · [[12-tauri-shell]] · [[20-frontend]]

@@ -12,8 +12,9 @@ paths:
 ## 文件划分
 
 - `src/lib.rs`：公共契约、MySQL 实现与共享 SQL guard；
-- `src/postgres.rs`：PostgreSQL metadata / query / cancel；
+- `src/postgres.rs` + `src/postgres_ssl.rs` + `src/postgres_edits.rs`：PostgreSQL metadata / query / cancel、TLS 证书映射（`PgConnectOptions`）与列类型感知参数绑定；
 - `src/sqlite.rs`：SQLite（文件型连接 + progress handler 取消，**无 control pool**）；
+- `src/data_diff.rs`：小表主键级单向数据对比引擎（FR-261c，限同方言、显式主键、非二进制/不透明列且 ≤ 1 万行）；
 - `src/session.rs`：可靠事务用的独占 session；
 - `tests/integration.rs`（MySQL，`#[ignore]`）、`tests/postgres_integration.rs`（`#[ignore]`）、`tests/sqlite_integration.rs`（临时文件库，**不标 `#[ignore]`**，进默认 `just test`）。
 
@@ -52,6 +53,7 @@ control pool 是「同一连接参数独立连接池」，**不是**独立本地
 
 - database 与 schema 分层；`list_schemas/list_tables/list_columns` 只允许当前 database，跨 database 返回 `error.driver.database_switch_required`。UI 对该 key 给「一键切换」引导：`connection_reconnect` 带 session 级 `databaseOverride` 重建连接（不落盘），**不做隐式重连**。
 - 版本基线：正式支持 15-18，最低 15；14 及以下 best-effort，不在连接阶段主动阻止。
+- SSL 默认 `Disable`；用户选择 Preferred / Required / Verify CA / Verify Identity 时经 `postgres_ssl.rs` 映射至 `PgConnectOptions` 并细分握手与证书校验错误。
 - **风险**：session 客户端截断 / 取消后事务大概率保不住（协议残留低频路径），session 验证失败即 `session_broken`，前端引导重建。
 
 ## SQLite 专属

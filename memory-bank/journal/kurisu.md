@@ -35,3 +35,13 @@
 ## 2026-10-05 — dogfood 修复
 
 按日志修了四件事，没扩到未测项。5.7 改列名用 `CHANGE COLUMN`，版本来自打开连接时的 `SELECT VERSION()`，不进 SQL 历史；读不到版本也走 CHANGE。SQLite `temp` 标 `temporary`，对比默认选 `isCurrent`。`SCAN CONSTANT` 不再当全表扫描。`tauri-plugin-updater` 锁到 2.11，和 npm 对齐。
+
+## 2026-12-25 — Phase 0～2 集中落地（SSH 增强 / 效率工作台 / PG 补齐 / Data Diff / Quick Chart / BYOK AI）
+
+按推荐立项优先级矩阵一次性完成 Phase 0～Phase 2 全部开发与真库集成验证（排除 Phase 3 发包与双语 UI）：
+
+- **Phase 0**：接通 `autoConnect` 启动按序连接（遇 passphrase 或报错即停、已有会话跳过），表单高级页未接入驱动的三项置灰标「规划中」；同步 `docs/`、`README*.md` 与 `CHANGELOG.md` 对齐全部 69 个 Tauri command。
+- **Phase 1**：设置页新增 SSH 信任主机检索/移除（重连重走 TOFU）、`~/.ssh/config` 单次只读导入（递归 `ProxyJump`）与 `SshAuth::Agent`；新增 `snippets.enc` 加密收藏夹（含 `:param` 词法填参与分享打包）、连接单层 `group` 分组与全局 `⌘K` 面板；补齐 PostgreSQL SSL 证书映射与建表预览/复制表/SQL Dump 的完整索引、`FOREIGN KEY`（整库导出拆至尾部 `ALTER TABLE`）与 `CHECK` 约束。
+- **Phase 2**：落地小表主键级单向 Data Diff（限同方言、显式主键、非二进制列且 ≤ 1 万行，补齐 PG 类型感知编辑绑定）、SQL 结果集 Quick Chart（折线/柱状/饼图与 PNG 导出）及默认关闭的 BYOK 内联 SQL 副驾驶（API Key 存 `secrets.enc`，后端 `ai.rs` 零引用 `db-driver` 硬隔离业务行数据）。
+- **防膨胀拆分与门禁**：拆出 `connection-form-*`、`connection-sidebar`、`result-table`、`src/lib/api/*`、`postgres_ssl`、`postgres_edits`、`data_diff` 等独立模块；`just check` 与 `just test-integration` 全绿（总计 554 项自动化测试通过）。
+

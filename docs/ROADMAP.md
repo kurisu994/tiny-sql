@@ -1,8 +1,8 @@
 ---
 title: tiny-sql 路线图
 version: 0.8.0
-status: awaiting-acceptance
-last_updated: 2026-08-28
+status: released
+last_updated: 2026-12-25
 ---
 
 # tiny-sql 路线图
@@ -24,10 +24,10 @@ v0.3  ✅ 已发布（2026-08-22）── 查询工作台 + 元数据检索 + �
 v0.4–v0.7  ✅ 已打进 v0.7.0（2026-08-24）── 表格编辑 / 结构变更 / 官方备份 / 对比拷贝 / 权限 / EXPLAIN
    │
    ▼
-v0.8  🚧 rc2 已发布（2026-08-28），待 GUI/RC 验收与正式切版 ── 连接只读 + 环境色 + 复制新表 / 单元格与 FK / RENAME / EXPLAIN 提示 + SQLite driver + 应用设置弹窗
+v0.8  ✅ 已发布（2026-08-29）── 连接只读 + 环境色 + 复制新表 / 单元格与 FK / RENAME / EXPLAIN 提示 + SQLite driver + 应用设置弹窗 + ER 画布
    │
    ▼
-v0.9+ ── 双向同步 + BI/AI + 平台与 crate 长期演进
+v0.9  🚧 main 已落地，待 GUI 验收后切版 ── Phase 0~2：autoConnect / SSH 信任主机·Config导入·Agent / 收藏夹·分组·⌘K / PG SSL·DDL / Data Diff / Quick Chart / BYOK AI（不含 Phase 3）
 ```
 
 时间预估按"作者业余时间 12-13 小时/周"计算。
@@ -161,11 +161,11 @@ v0.9+ ── 双向同步 + BI/AI + 平台与 crate 长期演进
 | FR-262 | MySQL 用户与权限 | P1 | 只管理数据库权限；密码哈希不进前端；PG 变更可降级 |
 | FR-222 | EXPLAIN 可读化 | P1 | 查询 tab 解释计划；ANALYZE 单独确认；不做监控采集 |
 
-### v0.8 — 防连错与查询补齐（rc2 已发布，待验收）
+### v0.8 — 防连错与查询补齐（已发布，2026-08-29）
 
 详细任务历史见 [progress.md v0.8 归档](../memory-bank/archive/2026-08/progress.md#v08-已交付周计划归档)；收口见 [PLAN](./PLAN.md)。
 
-**当前进度**：2026-08-24 六项 FR 编码完成；2026-08-25 追加 SQLite driver（三实现落地）；2026-08-26 发布 `v0.8.0-rc1`；2026-08-28 新增应用设置弹窗（`src/stores/settings-store.ts` + `src/components/settings-dialog.tsx`，localStorage 偏好，无新 Rust command）并发布 `v0.8.0-rc2`（prerelease，四平台构建成功，无 `latest.json`）。`just check` 全绿：vitest 190 / db-driver 单测 47 + SQLite integration 23。待 GUI 实测与正式切版。
+**发布事实**：2026-08-24 完成六项 FR 编码；2026-08-25 追加 SQLite driver（三实现落地）；2026-08-26 发布 `v0.8.0-rc1`；2026-08-28 新增应用设置弹窗（`src/stores/settings-store.ts` + `src/components/settings-dialog.tsx`）并发布 `v0.8.0-rc2`；2026-08-29 追加 ER 画布重做与 `db_schema_overview` 整库拉取后，正式打 tag `v0.8.0`（提交 `12d3aae`）完成四平台正式发布并生成 `latest.json`。此后 `main` 上已合入连接列表拖拽排序（`connection_reorder`）、工作台工具栏合并、测试连接分段延迟、编辑器光标单句执行（`⌘↩`）、编辑器高度拖拽、MySQL 5.7 `CHANGE COLUMN`（`db_server_version`）与 SQLite `temp` / `SCAN CONSTANT` 修复，以及 Phase 0 收口（接通 `autoConnect` 与高级表单未实现项置灰标注「规划中」），待随下一版本发布。
 
 | ID | 功能 | 优先级 | 范围边界 |
 |---|---|---|---|
@@ -176,15 +176,24 @@ v0.9+ ── 双向同步 + BI/AI + 平台与 crate 长期演进
 | FR-274 | RENAME COLUMN 预览 | P1 | 可整项降级；仍不换主键 |
 | FR-275 | EXPLAIN 读后提示 | P1 | 只标注危险节点；不做监控采集 |
 
-### v0.9+ — 双向同步与高级工作台
+### v0.9 — 效率工作台、PG 补齐与安全 AI（Phase 0~2 已在 main 落地，待 GUI 验收）
 
-| ID | 功能 | 优先级 | 范围边界 |
-|---|---|---|---|
-| FR-261c | 双向 / 行级同步与冲突合并 | P1 | 不自动执行破坏性变更 |
-| FR-264 | BI 图表与仪表板 | P2 | 面向查询结果的本地可视化 |
-| FR-265 | Schema-aware AI Assistant | P2 | 发送 schema / SQL 前必须提示数据边界 |
+**当前进度**：Phase 0（`autoConnect` 接线 + 高级页未实现项置灰标注「规划中」）、Phase 1（SSH 信任主机 / `~/.ssh/config` 只读导入 / `SshAuth::Agent`、加密 SQL 收藏夹 `snippets.enc`、连接单层分组与 `⌘K` 全局面板、PostgreSQL SSL 接线与完整 DDL/Dump 重建）与 Phase 2（小表主键级单向 Data Diff `FR-261c`、Quick Chart `FR-264`、隐私优先 BYOK AI 副驾驶 `FR-265`）已全部完成编码落地；**明确排除 Phase 3（`ssh-multihop` 独立发布 crates.io 与中英双语 UI）**。待完成真机 GUI 实测后择机切版发布。
 
-以下工程与产品工作在 v0.3-v0.8+ 期间按反馈穿插，不与上面的 Navicat 日常替代主线抢 P0：
+| ID / 模块 | 功能 | 优先级 | 状态 | 范围边界 |
+|---|---|---|---|---|
+| Phase 0 | `autoConnect` 接线与高级表单清理 | P0 | ✅ 已落地 | 遇 passphrase 或连接错误立即中止；`readTimeout*` / `writeTimeout*` / `compressionEnabled` 置灰标注「规划中」 |
+| R2.1 | SSH 信任主机管理 | P1 | ✅ 已落地 | 设置页检索与移除自有 `known_hosts.json` 指纹；移除后下次连接强制重走 TOFU |
+| R2.2 | `~/.ssh/config` 只读导入 | P1 | ✅ 已落地 | 单次只读解析 `Host` 与递归 `ProxyJump`；严禁写回或监听配置文件 |
+| R2.3 | `SshAuth::Agent` 认证 | P1 | ✅ 已落地 | Unix `SSH_AUTH_SOCK` / Windows named pipe & Pageant 签名握手 |
+| R3.1 | 加密 SQL 收藏夹（`snippets.enc`） | P1 | ✅ 已落地 | 支持全局或绑定连接、`:param` 占位符填参执行、加密分享可选打包 |
+| R3.2 | 连接单层分组折叠与 `⌘K` 面板 | P1 | ✅ 已落地 | 仅单层分组 + 组内拖拽排序（不做多级目录树）；`⌘K` 匹配连接/表/收藏夹 |
+| R3.3 | PostgreSQL SSL 与完整 DDL/Dump | P0 | ✅ 已落地 | 接入 `PgConnectOptions` SSL 与证书路径；DDL/复制表/Dump 纳入索引、PK/UNIQUE/CHECK/FK |
+| **FR-261c** | 小表主键级单向 Data Diff | P1 | ✅ 已落地 | 限定同方言、显式主键、非二进制列且 ≤ 1 万行；单事务参数化同步，不支持双向冲突合并 |
+| **FR-264** | 查询结果 Quick Chart | P2 | ✅ 已落地 | 仅 SQL 结果工具栏即时切图（折线/柱状/饼图）与 PNG 复制/下载，不做持久化 Dashboard |
+| **FR-265** | 隐私优先 BYOK AI 副驾驶 | P2 | ✅ 已落地 | 默认关闭；API Key 加密存 `secrets.enc`；零业务行数据访问，全模式发送前预览上下文，不自动执行 SQL |
+
+以下工程与产品工作在 v0.3-v0.9 期间按反馈评估；**其中 `FR-210` 与 `FR-230` 已在当前 Phase 0–2 范围内明确排除**：
 
 ### 跨版本：平台扩展
 
@@ -198,7 +207,7 @@ v0.9+ ── 双向同步 + BI/AI + 平台与 crate 长期演进
 
 | ID | 功能 | 备注 |
 |---|---|---|
-| FR-210 | `ssh-multihop` 独立 publish 到 crates.io | 需要：API 文档、example、CI 覆盖率、CHANGELOG |
+| FR-210 | `ssh-multihop` 独立 publish 到 crates.io | **Phase 3 明确排除（当前不实施）**；未来若启动需补 API 文档、example、CI 覆盖率、CHANGELOG |
 | FR-211 | `db-driver` 独立 publish | 已满足前置（MySQL + PG + SQLite 三实现） |
 
 ### 跨版本：既有高级功能
@@ -215,7 +224,7 @@ v0.9+ ── 双向同步 + BI/AI + 平台与 crate 长期演进
 
 | ID | 功能 | 备注 |
 |---|---|---|
-| FR-230 | 英文 UI（en） | i18next bundle 填齐 |
+| FR-230 | 英文 UI（en） | **Phase 3 明确排除（当前不实施，保持 zh-CN UI + `README_EN.md`）** |
 | FR-231 | 繁体中文 / 日文 | 看社区翻译贡献 |
 
 ---

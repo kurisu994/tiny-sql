@@ -11,7 +11,7 @@ paths:
 
 ## 链路模型
 
-OpenSSH ProxyJump 等效：
+OpenSSH ProxyJump 等效（另附 `agent.rs` 支持 `SshAuth::Agent` 走 Unix `SSH_AUTH_SOCK` / Windows named pipe & Pageant 签名握手，以及 `ssh_config.rs` 单次只读解析 `~/.ssh/config` 与递归 `ProxyJump` 链供表单导入，严禁写回 `~/.ssh`）：
 
 - `hops[0]` 用 `TcpStream` 直连；
 - `hops[i]` 在 `hops[i-1]` 的 channel `into_stream()` 上跑嵌套 SSH；
@@ -51,7 +51,7 @@ RTT 只能描述为「本机累计到第 N 跳 SSH session 的 global-request �
 ## 错误模型
 
 - 错误用 `thiserror`，每个变体绑定稳定 i18n key（`#[error("error.ssh.connect_failed")]`）；**i18n key 是公开 API 契约，只能加不能改名**。
-- 与具体跳相关的 `SshTunnelError` 变体带 `hop_index: usize`；`NoHops` / `LocalListenFailed` 返回 `None`。
+- 与具体跳相关的 `SshTunnelError` 变体带 `hop_index: usize`（含 `AgentUnavailable { hop_index }`）；`NoHops` / `LocalListenFailed` 返回 `None`；`SshConfigError` 独立绑定 `error.ssh.config_*` / `error.ssh.proxyjump_cycle`。
 - Tauri command 用 `hop_index()` emit 拓扑状态，错误返回值只暴露稳定 i18n key。
 - TOFU host key 校验走自有 `known_hosts.json`，指纹变更硬拒绝（见 12 号规范）。
 

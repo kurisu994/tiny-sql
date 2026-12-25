@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml)
 
-**Status: the latest stable GitHub Release is v0.8.0 (incl. the SQLite driver, app settings, and the ER canvas); `main` carries post-v0.8.0 UX improvements that are not released yet (drag-to-reorder connections, merged workspace toolbar, test-connection latency), tracked under `[Unreleased]` in CHANGELOG.** GitHub Actions publishes installers for macOS (Apple Silicon / Intel), Windows x64, and Linux x64, plus signed update packages; stable releases also ship four-platform `latest.json`. See [CHANGELOG.md](./CHANGELOG.md) and [docs/ROADMAP.md](./docs/ROADMAP.md).
+**Status: the latest stable GitHub Release is v0.8.0 (incl. the SQLite driver, app settings, and the ER canvas); `main` carries post-v0.8.0 unreleased Phase 0–2 changes (SSH trusted hosts / read-only `~/.ssh/config` import / SSH Agent, encrypted SQL snippets with `:param` placeholders, single-layer connection groups & `⌘K` palette, PostgreSQL SSL & full DDL/Dump, primary-key Data Diff, Quick Chart, privacy-first BYOK AI copilot, auto-connect on startup, drag-to-reorder, cursor single-statement execution `⌘↩`, etc.), tracked under `[Unreleased]` in CHANGELOG.** GitHub Actions publishes installers for macOS (Apple Silicon / Intel), Windows x64, and Linux x64, plus signed update packages; stable releases also ship four-platform `latest.json`. See [CHANGELOG.md](./CHANGELOG.md) and [docs/ROADMAP.md](./docs/ROADMAP.md).
 
 ## Why another SQL client
 
@@ -25,32 +25,33 @@ Built for personal use, usable by colleagues, and open source. Free of charge, n
 
 **Connection & SSH**
 
-- N-hop SSH: password / private-key authentication, per-session passphrase caching (optional encrypted persistence), TOFU host key verification, and hard rejection on fingerprint changes.
+- N-hop SSH: password / private-key / SSH Agent authentication, per-session passphrase caching (optional encrypted persistence), TOFU host key verification, hard rejection on fingerprint changes, trusted-hosts management in Settings, and single-pass read-only `~/.ssh/config` import (with recursive `ProxyJump`); profiles support auto-connect on startup and single-layer sidebar grouping.
 - Visualized topology: local machine → N hops → database, showing per-hop `pending / connected / failed / lost` status and cumulative protocol RTT; keepalive detects disconnects within ~180s by default, with manual idempotent reconnect.
 
 **Database**
 
-- Three drivers: MySQL (5.7 / 8.0 / 8.4), PostgreSQL and SQLite, with per-connection dialect switching in the editor.
+- Three drivers: MySQL (5.7 / 8.0 / 8.4), PostgreSQL and SQLite, with per-connection dialect switching in the editor; PostgreSQL supports SSL modes & CA/client cert paths as well as full CREATE TABLE DDL preview, table cloning, and SQL dump including indexes, `PRIMARY KEY`, `UNIQUE`, `CHECK`, and `FOREIGN KEY`.
 - SQLite opens a local `.db` file directly: no host, no account, and no SSH tunnel involved.
 - Metadata tree: databases / schemas / tables / columns / indexes / constraints loaded on demand, plus object search.
 - Data browsing: server-side filtering / sorting / pagination (no full-table pulls), capped at 100,000 rows.
 
 **SQL editor**
 
-- CodeMirror with per-driver dialect highlighting (MySQL / PostgreSQL / SQLite), schema-aware completion, multi-statement execution and formatting; write-operation confirmation; cancellation via an independent control pool for network drivers (SQLite uses its native progress handler).
+- CodeMirror with per-driver dialect highlighting (MySQL / PostgreSQL / SQLite), schema-aware completion, multi-statement execution and formatting; Run / ⌘↩ executes only the statement under the cursor (or selection), while "Run All" executes the full script; resizable SQL editor height persisted locally; write-operation confirmation; cancellation via an independent control pool for network drivers (SQLite uses its native progress handler).
 - Reliable transactions: `BEGIN` / `COMMIT` / `ROLLBACK` on an exclusive session.
-- SQL file open / save / recent files; SQL history (last 100 entries, encrypted at rest).
+- SQL file open / save / recent files; SQL history (last 100 entries, encrypted at rest); encrypted SQL snippets (`snippets.enc`, global or per-connection, with `:param` placeholders and optional encrypted share bundling); global `⌘K` quick palette for connections, tables, and snippets.
+- Privacy-first BYOK AI copilot (disabled by default): supports OpenAI-compatible endpoints or local Ollama (API key encrypted in `secrets.enc`), strictly isolated from business row data—sending only DDL summaries and SQL/error/EXPLAIN text after a mandatory context preview; supports `⌘I` inline generation, error diagnosis, and EXPLAIN index suggestions while keeping all execution guardrails local and deterministic.
 
 **Data workflows**
 
-- Query result export to CSV / Excel (streamed server-side, distinguishing SQL NULL from empty strings).
+- Query result export to CSV / Excel (streamed server-side, distinguishing SQL NULL from empty strings); Quick Chart toggle in the SQL result toolbar with automatic dimension/numeric column detection for line/bar/pie SVG charts and PNG copy/download.
 - Safe table editing: primary-key single tables only, dirty staging + single-transaction batch commit.
 - Structure view / DDL preview / create and alter table / index designer.
 - CSV import + SQL dump import/export; official mysqldump/pg_dump/sqlite3 backup (local tools required).
-- Encrypted connection sharing; two-connection schema diff and reviewable sync SQL; read-only ER diagram.
+- Encrypted connection sharing (independent passphrase, optionally bundling per-connection SQL snippets); two-connection schema diff, reviewable sync SQL, and primary-key one-way Data Diff (≤ 10,000 rows, single-transaction parameterized DML); read-only ER diagram.
 - Same-dialect table copy (append or truncate-then-insert; target name must be typed); MySQL privilege preview (PostgreSQL roles are read-only); EXPLAIN plan tree (ANALYZE requires confirmation).
-- Per-connection app-level read-only switch and env tags; clone table in the same database; cell inspector with FK jump; previewable RENAME COLUMN for non-PK columns.
-- Settings dialog (macOS menu `⌘,`): auto-check for updates, update proxy, default page size for data browsing, SQL editor font size, write-confirmation toggle, and a master-password entry; changes take effect immediately.
+- Per-connection app-level read-only switch and env tags; clone table in the same database; cell inspector with FK jump; previewable column rename for non-PK columns (`RENAME COLUMN` on MySQL 8.0+ / PostgreSQL / SQLite, `CHANGE COLUMN` on MySQL 5.7).
+- Settings dialog (macOS menu `⌘,`): auto-check for updates, update proxy, default page size for data browsing, SQL editor font size, write-confirmation toggle, master-password entry, SSH trusted hosts management, and BYOK AI configuration; changes take effect immediately.
 
 **Security & distribution**
 
@@ -134,7 +135,7 @@ src/                        # frontend source (Next.js App Router)
 ├── components/             # business components (connection form / schema tree / SQL editor / topology graph, etc.)
 ├── lib/                    # tauri-api / ddl / connection-meta / clone-table / cell-inspect / explain
 ├── stores/                 # zustand (connection / security / session / confirm)
-└── hooks/                  # use-update-checker / use-column-widths
+└── hooks/                  # use-auto-connect / use-drag-sort / use-update-checker / use-column-widths
 
 docs/                       # project documentation
 ├── REQUIREMENTS.md         # requirements
@@ -152,7 +153,7 @@ justfile                    # project command entry point
 
 v0.8.0 provides `.dmg` for **macOS (Apple Silicon + Intel)**, `.exe` for **Windows x64**, and `.AppImage` for **Linux x64**.
 
-The post-v0.8.0 UX improvements (drag-to-reorder connections, merged workspace toolbar, test-connection latency) are not released yet and currently require a local build.
+The post-v0.8.0 unreleased Phase 0–2 changes (SSH trusted hosts / config import / Agent auth, encrypted SQL snippets, connection grouping & `⌘K` palette, PostgreSQL SSL & full DDL/Dump, Data Diff, Quick Chart, BYOK AI copilot, auto-connect on startup, drag-to-reorder, cursor single-statement execution `⌘↩`, etc.) currently require a local build.
 
 Stable releases ship with `latest.json` and signed update packages on GitHub Releases; in-app auto-update only follows the latest stable release on GitHub. `v*-rc*`, beta, and alpha pre-releases still require manual download and verification.
 

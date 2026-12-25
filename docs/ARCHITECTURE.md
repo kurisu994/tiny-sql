@@ -1,8 +1,8 @@
 ---
 title: tiny-sql 架构设计
 version: 0.8.0
-status: awaiting-acceptance
-last_updated: 2026-08-28
+status: released
+last_updated: 2026-12-25
 ---
 
 # tiny-sql 架构设计
@@ -30,15 +30,20 @@ last_updated: 2026-08-28
 tiny-sql/
 ├── Cargo.toml                     # workspace 根，列 members
 ├── crates/
-│   ├── ssh-multihop/              # SSH 多跳隧道 crate（fork 自 redis-desktop-client）
+│   ├── ssh-multihop/              # SSH 多跳隧道 crate（Tauri-free）
 │   │   ├── Cargo.toml
-│   │   └── src/lib.rs
+│   │   └── src/
+│   │       ├── lib.rs             # N 跳隧道、keepalive、RTT 采样、SshTunnelError
+│   │       ├── agent.rs           # SshAuth::Agent（SSH_AUTH_SOCK / named pipe / Pageant）
+│   │       └── ssh_config.rs      # ~/.ssh/config 单次只读解析与 ProxyJump 递归展开
 │   └── db-driver/                 # 数据库 driver 抽象 crate
 │       ├── Cargo.toml
 │       ├── src/lib.rs             # 公共契约 + MySqlDriver + SQL guard + 多语句拆分器
-│       ├── src/postgres.rs        # PostgresDriver metadata/query/cancel/browse/session
+│       ├── src/postgres.rs        # PostgresDriver metadata/query/cancel/browse/session/类型感知编辑
+│       ├── src/postgres_ssl.rs    # PostgresTlsMode、PgConnectOptions 证书接线与 TLS 错误分类
 │       ├── src/sqlite.rs          # SqliteDriver（本地文件库，progress handler 取消）
 │       ├── src/session.rs         # DriverSession 独占 session 契约（FR-244）
+│       ├── src/data_diff.rs       # 小表主键级单向数据对比引擎（1 万行上限，FR-261c）
 │       └── tests/                 # MySQL/PostgreSQL 本地 integration（#[ignore]）
 │                                  # + SQLite integration（临时文件库，默认运行）
 ├── src-tauri/                     # Tauri 壳（Cargo.toml 是 workspace 成员）
@@ -48,37 +53,43 @@ tiny-sql/
 │   ├── icons/
 │   └── src/
 │       ├── main.rs
-│       ├── lib.rs                # Tauri 入口 + 全部 #[tauri::command] 注册
+│       ├── lib.rs                # Tauri 入口 + 全部 #[tauri::command] 注册（69 个）
+│       ├── ai.rs                 # BYOK AI 请求构造与 OpenAI/Ollama HTTP 客户端（零行数据隔离）
 │       ├── commands/             # tauri command 层
-│       │   ├── connection.rs     # connection_create / list / update / delete / test / open / reconnect / close
-│       │   ├── query.rs          # db_list_* / db_query / db_query_many / db_browse_table / db_apply_table_edits / db_create_database
+│       │   ├── connection.rs     # connection_create / list / update / reorder / delete / test / open / reconnect / close
+│       │   ├── ssh.rs            # ssh_known_hosts_* / ssh_config_*（信任主机管理 + ~/.ssh/config 导入）
+│       │   ├── snippets.rs       # snippet_list / upsert / delete（SQL 收藏夹）
+│       │   ├── query.rs          # db_list_* / db_server_version / db_schema_overview / db_query / db_query_many / db_browse_table / db_apply_table_edits / db_create_database
 │       │   ├── transaction.rs    # transaction_begin / query / commit / rollback / close（FR-244）
 │       │   ├── import.rs         # csv_import_preview / db_import_csv（FR-252）
-│       │   ├── dump.rs           # db_export_dump / db_import_dump（FR-252）
+│       │   ├── dump.rs           # db_export_dump / db_import_dump（FR-252；含 PG 完整 DDL 与尾部外键）
 │       │   ├── backup.rs         # backup_probe_tools / db_backup_export / db_backup_restore（FR-260）
 │       │   ├── copy.rs           # db_copy_preview / db_copy_table_rows（FR-266）
+│       │   ├── data_diff.rs      # db_data_diff_compare / db_data_diff_apply（FR-261c）
 │       │   ├── privilege.rs      # db_list_accounts / db_show_grants（FR-262）
-│       │   ├── share.rs          # connection_share_export / preview / import（FR-221）
+│       │   ├── share.rs          # connection_share_export / preview / import（FR-221 + 可选收藏夹打包）
 │       │   ├── sql_file.rs       # sql_file_read / write / recent_list / touch / remove（FR-240）
 │       │   ├── security.rs       # security_status / setup / unlock / lock / disable / reset（FR-102）
 │       │   ├── history.rs        # history_list / history_clear（FR-106）
 │       │   ├── export.rs         # db_export_query（CSV / Excel 流式导出，FR-107）
+│       │   ├── ai.rs             # ai_get_key_status / ai_set_api_key / ai_assist（FR-265）
 │       │   └── ssh_tofu.rs       # ssh_tofu_decision
 │       ├── config/
 │       │   ├── encryption.rs     # AES-GCM 加密 + master key / Argon2id 主密码 KDF
-│       │   ├── store.rs          # 连接配置序列化（扁平 Vec<StoredConnection>，v1/v2 envelope 嗅探）
+│       │   ├── store.rs          # 连接配置序列化（扁平 Vec<StoredConnection>，含 group，v1/v2 envelope）
 │       │   ├── history.rs        # SQL 历史加密落盘（history.enc，100 条上限）
+│       │   ├── snippets.rs       # SQL 收藏夹加密落盘（snippets.enc）
 │       │   ├── recent_files.rs   # 最近 SQL 文件列表（recent_files.json 明文，FR-240）
-│       │   └── ssh_known_hosts.rs # 自有 known_hosts.json
-│       ├── security.rs           # SecurityManager（主密码状态机 / 迁移回滚 / secrets map）
+│       │   └── ssh_known_hosts.rs # 自有 known_hosts.json（list / remove / trust）
+│       ├── security.rs           # SecurityManager（主密码状态机 / 迁移回滚 / secrets.enc）
 │       ├── tofu.rs               # SshTofuManager（TOFU 决策通道）
-│       └── state.rs              # AppState（连接注册表 / 事务 session / passphrase 缓存 / security / history / recent_files）
+│       └── state.rs              # AppState（连接注册表 / 事务 session / passphrase 缓存 / security / history / snippets / recent_files）
 ├── src/                           # Next.js 16 前端
-│   ├── app/                       # App Router pages
-│   ├── components/                # 含 compare-view / er-view / privilege-view / alter-table / backup / share
-│   ├── lib/                       # tauri-api / ddl / schema-diff / schema-sync / schema-er / table-copy / privilege / explain
-│   ├── stores/                    # session.openSessions：切换焦点不关旧连接
-│   └── hooks/
+│   ├── app/                       # App Router pages（含 ⌘K 面板与 useAutoConnect 挂载）
+│   ├── components/                # connection-form-{ssh,ssl,advanced} / connection-sidebar / command-palette / snippet-* / data-diff-view / quick-chart-panel / result-table / ai-inline-bar / settings-{trusted-hosts,ai-tab} / ssh-config-import-dialog / compare-view / er-view / privilege-view / alter-table / backup / share
+│   ├── lib/                       # tauri-api / api/{ssh,snippets,data-diff,ai} / connection-groups / command-palette / snippet-params / quick-chart / ai-context / ddl / clone-table / schema-diff / schema-sync / schema-er / table-copy / privilege / explain
+│   ├── stores/                    # connection（含 initialized）/ security / session（openSessions + workspace）/ snippet / settings / confirm
+│   └── hooks/                     # use-auto-connect / use-drag-sort / use-update-checker / use-column-widths
 ├── public/
 ├── package.json
 └── docs/                          # 本目录
@@ -300,7 +311,7 @@ src-tauri/src/
 | `shadcn` + `radix-ui` + `tailwindcss` 4 | UI 组件 |
 | `lucide-react` | 图标 |
 
-> 拓扑图当前用纯 CSS 线性布局，不引入 `@xyflow/react`；错误翻译 v0.1 用前端静态 `ERROR_ZH` map，完整 i18next runtime 留后续英文 UI 时接入。
+> 拓扑图当前用纯 CSS 线性布局，不引入 `@xyflow/react`；Quick Chart（FR-264）使用纯 SVG 轻量渲染折线图/柱状图/饼图，导出 PNG 时内联显式 Hex 配色与实心背景（不依赖 Tailwind class / CSS 变量），并通过同步传入 `ClipboardItem` 的 `Promise<Blob>` 兼容 WKWebView 剪贴板手势上下文（不支持时降级下载 PNG）；错误翻译当前用静态映射表，完整 i18next runtime 留待后续扩展。
 
 ### 2.4 前端 metadata cache（v0.2）
 
@@ -339,6 +350,8 @@ pub struct SshHop {
 pub enum SshAuth {
     Password(String),
     PrivateKey { path: String, passphrase: Option<String> },
+    /// 本机 SSH Agent 公钥签名握手（Unix: SSH_AUTH_SOCK；Windows: named pipe / Pageant）
+    Agent,
 }
 
 /// 建立 / 运行隧道所需的回调上下文 — 保持 ssh-multihop 不依赖 Tauri
@@ -363,8 +376,10 @@ pub enum SshTunnelError {
     NoHops,
     /// TCP 层连接失败（含 DNS 解析失败 / refused / timeout）
     ConnectFailed { hop_index: usize, reason: String },
-    /// 认证失败（密码错 / 私钥无权限）
+    /// 认证失败（密码错 / 私钥无权限 / Agent 无可用匹配密钥）
     AuthFailed { hop_index: usize },
+    /// 本机 SSH Agent 不可用（未设置 SSH_AUTH_SOCK 或连接失败）
+    AgentUnavailable { hop_index: usize },
     /// 私钥 passphrase 错
     InvalidPassphrase { hop_index: usize },
     /// 私钥文件不存在或不可读
@@ -407,13 +422,14 @@ pub async fn open(
 **实现要点**（来自 redis-desktop-client 复用 + tiny-sql 扩展）：
 
 1. **逐跳建立**：hops[0] 用 `TcpStream::connect` 直连；hops[1..] 用前一跳的 channel `into_stream()` 当 transport，给 `client::connect_stream` 用。
-2. **每跳认证**：`authenticate_hop()` 按 `auth_type` 分支调 password 或 publickey；publickey 自动协商 RSA 最佳 hash 算法。
+2. **每跳认证**：`authenticate_hop()` 按 `Password` / `PrivateKey` / `Agent` 分支认证：`PrivateKey` 自动协商 RSA 最佳 hash；`Agent` 通过 `crates/ssh-multihop/src/agent.rs` 连接 `SSH_AUTH_SOCK`（Windows 为 named pipe / Pageant），遍历 `request_identities()` 返回的公钥签名，仅对 RSA 公钥协商 hash，Ed25519/ECDSA 固定 `hash_alg = None`。
+3. **SSH Config 只读导入**：`crates/ssh-multihop/src/ssh_config.rs` 单次只读读取 `~/.ssh/config`（绝不写回或监听），按 OpenSSH 首次匹配语义合并多 `Host` 块字段、递归展开逗号分隔与 IPv6 的 `ProxyJump` 链并检测循环依赖（上限 16 跳），对 `Include` / `Match` / `ProxyCommand` 等指令生成非致命 `warnings` 提示。
 3. **session actor 全链路保活**：russh `Handle` 含非 `Sync` receiver，每跳由一个 session actor 独占；调用方只持可 clone 的 `SharedSession` 命令端。`SshTunnel._sessions` 保持整条链的 actor 引用，中间任何一跳提前结束都会使后续 transport channel 失活。
 4. **本地 listener loop**：`tokio::spawn` 的循环里 accept → `tokio::spawn` 一个新 task → 通过最后一跳 actor 打开 direct-tcpip → `copy_bidirectional(socket, stream)`。
 5. **keepalive task**（**FR-014**）：`TunnelContext.keepalive` 把高级设置转换为 russh `keepalive_interval` / `keepalive_max`，默认 60s / 连续 3 次；关闭时 interval 为 `None`。每跳另起轻量监控 task 周期只读 actor 的 `closed` 原子标记，session 退出后 emit `ssh:hop-status` `{status: "lost"}`，不会额外发送心跳。监控 task handle 存到 `SshTunnel.keepalive_tasks`，drop 时一起 abort；`TunnelHandler::disconnected`、accept monitor 与每跳原子标记分别覆盖 channel/首跳/worker 故障、正常关闭抑制和重复事件去重。
 6. **RTT task**（**FR-105**）：仅在 `TunnelContext.rtt_cb` 存在时为每跳启动低频采样；actor 调 russh `send_ping()` 测量 SSH global-request 往返时间。探测等待期间用有偏 `select!` 优先处理 direct-tcpip 命令，避免 RTT 超时阻塞数据库新连接；采样结果只走独立指标事件，不改变连接四态。
 
-**known_hosts 存储**：自有 store，路径 `~/Library/Application Support/tiny-sql/known_hosts.json`。结构为 `{ "host:port": "sha256:xxx", ... }`。**不读、不写** `~/.ssh/known_hosts`（NFR-012）。
+**known_hosts 存储**：自有 store，路径 `~/Library/Application Support/tiny-sql/known_hosts.json`。结构为 `{ "host:port": "sha256:xxx", ... }`。**不读、不写** `~/.ssh/known_hosts`（NFR-012）。支持 `list()` 与 `remove(host_port)` 管理条目；移除指纹后下次连接仍严格重新触发 TOFU 确认，不提供跳过开关。
 
 **单测覆盖**：
 - `SshTunnelError::i18n_key()` 稳定性（公开 API 契约）
@@ -637,13 +653,21 @@ pub enum DriverError {
 - **检查器 / FK（FR-273）**：纯前端；跳转复用 `browse_table` 筛选。
 - **RENAME / EXPLAIN 提示（FR-274 / FR-275）**：`ddl.ts` 对 MySQL 8+ / PostgreSQL / SQLite 生成 `RENAME COLUMN`，MySQL 5.7 生成 `CHANGE COLUMN`（版本来自打开连接时的 `SELECT VERSION()`，不进 SQL 历史）。树节点加 hint；`SCAN CONSTANT` 不是全表扫描。
 
+**Phase 1–2 扩展点说明（PG 补齐 / Data Diff / Quick Chart / BYOK AI）**：
+
+- **PostgreSQL SSL 接线（R3.3）**：`crates/db-driver/src/postgres_ssl.rs` 将 `SslConfig.mode`（`disabled` / `preferred` / `required` / `verify_ca` / `verify_identity`）映射为 `PostgresTlsMode` 并应用到 `PgConnectOptions::ssl_mode`、`ssl_root_cert`、`ssl_client_cert` 与 `ssl_client_key`；当 `ssl_mode != Disable` 时细分 `TlsVerifyFailed` / `TlsHandshakeFailed` 错误。
+- **PostgreSQL 完整 DDL、同库复制与 SQL Dump（R3.3）**：`src-tauri/src/commands/dump.rs` 的 `build_pg_full_ddl_parts` 与前端 `src/lib/ddl.ts` 基于 `list_columns` / `list_constraints` / `list_indexes` 纳入 `NOT NULL` / 默认值 / `PRIMARY KEY` / `UNIQUE` / `CHECK` / `FOREIGN KEY` 与独立 `CREATE [UNIQUE] INDEX`（自动跳过 PK/UNIQUE 同名底层索引与空列表达式索引）；PG dump 对 `DROP TABLE IF EXISTS ... CASCADE` 与 `INSERT INTO` 强制带 `"schema".` 限定，多表全库 dump 将 `FOREIGN KEY` 拆为尾部 `ALTER TABLE ... ADD CONSTRAINT` 语句块以避免建表顺序冲突；同库复制表（`src/lib/clone-table.ts`）为新表显式约束与非主键索引生成不撞名名称并走 `db_query_many` 顺序执行。
+- **小表主键级单向 Data Diff（FR-261c）**：`crates/db-driver/src/data_diff.rs` + `src-tauri/src/commands/data_diff.rs` 限定两条已打开的同方言连接、双方显式主键且与 `shared_columns` 匹配、禁止二进制/不可解码列（`BYTEA`/`BLOB`/`BINARY`/`VARBINARY`/`BIT` 或 `<N bytes>`/`<unsupported>`）、强制单表上限 `DATA_DIFF_MAX_ROWS = 10_000`（同时校验 `total` 与 `has_next_page` 防止 `COUNT(*)` 超时绕过）。归并 `Added / Modified / Deleted` 行差异后，同步写回走 `db_data_diff_apply`（校验目标非只读 + 列/PK 白名单，并由 `Driver::apply_table_edits` 在单事务内参数化执行；`PostgresDriver::apply_table_edits` 结合 `list_columns` 元数据做类型感知绑定，防止 `"007"` 被误转为整数或 `UUID`/`DATE`/`NUMERIC`/`JSONB` 二进制协议失败）。
+- **查询结果 Quick Chart（FR-264）**：仅在 SQL 查询结果工具栏提供「图表 / 表格」切换开关（表浏览不开启，不做持久化 Dashboard）。`src/lib/quick-chart.ts` 采样前 500 行自动识别数值列与维度列（时间/文本列优先，单数值列回退 `#1..#N` 行号，默认最多 200 点），支持折线图 / 柱状图 / 饼图与独立 SVG 导出 PNG。
+- **隐私优先 BYOK AI 副驾驶（FR-265）**：`src-tauri/src/ai.rs` + `src-tauri/src/commands/ai.rs` 默认关闭（`enabled == false` 直接返回 `error.ai.disabled`），仅接收表 DDL 摘要（`AiTableSchema`）、SQL、报错与 EXPLAIN 文本，**严禁引入或访问 `db_driver` / `RowSet` / 业务行数据**；支持 OpenAI 兼容接口（45s 超时 + `rustls` ring provider）与本地 Ollama（允许免 Key）。前端全模式（`⌘I` 生成 / 报错诊断 / EXPLAIN 优化）在发送前展示上下文预览，返回 SQL 仅填回编辑器或预览卡片，执行仍 100% 受本地 `needsWriteConfirmation` / `readOnly` 护栏控制。
+
 `DatabaseMeta.is_current` 与 `SchemaMeta.is_default` 是不同语义；`MetadataScope` 不把 MySQL 的 database/schema 同义关系强加给 PostgreSQL。MySQL scope 只携带 database，PostgreSQL scope 必须同时携带当前 database 与 schema。PostgreSQL 无法在一条连接上切换 database，请求非当前 database 时返回 `error.driver.database_switch_required`，由应用层重建目标连接。
 
 `DriverError` 的原始 sqlx 信息只保存在后端变体字段中，`Display` 与 Tauri IPC 均只输出稳定 i18n key；前端不得依赖或展示 driver 原文。这样调试信息不会因 `to_string()` 被意外带到用户界面，公共 key 仍保持只能新增、不能改名。
 
 **MySqlDriver 实现**：内部用 `sqlx::MySqlPool`（max_connections = 5）。`connect_with_settings` 用 `MySqlConnectOptions` 分字段传参（host/port/user/password/database + SSL + 超时），避免 URL 拼接带来的密码特殊字符编码问题；SSL 默认禁用，但用户显式选择 Preferred / Required / Verify CA / Verify Identity 时会把模式和证书路径传给 sqlx。该链路已有单元测试与配置接线；真实 TLS MySQL 服务器（含双向证书）正反例已于 v0.2 验收通过（V2-T4.3）。`connect_url` 接受 `mysql://` URL，仅用于 integration 测试等场景。`list_databases` 查 `information_schema.schemata`，`list_tables` 查 `information_schema.tables`。
 
-**PostgresDriver 实现**：位于独立 `src/postgres.rs`。显式连接使用 `PgConnectOptions::new_without_pgpass()`，不会在密码为空时静默读取用户 `~/.pgpass`；metadata 分别查询 `pg_database`、`pg_namespace`、`pg_class` 与 `pg_attribute`，保留 database/schema 两层语义。query 支持 PostgreSQL `TABLE` / `VALUES`、dollar-quoted body、数据修改 CTE 与 DML `RETURNING`；结果覆盖 NULL、日期时间、整数/浮点/NUMERIC、JSON/JSONB、文本与 BYTEA。后端契约与 AppState/Tauri/UI 已接线；真实 Tauri 直连和 1 跳 SSH 验收已通过（V2-T3.4）。
+**PostgresDriver 实现**：位于独立 `src/postgres.rs` 与 `src/postgres_ssl.rs`。显式连接使用 `PgConnectOptions::new_without_pgpass()`，不会在密码为空时静默读取用户 `~/.pgpass`，并已接入 `ssl_mode` 与 CA / 客户端证书 / 私钥路径（`verify_ca` / `verify_identity` 等）；metadata 分别查询 `pg_database`、`pg_namespace`、`pg_class`、`pg_attribute`、`pg_index` 与 `pg_constraint`，保留 database/schema 两层语义。query 支持 PostgreSQL `TABLE` / `VALUES`、dollar-quoted body、数据修改 CTE 与 DML `RETURNING`；结果覆盖 NULL、日期时间、整数/浮点/NUMERIC、JSON/JSONB、文本与 BYTEA；`apply_table_edits` 结合列类型做类型感知绑定。后端契约与 AppState/Tauri/UI 已接线。
 
 **取消的独立 control pool（网络型 driver）**：MySQL 与 PostgreSQL 在主 pool 外各持有 max=1 的 control pool。MySQL 记录 `CONNECTION_ID()` 后发 `KILL QUERY <id>`；PostgreSQL 记录 `pg_backend_pid()` 后由同账号调用 `pg_cancel_backend($1)`。SQLite 没有服务端可发取消指令，改用连接内原生 progress handler（回调返回 `false` 即 `SQLITE_INTERRUPT`），**不持有 control pool**（见 §1.1）。取消或客户端无服务端 LIMIT 截断后，PostgreSQL 将执行连接标为 `close_on_drop`，避免未消费协议消息污染 pool。control pool 与主 pool 使用同一连接参数/隧道本地端口，但状态解耦，主 pool 满时仍能取消。
 
@@ -683,61 +707,79 @@ impl OpenConnection {
 
 ### 3.3 src-tauri/commands
 
-当前前后端各注册 **54** 个 command（以 `src-tauri/src/lib.rs` 的 `generate_handler!` 与 `src/lib/tauri-api.ts` 为准）。多数查询/编辑/备份/拷贝/权限命令返回 `Result<T, QueryCommandError>`，载荷为 `{ key, line?, editIndex? }`；部分连接/元数据路径仍返回稳定 i18n key 字符串。前端用 `ERROR_ZH` map 翻译，禁止展示 sqlx/数据库原文。
+当前前后端共注册 **69** 个 command（以 `src-tauri/src/lib.rs` 的 `generate_handler!` 为准，前端封装位于 `src/lib/tauri-api.ts` 与 `src/lib/api/{ssh,snippets,data-diff,ai}.ts`）。多数查询/编辑/备份/拷贝/对比/AI 命令返回 `Result<T, QueryCommandError>`，载荷为 `{ key, line?, editIndex? }`；部分连接/元数据/安全/收藏夹路径仍返回稳定 i18n key 字符串。前端按稳定 key 翻译为中文，禁止展示 sqlx/数据库原文。
 
 | Command | 输入 | 输出 | 描述 |
 |---|---|---|---|
-| `connection_create` | `(name, config)` | `StoredConnection` | 后端生成 uuid，返回完整记录 |
-| `connection_update` | `(connection)` | `()` | 同上 |
+| `connection_create` | `input` | `StoredConnection` | 后端生成 uuid，返回完整记录 |
+| `connection_update` | `connection` | `()` | 同上 |
 | `connection_list` | - | `Vec<StoredConnection>` | 按手动排序 `sortOrder` 升序，未排序的排在其后并按最近使用倒序；返回完整配置（含解密后的 password）供前端编辑回显，落盘已整体加密 |
-| `connection_reorder` | `ids` | - | 按前端拖拽后的完整 id 顺序重写 `sortOrder`，未出现的 id 保持原值 |
+| `connection_reorder` | `ids` | `()` | 按前端拖拽后的完整 id 顺序重写 `sortOrder`，未出现的 id 保持原值 |
 | `connection_delete` | `id` | `()` | 加密落盘后删 |
-| `connection_test` | `(config, passphrase?)` | `ConnectionTestReport` | 建立链路（同样走 TOFU 校验）→ SELECT 1 → 销毁；返回 `tunnelMs?` / `connectMs` / `pingMs` / `totalMs` 四段耗时（ms，f64）；passphrase 只用于本次测试，不持久化或缓存 |
+| `connection_test` | `(input, passphrase?)` | `ConnectionTestReport` | 建立链路（同样走 TOFU 校验）→ SELECT 1 → 销毁；返回 `tunnelMs?` / `connectMs` / `pingMs` / `totalMs` 四段耗时（ms，f64）；passphrase 只用于本次测试，不持久化或缓存 |
 | `connection_open` | `(id, passphrase?, remember_passphrase?)` | `session_id` | 建立持久连接并注册到 AppState；remember_passphrase 在主密码解锁时加密持久化 passphrase |
 | `connection_reconnect` | `(id, expected_session_id?, passphrase?, database_override?)` | `session_id` | 仅在期望 session 仍为当前值时取消旧查询、关闭旧 pool/tunnel 并建立新 session；`database_override` 仅本次 session 生效 |
 | `connection_close` | `(id, expected_session_id?)` | `()` | 仅关闭匹配 session；迟到关闭幂等忽略 |
 | `db_create_database` | `(id, name, charset?, collation?)` | `()` | MySQL 专属创建 database；其他 driver 返回不支持 |
 | `db_list_databases` | `id` | `Vec<DatabaseMeta>` | 列出 database |
+| `db_server_version` | `id` | `Option<String>` | MySQL 返回 `SELECT VERSION()`，其他 driver 返回 null；不写入 SQL 历史 |
 | `db_list_schemas` | `(id, database)` | `Vec<SchemaMeta>` | 列出 schema |
 | `db_list_tables` | `(id, database, schema?)` | `Vec<TableMeta>` | 列出 table |
 | `db_list_columns` | `(id, database, schema?, table)` | `Vec<ColumnMeta>` | 列出 column |
+| `db_schema_overview` | `(id, database, schema?)` | `Vec<TableOverview>` | 一次性拉取作用域内所有表的列与约束（ER 画布首屏批量加载，FR-263） |
 | `db_query` | `(id, sql, query_id?, row_limit?, allow_write?, schema?)` | `RowSet` | 执行 SQL，结束时自动写入 SQL 历史（FR-106） |
 | `db_query_cancel` | `query_id` | `()` | 取消正在跑的 query |
 | `db_query_many` | `(id, sql, query_id?, allow_write?, schema?)` | `MultiQueryResult` | 多语句脚本逐条执行（FR-243）；首错/取消中止，后续 skipped |
-| `db_browse_table` | `(id, database, schema?, table, filters, order?, limit?, offset?)` | `TableBrowseResult` | 服务端筛选/排序/分页浏览表数据（FR-242）；列名白名单强制校验 |
-| `db_apply_table_edits` | `(id, database, schema?, table, pk_columns, edits)` | `ApplyEditsResult` | 短事务批量应用表编辑（FR-250）；列白名单强制，失败/冲突错误携带 `editIndex` |
+| `db_browse_table` | `(id, input)` | `TableBrowseResult` | 服务端筛选/排序/分页浏览表数据（FR-242）；列名白名单强制校验 |
+| `db_apply_table_edits` | `(id, input)` | `ApplyEditsResult` | 短事务批量应用表编辑（FR-250）；列白名单强制，失败/冲突错误携带 `editIndex` |
 | `csv_import_preview` | `(path, has_header, max_rows?)` | `CsvPreview` | CSV 解析预览（表头 + 前 N 行 + 总行数，FR-252） |
-| `db_import_csv` | `(id, database, schema?, table, path, mapping, has_header, skip_errors)` | `CsvImportResult` | CSV 分批导入（FR-252）；中止模式批内事务回滚，跳过模式收集失败行号 |
-| `db_export_dump` | `(id, database, schema?, table?, path)` | `ExportDumpResult` | SQL dump 导出：DDL + 多行 VALUES INSERT 流式写文件（FR-252） |
-| `db_import_dump` | `(id, database, schema?, path)` | `ImportDumpResult` | SQL dump 导入：流式分句逐条执行（FR-252）；失败返回语句序号 + 截断预览 |
-| `backup_probe_tools` | `(id, dump_path?, client_path?)` | `BackupProbeResult` | 探测官方备份/恢复工具（FR-260） |
-| `db_backup_export` | `(id, database, schema?, table?, path, dump_path?, query_id?)` | `BackupJobResult` | 官方工具导出备份，进度事件 `backup:progress` |
-| `db_backup_restore` | `(id, database, confirm_database, schema?, path, client_path?, query_id?)` | `BackupJobResult` | 官方工具恢复；库名不一致拒绝 |
-| `connection_share_export` | `(ids, password, path, include_private_keys)` | `()` | 独立口令导出连接分享文件（FR-221） |
-| `connection_share_preview` | `(path, password)` | `SharePreviewResult` | 预览分享文件（无 secret） |
-| `connection_share_import` | `(path, password)` | `usize` | 导入分享连接，生成新 id |
-| `db_copy_preview` | `(source, dest)` | `CopyPreviewResult` | 表拷贝预览：列映射与行数（FR-266） |
-| `db_copy_table_rows` | `(source, dest, mode, confirm_target, query_id?)` | `CopyTableResult` | 分页拷贝；replace 先 TRUNCATE |
+| `db_import_csv` | `(id, input)` | `CsvImportResult` | CSV 分批导入（FR-252）；中止模式批内事务回滚，跳过模式收集失败行号 |
+| `db_export_dump` | `(id, input)` | `ExportDumpResult` | SQL dump 导出：DDL + 多行 VALUES INSERT 流式写文件（FR-252） |
+| `db_import_dump` | `(id, input)` | `ImportDumpResult` | SQL dump 导入：流式分句逐条执行（FR-252）；失败返回语句序号 + 截断预览 |
+| `backup_probe_tools` | `(id, input)` | `BackupProbeResult` | 探测官方备份/恢复工具（FR-260） |
+| `db_backup_export` | `(id, input)` | `BackupJobResult` | 官方工具导出备份，进度事件 `backup:progress` |
+| `db_backup_restore` | `(id, input)` | `BackupJobResult` | 官方工具恢复；库名不一致拒绝 |
+| `connection_share_export` | `input` | `()` | 独立口令导出连接分享文件（FR-221；`includeSnippets=true` 时附带选中连接绑定的 SQL 收藏片段） |
+| `connection_share_preview` | `input` | `SharePreviewResult` | 预览分享文件（含连接摘要与 `snippetCount`，无 secret） |
+| `connection_share_import` | `input` | `usize` | 导入分享连接（生成新 id 并重映射导入的绑定收藏片段 `connectionId`） |
+| `snippet_list` | - | `Vec<SqlSnippet>` | 列出全部 SQL 收藏片段（从 `snippets.enc` 解密加载，按更新时间倒序） |
+| `snippet_upsert` | `input` | `SqlSnippet` | 新增或更新一条 SQL 收藏片段（支持全局或绑定特定连接；校验非空标题/SQL） |
+| `snippet_delete` | `id` | `()` | 删除指定 id 的 SQL 收藏片段 |
+| `db_copy_preview` | `input` | `CopyPreviewResult` | 表拷贝预览：列映射与行数（FR-266） |
+| `db_copy_table_rows` | `input` | `CopyTableResult` | 分页拷贝；replace 先 TRUNCATE |
+| `db_data_diff_compare` | `input` | `DataDiffResult` | 同方言小表（≤ 1 万行、显式主键、非不透明列）主键级单向差异对比（FR-261c） |
+| `db_data_diff_apply` | `input` | `ApplyEditsResult` | 校验目标非只读与列/主键白名单后，单事务执行勾选的参数化 DML（FR-261c） |
 | `db_list_accounts` | `id` | `PrivilegeListResult` | MySQL 账号 / PG 角色（不含哈希，FR-262） |
-| `db_show_grants` | `(id, name, host?)` | `Vec<String>` | MySQL SHOW GRANTS |
+| `db_show_grants` | `(id, input)` | `Vec<String>` | MySQL SHOW GRANTS |
 | `db_list_indexes` | `(id, database, schema?, table)` | `Vec<IndexMeta>` | 列出表的索引（FR-241） |
 | `db_list_constraints` | `(id, database, schema?, table)` | `Vec<ConstraintMeta>` | 列出表的约束（FR-241） |
-| `transaction_begin` | `(id)` | `session_id` | 建立独占 session 并 BEGIN（FR-244） |
-| `transaction_query` | `(id, session_id, sql, query_id?, row_limit?, allow_write?, schema?)` | `TxQueryResult` | 事务 session 内执行 SQL，返回最新事务状态 |
-| `transaction_commit` / `transaction_rollback` | `(id, session_id)` | `()` | 提交 / 回滚事务 |
+| `transaction_begin` | `id` | `session_id` | 建立独占 session 并 BEGIN（FR-244） |
+| `transaction_query` | `(id, input)` | `TxQueryResult` | 事务 session 内执行 SQL，返回最新事务状态 |
+| `transaction_commit` | `(id, session_id)` | `()` | 提交事务 |
+| `transaction_rollback` | `(id, session_id)` | `()` | 回滚事务 |
 | `transaction_close` | `(id, session_id)` | `()` | 结束 session（未提交自动回滚）；连接关闭/重连时后端统一清理 |
-| `sql_file_read` / `sql_file_write` | `(path, content?)` | `String` / `()` | SQL 文件 UTF-8 读写（8MB 上限、原子替换，FR-240） |
-| `sql_file_recent_list` / `sql_file_recent_touch` / `sql_file_recent_remove` | `(path?)` | `Vec<RecentFileEntry>` / `()` | 最近文件列表（明文 recent_files.json，仅路径+时间） |
-| `db_export_query` | `(id, sql, format, path)` | `ExportResult` | 重新执行只读 SQL 并流式写文件（CSV/XLSX，FR-107） |
+| `sql_file_read` | `path` | `String` | 读取 SQL 文件（UTF-8，8MB 上限，FR-240） |
+| `sql_file_write` | `(path, content)` | `()` | 写入 SQL 文件（UTF-8，临时文件 + 原子替换，FR-240） |
+| `sql_file_recent_list` | - | `Vec<RecentFileEntry>` | 读取最近打开的 SQL 文件列表（明文 `recent_files.json`） |
+| `sql_file_recent_touch` | `path` | `()` | 记录一次打开 / 保存并置顶（FR-240） |
+| `sql_file_recent_remove` | `path` | `()` | 从最近文件列表中移除失效路径 |
+| `db_export_query` | `(id, input)` | `ExportResult` | 重新执行只读 SQL 并流式写文件（CSV/XLSX，FR-107） |
 | `security_status` | - | `SecurityStatusPayload` | 查询主密码状态（disabled/locked/unlocked）与是否可持久化 passphrase |
 | `security_setup` | `password` | `()` | 设置主密码并把现有配置迁移到 v2 envelope（FR-102） |
 | `security_unlock` | `password` | `()` | 校验主密码并派生数据 key 驻留内存 |
 | `security_lock` | - | `()` | 清空内存派生 key，置为 Locked |
-| `security_disable` | `password` | `()` | 校验后迁回 v1 本地 key 加密并删除 secrets.enc |
+| `security_disable` | `password` | `()` | 校验后迁回 v1 本地 key 加密并恢复 AI API Key（删除 SSH passphrase） |
 | `security_reset` | - | `()` | 忘记主密码重置：删除全部加密数据回到 Disabled |
 | `history_list` | - | `Vec<HistoryEntry>` | 列出最近 100 条 SQL 执行历史（FR-106） |
 | `history_clear` | - | `()` | 清空全部 SQL 历史 |
 | `ssh_tofu_decision` | `(connection_id, hop_index, accept)` | `()` | TOFU 弹窗回调 |
+| `ssh_known_hosts_list` | - | `Vec<KnownHostEntry>` | 列出自有 `known_hosts.json` 中全部已信任主机指纹 |
+| `ssh_known_hosts_remove` | `host_port` | `bool` | 移除指定 `host:port` 指纹；移除后下次连接重新触发标准 TOFU 确认 |
+| `ssh_config_list_hosts` | - | `Vec<String>` | 单次只读列出 `~/.ssh/config` 中的具名 Host 别名 |
+| `ssh_config_resolve_host` | `alias` | `SshConfigImportResponse` | 单次只读解析 `~/.ssh/config` 中目标 Host 及递归 `ProxyJump` 多跳链路 |
+| `ai_get_key_status` | - | `bool` | 查询 `secrets.enc` 中是否已配置 BYOK AI API Key（绝不回传明文） |
+| `ai_set_api_key` | `api_key` | `()` | 保存或清空（空串）BYOK AI API Key 至加密存储 `secrets.enc` |
+| `ai_assist` | `input` | `AiAssistResult` | 调用 BYOK AI 副驾驶（仅接收 DDL 摘要与 SQL/报错/EXPLAIN 文本，零行数据访问） |
 
 ### 3.4 AppState
 
@@ -765,6 +807,8 @@ pub struct AppState {
     pub security: Arc<SecurityManager>,
     /// SQL 历史加密存储（FR-106，history.enc）
     pub history: HistoryStore,
+    /// SQL 收藏夹加密存储（snippets.enc）
+    pub snippets: SnippetStore,
     /// 最近打开的 SQL 文件列表（FR-240，明文路径）
     pub recent_files: RecentFilesStore,
 }
@@ -851,12 +895,13 @@ v0.1 每跳的生命周期简化为 **4 态**（FR-015），与 `ssh:hop-status`
 |---|---|---|---|
 | `NoHops` | `error.ssh.no_hops` | hops 数组为空 | 配置错误 toast |
 | `ConnectFailed { hop_index, reason }` | `error.ssh.connect_failed` | TCP connect 失败 / DNS 失败 | hop[i] 红边 |
-| `AuthFailed { hop_index }` | `error.ssh.auth_failed` | 密码错 / 私钥无权限 | hop[i] 红边 |
+| `AuthFailed { hop_index }` | `error.ssh.auth_failed` | 密码错 / 私钥无权限 / Agent 无匹配签名密钥 | hop[i] 红边 |
+| `AgentUnavailable { hop_index }` | `error.ssh.agent_unavailable` | 未设置 `SSH_AUTH_SOCK` 或本机 Agent 连接失败 | hop[i] 红边 |
 | `InvalidPassphrase { hop_index }` | `error.ssh.invalid_passphrase` | passphrase 错 | hop[i] 红边 + 重新弹 passphrase |
 | `KeyNotFound { hop_index }` | `error.ssh.key_not_found` | 私钥文件不存在 | hop[i] 红边 |
 | `ChannelOpenFailed { hop_index, reason }` | `error.ssh.channel_open_failed` | direct-tcpip 开启失败 | hop[i] 红边 |
 | `LocalListenFailed` | `error.ssh.local_listen_failed` | 本地端口绑定失败 | 全局错误 toast |
-| `InvalidAuthType { hop_index }` | `error.ssh.invalid_auth_type` | auth_type 不是 password/privateKey | 配置错误 toast |
+| `InvalidAuthType { hop_index }` | `error.ssh.invalid_auth_type` | auth_type 不是 password/privateKey/agent | 配置错误 toast |
 | `HostKeyMismatch { hop_index, host, port }` | `error.ssh.host_key_mismatch` | 已信任 host 公钥变更 | 硬拒绝，警告对话框 |
 | `HostKeyRejected { hop_index }` | `error.ssh.host_key_rejected` | 用户 TOFU 弹窗拒绝 / 120s 超时 | hop[i] 红边 |
 | **`TunnelLost { hop_index, reason }`** | `error.ssh.tunnel_lost` | keepalive 连续 3 次失败（**FR-014**） | hop[i] 闪烁红边 + toast |
@@ -967,7 +1012,7 @@ sqlx::MySqlPool (max_connections = 5)
 
 ## 5. 加密 store 设计
 
-> 应用纯 UI 偏好（设置弹窗：外观 / 自动检查更新 / 更新代理 / 默认分页 / 编辑器字号 / 写确认开关）**不走**本加密 store——它们是前端偏好，落 localStorage 键 `tiny-sql:settings`（见 `src/stores/settings-store.ts`），不含密钥与连接信息。外观 `theme` 为 `system` / `light` / `dark`，暗色通过 `<html class="dark">` 生效。
+> 应用纯 UI 偏好（设置弹窗：外观 / 自动检查更新 / 更新代理 / 默认分页 / 编辑器字号 / 写确认开关 / BYOK AI 启用开关、Provider、Base URL、Model）**不走**本加密 store——它们是前端偏好，落 localStorage 键 `tiny-sql:settings`（见 `src/stores/settings-store.ts`），不含 API Key、密钥或连接信息。外观 `theme` 为 `system` / `light` / `dark`，暗色通过 `<html class="dark">` 生效。
 
 ### 5.1 连接配置加密
 
@@ -988,8 +1033,9 @@ sqlx::MySqlPool (max_connections = 5)
 ~/Library/Application Support/tiny-sql/
 ├── security.json      # v2 才存在：明文 KDF 元信息 + verifier
 ├── connections.enc    # 连接配置（v1 纯密文 或 v2 envelope JSON）
-├── secrets.enc        # v2 才存在：SSH 私钥 passphrase map（FR-102）
-└── history.enc        # SQL 历史（FR-106，最近 100 条）
+├── secrets.enc        # v2 存 SSH 私钥 passphrase + AI API Key；v1 仅可存 AI API Key（FR-102 / FR-265）
+├── history.enc        # SQL 历史（FR-106，最近 100 条）
+└── snippets.enc       # SQL 收藏夹（全局或绑定连接的收藏 SQL 片段）
 
 v1 文件内容（base64）：[12 字节 nonce] + [N 字节 ciphertext] + [16 字节 tag]
 v2 envelope（自描述 JSON）：{ "v": 2, "nonce": "<base64 12B>", "data": "<base64 ct+tag>" }
@@ -1018,7 +1064,7 @@ v2 envelope（自描述 JSON）：{ "v": 2, "nonce": "<base64 12B>", "data": "<b
 
 **读写与锁定语义**：读取按文件实际格式自动嗅探（`{` 开头且含 `"v":2` → v2），v1 文件在解锁后仍可读；写入跟随当前模式（v1 模式写 v1，v2 解锁写 v2）。Locked 状态下一切加密文件读写返回稳定 key `error.security.locked`。
 
-**v1 → v2 迁移（V2-R03）**：`.bak` 备份 → 逐文件临时写 + `rename` 原子替换 → 最后写 `security.json` 作为提交点。任一步失败用 `.bak` 回滚；迁移中断（崩溃）后下次启动发现无 `security.json` 但存在 `.bak` 会自动还原，保证旧配置无损。关闭主密码则把数据迁回 v1 并删除 `secrets.enc`；「忘记主密码」的重置路径会删除全部加密数据文件，前端必须明确告知不可恢复。
+**v1 → v2 迁移（V2-R03）**：`.bak` 备份 → 逐文件临时写 + `rename` 原子替换（覆盖 `connections.enc`、`history.enc`、`snippets.enc` 与 `secrets.enc`）→ 最后写 `security.json` 作为提交点。任一步失败用 `.bak` 回滚；迁移中断（崩溃）后下次启动发现无 `security.json` 但存在 `.bak` 会自动还原，保证旧配置无损。关闭主密码则把 `connections.enc`、`history.enc`、`snippets.enc` 迁回 v1，同时对 `secrets.enc` 清除 SSH passphrase 仅保留 AI API Key（若无 AI Key 则删除 `secrets.enc`）；「忘记主密码」的重置路径会删除全部加密数据文件，前端必须明确告知不可恢复。
 
 ### 5.2 passphrase 存储（v0.2 起可选持久化）
 
@@ -1054,6 +1100,15 @@ ssh-multihop::open 调用时从 hops 构造里带出 passphrase 用于这次握�
 ### 5.4 最近 SQL 文件列表（FR-240）
 
 `recent_files.json` 明文存储（最多 20 条，置顶去重，原子写入）：只记录用户显式打开 / 保存的文件路径与时间戳。路径不属于敏感信息（与编辑器最近文件惯例一致）；SQL 内容永不随列表落盘。打开失败（文件已删除 / 无权限）时前端调 `sql_file_recent_remove` 清理失效项。
+
+### 5.5 SQL 收藏夹加密（`snippets.enc`）
+
+SQL 收藏片段整体加密落盘至 `snippets.enc`（扁平 `Vec<SqlSnippet>`，含 `id / title / sql / connectionId? / description / updatedAt`），与 `connections.enc`、`history.enc` 共享 `SecurityManager` 双时代加密通道与原子写入，同样受主密码锁定拦截（`error.security.locked`）与 v1↔v2 迁移/回滚事务保护。加密连接分享（`connection_share_export` / `import`）可选附带绑定连接的片段并在导入时重映射为新连接 `id`。
+
+### 5.6 BYOK AI API Key 存储与零行数据隔离（FR-265）
+
+- **密钥落盘**：`SecurityManager` 在 `secrets.enc` 中使用保留键 `__tiny_sql_ai_api_key__` 持久化 AI API Key。`Unlocked` 状态走 v2 主密码派生 key；`Disabled` 状态走 v1 本地 key（**仅限 AI Key**，SSH passphrase 仍严格保留 `error.security.master_required` 不变量）；`Locked` 状态一律拒绝读写（`error.security.locked`）。`clear_ai_api_key` 仅移除保留键并保留其他密钥条目（仅 map 为空时删文件）。API Key 永不落 `localStorage`、日志或明文返给前端，前端仅通过 `ai_get_key_status() -> bool` 感知配置状态。
+- **零行数据隔离**：`src-tauri/src/ai.rs` 与 `src-tauri/src/commands/ai.rs` 编译期不依赖 `db-driver` 也不接收 `RowSet`，请求载荷仅包含选中表的结构定义（`AiTableSchema`）、SQL、错误或 EXPLAIN 文本；前端默认完全关闭，启用后全模式均先弹出上下文预览再发送，返回 SQL 不自动执行。
 
 ---
 
@@ -1225,6 +1280,7 @@ interface StoredConnection {
   sortOrder?: number | null; // FR-003 手动排序序号，缺省 null 排在已排序记录之后
   readOnly?: boolean;    // FR-270，缺省 false
   env?: "none" | "prod" | "staging" | "dev"; // FR-271，缺省 none
+  group?: string | null; // 单层连接分组名（R3.2），null 表示未分组
 }
 
 interface SshConfig {
@@ -1236,7 +1292,7 @@ interface SshHop {
   host: string;
   port: number;
   username: string;
-  authType: "password" | "privateKey";
+  authType: "password" | "privateKey" | "agent";
   password?: string;            // 落盘
   privateKeyPath?: string;      // 落盘
   // passphrase 字段不落盘（NFR-011）
