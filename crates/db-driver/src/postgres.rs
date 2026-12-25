@@ -8,9 +8,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
-/// PostgreSQL 连接参数。TLS/证书配置在后续安全阶段统一补齐。
+/// PostgreSQL 连接参数，集中管理 SSL 模式、证书路径与建连超时。
 #[derive(Debug, Clone, Default)]
 pub struct PostgresConnectSettings {
+    /// SSL/TLS 连接模式，默认 Disable。
+    pub ssl_mode: PostgresTlsMode,
+    /// CA 根证书路径（VerifyCa / VerifyFull 时校验服务端证书链）。
+    pub ssl_root_cert_path: Option<String>,
+    /// 客户端证书路径（双向 TLS mTLS 认证）。
+    pub ssl_client_cert_path: Option<String>,
+    /// 客户端私钥路径（双向 TLS mTLS 认证）。
+    pub ssl_client_key_path: Option<String>,
     /// 建立连接池的整体超时；`None` 表示只使用 sqlx acquire timeout。
     pub connect_timeout: Option<Duration>,
 }
@@ -89,9 +97,14 @@ impl PostgresDriver {
         if !database.is_empty() {
             opts = opts.database(database);
         }
+        opts = postgres_ssl::apply_postgres_tls_options(opts, &settings);
 
-        let pool = connect_postgres_pool(opts.clone(), 5, settings.connect_timeout).await?;
-        let control_pool = connect_postgres_pool(opts, 1, settings.connect_timeout).await?;
+        let pool = connect_postgres_pool(opts.clone(), 5, settings.connect_timeout)
+            .await
+            .map_err(|e| postgres_ssl::reclassify_postgres_tls(e, settings.ssl_mode))?;
+        let control_pool = connect_postgres_pool(opts, 1, settings.connect_timeout)
+            .await
+            .map_err(|e| postgres_ssl::reclassify_postgres_tls(e, settings.ssl_mode))?;
         Ok(Self { pool, control_pool })
     }
 
@@ -919,6 +932,14 @@ impl PostgresDriver {
             _ => return Err(DriverError::NoPrimaryKey),
         }
 
+        // 读取目标表列元信息，按列真实类型生成参数绑定与安全 CAST（保留 text/varchar 前导零，
+        // 并兼容 bool/uuid/date/timestamp/timestamptz/numeric/int*/float*/json/jsonb 等类型）。
+        let columns = self.list_columns(scope, table).await?;
+        let column_types: std::collections::HashMap<&str, &str> = columns
+            .iter()
+            .map(|col| (col.name.as_str(), col.data_type.as_str()))
+            .collect();
+
         let table_sql = format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table));
         let mut conn = self.pool.acquire().await.map_err(query_failed)?;
         let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -932,16 +953,17 @@ impl PostgresDriver {
         let mut applied = 0usize;
         for (index, edit) in edits.iter().enumerate() {
             let Some((sql, binds)) =
-                build_edit_sql(edit, &table_sql, quote_pg_ident, |n| format!("${n}"))
+                postgres_edits::build_pg_edit_sql(edit, &table_sql, &column_types)
             else {
                 continue;
             };
             let mut q = sqlx::query(&sql);
             for value in &binds {
                 q = match value {
-                    FilterValue::Int(v) => q.bind(*v),
-                    FilterValue::Float(v) => q.bind(*v),
-                    FilterValue::Text(v) => q.bind(v.clone()),
+                    postgres_edits::PgEditBind::Text(v) => q.bind(v.clone()),
+                    postgres_edits::PgEditBind::Fallback(FilterValue::Int(v)) => q.bind(*v),
+                    postgres_edits::PgEditBind::Fallback(FilterValue::Float(v)) => q.bind(*v),
+                    postgres_edits::PgEditBind::Fallback(FilterValue::Text(v)) => q.bind(v.clone()),
                 };
             }
             let outcome = tokio::select! {
@@ -1543,6 +1565,7 @@ fn postgres_cell_to_string(row: &PgRow, index: usize) -> Option<String> {
         "TIMESTAMP" => try_decode_postgres::<chrono::NaiveDateTime>(row, index),
         "TIMESTAMPTZ" => try_decode_postgres::<chrono::DateTime<chrono::Utc>>(row, index),
         "JSON" | "JSONB" => try_decode_postgres::<sqlx::types::JsonValue>(row, index),
+        "UUID" => decode_postgres_uuid(row, index),
         "BYTEA" => decode_postgres_bytes(row, index),
         "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "UNKNOWN" => {
             try_decode_postgres::<String>(row, index)
@@ -1561,6 +1584,38 @@ where
     row.try_get::<T, _>(index)
         .ok()
         .map(|value| value.to_string())
+}
+
+fn decode_postgres_uuid(row: &PgRow, index: usize) -> Option<String> {
+    let raw = row.try_get_raw(index).ok()?;
+    let bytes = raw.as_bytes().ok()?;
+    match raw.format() {
+        sqlx::postgres::PgValueFormat::Text => std::str::from_utf8(bytes).ok().map(str::to_string),
+        sqlx::postgres::PgValueFormat::Binary => {
+            if bytes.len() != 16 {
+                return None;
+            }
+            Some(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15]
+            ))
+        }
+    }
 }
 
 fn decode_postgres_bytes(row: &PgRow, index: usize) -> Option<String> {

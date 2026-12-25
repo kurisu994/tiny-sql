@@ -548,15 +548,19 @@ impl SqliteDriver {
             return Ok(ApplyEditsResult { applied: 0 });
         }
         let database = scope_database(scope);
-        // 主键权威校验：传入列集合必须与表真实主键一致（顺序无关）
-        let actual: std::collections::BTreeSet<String> = self
-            .table_info(&database, table)
-            .await
-            .map(|info| primary_key_columns(&info).into_iter().collect())?;
+        // 主键权威校验：传入列集合必须与表真实主键一致（顺序无关），同时保留列声明类型
+        // 供文本亲和列（TEXT/VARCHAR/CHAR）按原字符串绑定，防止 `"007"` / `"12.30"` 丢零。
+        let info = self.table_info(&database, table).await?;
+        let actual: std::collections::BTreeSet<String> =
+            primary_key_columns(&info).into_iter().collect();
         let expected: std::collections::BTreeSet<String> = pk_columns.iter().cloned().collect();
         if actual.is_empty() || actual != expected {
             return Err(DriverError::NoPrimaryKey);
         }
+        let column_types: std::collections::HashMap<String, String> = info
+            .into_iter()
+            .map(|col| (col.name.to_ascii_lowercase(), col.data_type))
+            .collect();
 
         let table_sql = qualified_table(&database, table);
         let mut conn = self.pool.acquire().await.map_err(query_failed)?;
@@ -566,9 +570,20 @@ impl SqliteDriver {
 
         let mut applied = 0usize;
         for (index, edit) in edits.iter().enumerate() {
-            let Some((sql, binds)) =
-                build_edit_sql(edit, &table_sql, quote_sqlite_ident, |_| "?".to_string())
-            else {
+            let Some((sql, binds)) = build_edit_sql_with(
+                edit,
+                &table_sql,
+                quote_sqlite_ident,
+                |_| "?".to_string(),
+                |col, raw| {
+                    sqlite_edit_value(
+                        column_types
+                            .get(&col.to_ascii_lowercase())
+                            .map(String::as_str),
+                        raw,
+                    )
+                },
+            ) else {
                 continue;
             };
             let done = match execute_dml(&mut conn, &sql, &binds, &cancel_token).await {

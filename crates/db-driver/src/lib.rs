@@ -24,11 +24,19 @@ use sqlx::{Column, ConnectOptions, Executor, MySqlPool, Row, TypeInfo, ValueRef}
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+pub mod data_diff;
 mod postgres;
+mod postgres_edits;
+pub mod postgres_ssl;
 mod session;
 mod sqlite;
 
+pub use data_diff::{
+    compare_table_data, ident_key, is_opaque_cell_marker, is_opaque_declared_type, DataDiffError,
+    DataDiffKind, DataDiffResult, DataDiffRow, DATA_DIFF_MAX_ROWS,
+};
 pub use postgres::{PostgresConnectSettings, PostgresDriver};
+pub use postgres_ssl::PostgresTlsMode;
 pub use session::DriverSession;
 pub use sqlite::{SqliteConnectSettings, SqliteDriver};
 
@@ -600,12 +608,13 @@ fn edit_cell_eq(
     binds: &mut Vec<FilterValue>,
     quote: &impl Fn(&str) -> String,
     placeholder: &impl Fn(usize) -> String,
+    parse_value: &impl Fn(&str, &str) -> FilterValue,
 ) -> String {
     let column = quote(&cell.column);
     match &cell.value {
         None => format!("{column} IS NULL"),
         Some(raw) => {
-            binds.push(parse_filter_value(raw));
+            binds.push(parse_value(&cell.column, raw));
             format!("{column} = {}", placeholder(binds.len()))
         }
     }
@@ -617,24 +626,25 @@ fn edit_cell_assign(
     binds: &mut Vec<FilterValue>,
     quote: &impl Fn(&str) -> String,
     placeholder: &impl Fn(usize) -> String,
+    parse_value: &impl Fn(&str, &str) -> FilterValue,
 ) -> String {
     let column = quote(&cell.column);
     match &cell.value {
         None => format!("{column} = NULL"),
         Some(raw) => {
-            binds.push(parse_filter_value(raw));
+            binds.push(parse_value(&cell.column, raw));
             format!("{column} = {}", placeholder(binds.len()))
         }
     }
 }
 
-/// 由编辑操作生成参数化 DML（FR-250）。`table_sql` 为已按方言引用的全限定表名。
-/// 返回 `None` 表示该条无需执行（如 Update 无变更列 —— 前端不应产生，防御性跳过）。
-fn build_edit_sql(
+/// 由编辑操作与自定义值绑定策略生成参数化 DML（FR-250 / FR-261c）。
+pub(crate) fn build_edit_sql_with(
     edit: &TableEdit,
     table_sql: &str,
     quote: impl Fn(&str) -> String,
     placeholder: impl Fn(usize) -> String,
+    parse_value: impl Fn(&str, &str) -> FilterValue,
 ) -> Option<(String, Vec<FilterValue>)> {
     let mut binds: Vec<FilterValue> = Vec::new();
     match edit {
@@ -652,7 +662,7 @@ fn build_edit_sql(
                 .map(|cell| match &cell.value {
                     None => "NULL".to_string(),
                     Some(raw) => {
-                        binds.push(parse_filter_value(raw));
+                        binds.push(parse_value(&cell.column, raw));
                         placeholder(binds.len())
                     }
                 })
@@ -669,12 +679,12 @@ fn build_edit_sql(
             }
             let set_clause = changes
                 .iter()
-                .map(|cell| edit_cell_assign(cell, &mut binds, &quote, &placeholder))
+                .map(|cell| edit_cell_assign(cell, &mut binds, &quote, &placeholder, &parse_value))
                 .collect::<Vec<_>>()
                 .join(", ");
             let where_clause = pk
                 .iter()
-                .map(|cell| edit_cell_eq(cell, &mut binds, &quote, &placeholder))
+                .map(|cell| edit_cell_eq(cell, &mut binds, &quote, &placeholder, &parse_value))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             Some((
@@ -688,7 +698,7 @@ fn build_edit_sql(
             }
             let where_clause = pk
                 .iter()
-                .map(|cell| edit_cell_eq(cell, &mut binds, &quote, &placeholder))
+                .map(|cell| edit_cell_eq(cell, &mut binds, &quote, &placeholder, &parse_value))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             Some((
@@ -697,6 +707,93 @@ fn build_edit_sql(
             ))
         }
     }
+}
+
+/// 由编辑操作生成参数化 DML（FR-250）。`table_sql` 为已按方言引用的全限定表名。
+/// 返回 `None` 表示该条无需执行（如 Update 无变更列 —— 前端不应产生，防御性跳过）。
+#[cfg(test)]
+fn build_edit_sql(
+    edit: &TableEdit,
+    table_sql: &str,
+    quote: impl Fn(&str) -> String,
+    placeholder: impl Fn(usize) -> String,
+) -> Option<(String, Vec<FilterValue>)> {
+    build_edit_sql_with(edit, table_sql, quote, placeholder, |_, raw| {
+        parse_filter_value(raw)
+    })
+}
+
+/// MySQL 按列声明类型决定编辑值绑定方式：
+/// 文本/DECIMAL/日期时间/JSON/ENUM 等按原文本绑定（保留 `"007"`、`"12.30"`），
+/// 整型与浮点按类型安全解析绑定。
+pub(crate) fn mysql_edit_value(data_type: Option<&str>, raw: &str) -> FilterValue {
+    let Some(data_type) = data_type else {
+        return parse_filter_value(raw);
+    };
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    match base {
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "year" => {
+            let trimmed = raw.trim();
+            if base == "tinyint" && trimmed.eq_ignore_ascii_case("true") {
+                return FilterValue::Int(1);
+            }
+            if base == "tinyint" && trimmed.eq_ignore_ascii_case("false") {
+                return FilterValue::Int(0);
+            }
+            if let Ok(v) = trimmed.parse::<i64>() {
+                return FilterValue::Int(v);
+            }
+            FilterValue::Text(raw.to_string())
+        }
+        "float" | "double" => {
+            let trimmed = raw.trim();
+            if let Ok(v) = trimmed.parse::<f64>() {
+                if v.is_finite() {
+                    return FilterValue::Float(v);
+                }
+            }
+            FilterValue::Text(raw.to_string())
+        }
+        _ => FilterValue::Text(raw.to_string()),
+    }
+}
+
+/// SQLite 按列声明类型决定编辑值绑定方式（遵循 SQLite 类型亲和性规则）：
+/// `CHAR`/`CLOB`/`TEXT`/空/ANY/BLOB 强制按原文本绑定（保留 `"007"`、`"12.30"`），
+/// `INT*`/`REAL`/`FLOAT`/`DOUBLE`/`NUMERIC` 按类型安全解析。
+pub(crate) fn sqlite_edit_value(data_type: Option<&str>, raw: &str) -> FilterValue {
+    let Some(data_type) = data_type else {
+        return parse_filter_value(raw);
+    };
+    let upper = data_type.trim().to_ascii_uppercase();
+    if upper.contains("CHAR")
+        || upper.contains("CLOB")
+        || upper.contains("TEXT")
+        || upper.is_empty()
+        || upper == "BLOB"
+        || upper == "ANY"
+    {
+        return FilterValue::Text(raw.to_string());
+    }
+    if upper.contains("INT") {
+        if let Ok(v) = raw.trim().parse::<i64>() {
+            return FilterValue::Int(v);
+        }
+        return FilterValue::Text(raw.to_string());
+    }
+    if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() {
+                return FilterValue::Float(v);
+            }
+        }
+        return FilterValue::Text(raw.to_string());
+    }
+    parse_filter_value(raw)
 }
 
 /// PostgreSQL 双引号标识符引用（内部双引号双写转义）。
@@ -1741,6 +1838,14 @@ impl MySqlDriver {
             _ => return Err(DriverError::NoPrimaryKey),
         }
 
+        // 读取列声明类型，使文本/DECIMAL 列按原字符串绑定（保留 "007"/"12.30"），
+        // 避免数值猜测导致丢零或主键匹配触发 EditConflict。
+        let columns = self.list_columns(&scope.database, table).await?;
+        let column_types: std::collections::HashMap<String, String> = columns
+            .into_iter()
+            .map(|col| (col.name.to_ascii_lowercase(), col.data_type))
+            .collect();
+
         let table_sql = format!(
             "{}.{}",
             quote_mysql_ident(&scope.database),
@@ -1762,9 +1867,20 @@ impl MySqlDriver {
 
         let mut applied = 0usize;
         for (index, edit) in edits.iter().enumerate() {
-            let Some((sql, binds)) =
-                build_edit_sql(edit, &table_sql, quote_mysql_ident, |_| "?".to_string())
-            else {
+            let Some((sql, binds)) = build_edit_sql_with(
+                edit,
+                &table_sql,
+                quote_mysql_ident,
+                |_| "?".to_string(),
+                |col, raw| {
+                    mysql_edit_value(
+                        column_types
+                            .get(&col.to_ascii_lowercase())
+                            .map(String::as_str),
+                        raw,
+                    )
+                },
+            ) else {
                 continue;
             };
             let mut q = sqlx::query(&sql);
@@ -2431,7 +2547,7 @@ const STATEMENT_SQL_MAX_CHARS: usize = 500;
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum SplitState {
     Normal,
-    SingleQuote,
+    SingleQuote { backslash_escape: bool },
     DoubleQuote,
     Backtick,
     LineComment,
@@ -2443,12 +2559,20 @@ enum SplitState {
 ///
 /// 状态机与 [`split_statements`] 一致：分号只在普通状态切分，字符串 / 标识符
 /// 引号 / 行块注释 / PG dollar-quoted body 内的分号不切。跨块边界的 lookahead
-/// （`--` / `/*` / `''` / `$tag$`）通过字符队列挂起等待下一块；EOF 时处于
+/// （`--` / `/*` / `''` / `E'` / `$tag$`）通过字符队列挂起等待下一块；EOF 时处于
 /// 未闭合状态返回 `InvalidSql`（边界不确定即拒绝，绝不尽力执行）。
+///
+/// 反斜杠转义严格按方言区分：
+/// - `MySql`：普通 `'...'` 内启用 `\` 转义；
+/// - `PostgreSql`：普通 `'...'` 不把 `\` 当转义符（`standard_conforming_strings=on`），
+///   仅 `E'...'` / `e'...'` 扩展字符串内启用 `\` 转义；
+/// - `Sqlite`：`'...'` 内永不把 `\` 当转义符，仅认 `''`。
 pub struct StatementSplitter {
     dialect: SqlDialect,
     state: SplitState,
     dollar_tag: Vec<char>,
+    /// Normal 状态下上一个刚消费的字符是否为标识符字符（用于区分 PG `E'...'` 与 `col_e'...'`）
+    prev_is_ident: bool,
     /// 当前语句累积缓冲（分号产出后清空）
     current: String,
     /// 跨块字符队列：新块追加到尾部，lookahead 不足且非 EOF 时暂停消费
@@ -2461,6 +2585,7 @@ impl StatementSplitter {
             dialect,
             state: SplitState::Normal,
             dollar_tag: Vec::new(),
+            prev_is_ident: false,
             current: String::new(),
             carry: std::collections::VecDeque::new(),
         }
@@ -2474,14 +2599,36 @@ impl StatementSplitter {
         while let Some(&ch) = self.carry.front() {
             match self.state {
                 SplitState::Normal => match ch {
+                    'e' | 'E' if self.dialect == SqlDialect::PostgreSql && !self.prev_is_ident => {
+                        if self.carry.len() < 2 && !eof {
+                            break;
+                        }
+                        if self.carry.get(1).copied() == Some('\'') {
+                            self.current.push(ch);
+                            self.current.push('\'');
+                            self.carry.pop_front();
+                            self.carry.pop_front();
+                            self.prev_is_ident = false;
+                            self.state = SplitState::SingleQuote {
+                                backslash_escape: true,
+                            };
+                        } else {
+                            self.current.push(ch);
+                            self.carry.pop_front();
+                            self.prev_is_ident = true;
+                        }
+                    }
                     '\'' | '"' | '`'
                         if ch != '`'
                             || matches!(self.dialect, SqlDialect::MySql | SqlDialect::Sqlite) =>
                     {
                         self.current.push(ch);
                         self.carry.pop_front();
+                        self.prev_is_ident = false;
                         self.state = match ch {
-                            '\'' => SplitState::SingleQuote,
+                            '\'' => SplitState::SingleQuote {
+                                backslash_escape: self.dialect == SqlDialect::MySql,
+                            },
                             '"' => SplitState::DoubleQuote,
                             _ => SplitState::Backtick,
                         };
@@ -2489,6 +2636,7 @@ impl StatementSplitter {
                     '#' if self.dialect == SqlDialect::MySql => {
                         self.current.push(ch);
                         self.carry.pop_front();
+                        self.prev_is_ident = false;
                         self.state = SplitState::LineComment;
                     }
                     '-' | '/' => {
@@ -2503,6 +2651,7 @@ impl StatementSplitter {
                                 self.current.push(second.unwrap());
                                 self.carry.pop_front();
                                 self.carry.pop_front();
+                                self.prev_is_ident = false;
                                 self.state = if ch == '-' {
                                     SplitState::LineComment
                                 } else {
@@ -2512,6 +2661,7 @@ impl StatementSplitter {
                             _ => {
                                 self.current.push(ch);
                                 self.carry.pop_front();
+                                self.prev_is_ident = false;
                             }
                         }
                     }
@@ -2533,6 +2683,7 @@ impl StatementSplitter {
                             }
                             self.carry.drain(..=j);
                             self.dollar_tag = tag;
+                            self.prev_is_ident = false;
                             self.state = SplitState::DollarQuote;
                         } else if j == self.carry.len() && !eof {
                             // 可能是跨块的 $tag$，等更多数据
@@ -2540,10 +2691,12 @@ impl StatementSplitter {
                         } else {
                             self.current.push('$');
                             self.carry.pop_front();
+                            self.prev_is_ident = false;
                         }
                     }
                     ';' => {
                         self.carry.pop_front();
+                        self.prev_is_ident = false;
                         let stmt = self.current.trim().to_string();
                         if !stmt.is_empty() {
                             out.push(stmt);
@@ -2553,11 +2706,12 @@ impl StatementSplitter {
                     _ => {
                         self.current.push(ch);
                         self.carry.pop_front();
+                        self.prev_is_ident = ch.is_alphanumeric() || ch == '_';
                     }
                 },
-                SplitState::SingleQuote => {
-                    if ch == '\\' {
-                        // 保守跳过转义字符（跨块时等数据）
+                SplitState::SingleQuote { backslash_escape } => {
+                    if backslash_escape && ch == '\\' {
+                        // 仅 MySQL 普通字符串与 PG E'...' 字符串把 `\` 当转义符（跨块时等数据）
                         if self.carry.len() < 2 && !eof {
                             break;
                         }
@@ -2576,6 +2730,7 @@ impl StatementSplitter {
                             self.current.push('\'');
                             self.carry.pop_front();
                         } else {
+                            self.prev_is_ident = false;
                             self.state = SplitState::Normal;
                         }
                     } else {
@@ -2790,10 +2945,13 @@ fn prepare_query_sql_for_dialect(
     dialect: SqlDialect,
 ) -> Result<PreparedSql, DriverError> {
     let sanitized = match dialect {
-        SqlDialect::MySql | SqlDialect::Sqlite => strip_literals_and_comments(sql),
-        SqlDialect::PostgreSql => {
-            strip_literals_and_comments(&strip_postgres_dollar_quoted_literals(sql))
+        SqlDialect::MySql | SqlDialect::Sqlite => {
+            strip_literals_and_comments_for_dialect(sql, dialect)
         }
+        SqlDialect::PostgreSql => strip_literals_and_comments_for_dialect(
+            &strip_postgres_dollar_quoted_literals(sql),
+            dialect,
+        ),
     };
     let sanitized_stmt = trim_trailing_terminators(&sanitized);
     if sanitized_stmt.trim().is_empty() {
@@ -3082,29 +3240,76 @@ fn strip_postgres_dollar_quoted_literals(sql: &str) -> String {
     output
 }
 
-fn strip_literals_and_comments(sql: &str) -> String {
+fn strip_literals_and_comments_for_dialect(sql: &str, dialect: SqlDialect) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
+    let mut prev_is_ident = false;
 
     while let Some(ch) = chars.next() {
         match ch {
-            '\'' | '"' => {
-                let quote = ch;
+            'e' | 'E'
+                if dialect == SqlDialect::PostgreSql
+                    && !prev_is_ident
+                    && chars.peek() == Some(&'\'') =>
+            {
                 out.push(' ');
-                let mut escaped = false;
-                for c in chars.by_ref() {
+                out.push(' ');
+                chars.next();
+                prev_is_ident = false;
+                while let Some(c) = chars.next() {
                     out.push(if c == '\n' { '\n' } else { ' ' });
-                    if c == quote && !escaped {
+                    if c == '\\' {
+                        if let Some(next) = chars.next() {
+                            out.push(if next == '\n' { '\n' } else { ' ' });
+                        }
+                    } else if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            out.push(' ');
+                            chars.next();
+                            continue;
+                        }
                         break;
                     }
-                    escaped = c == '\\' && !escaped;
-                    if c != '\\' {
-                        escaped = false;
+                }
+            }
+            '\'' => {
+                let backslash_escape = dialect == SqlDialect::MySql;
+                out.push(' ');
+                prev_is_ident = false;
+                while let Some(c) = chars.next() {
+                    out.push(if c == '\n' { '\n' } else { ' ' });
+                    if backslash_escape && c == '\\' {
+                        if let Some(next) = chars.next() {
+                            out.push(if next == '\n' { '\n' } else { ' ' });
+                        }
+                    } else if c == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            out.push(' ');
+                            chars.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                out.push(' ');
+                prev_is_ident = false;
+                while let Some(c) = chars.next() {
+                    out.push(if c == '\n' { '\n' } else { ' ' });
+                    if c == '"' {
+                        if chars.peek() == Some(&'"') {
+                            out.push(' ');
+                            chars.next();
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
             '`' => {
                 out.push(' ');
+                prev_is_ident = false;
                 while let Some(c) = chars.next() {
                     out.push(if c == '\n' { '\n' } else { ' ' });
                     if c == '`' {
@@ -3121,6 +3326,7 @@ fn strip_literals_and_comments(sql: &str) -> String {
                 out.push(' ');
                 out.push(' ');
                 chars.next();
+                prev_is_ident = false;
                 for c in chars.by_ref() {
                     if c == '\n' {
                         out.push('\n');
@@ -3129,8 +3335,9 @@ fn strip_literals_and_comments(sql: &str) -> String {
                     out.push(' ');
                 }
             }
-            '#' => {
+            '#' if dialect == SqlDialect::MySql => {
                 out.push(' ');
+                prev_is_ident = false;
                 for c in chars.by_ref() {
                     if c == '\n' {
                         out.push('\n');
@@ -3143,6 +3350,7 @@ fn strip_literals_and_comments(sql: &str) -> String {
                 out.push(' ');
                 out.push(' ');
                 chars.next();
+                prev_is_ident = false;
                 let mut prev = '\0';
                 for c in chars.by_ref() {
                     out.push(if c == '\n' { '\n' } else { ' ' });
@@ -3152,7 +3360,10 @@ fn strip_literals_and_comments(sql: &str) -> String {
                     prev = c;
                 }
             }
-            _ => out.push(ch),
+            _ => {
+                prev_is_ident = ch.is_alphanumeric() || ch == '_';
+                out.push(ch);
+            }
         }
     }
 
@@ -3446,6 +3657,10 @@ mod tests {
                 "CREATE FUNCTION f() RETURNS void AS $body$ BEGIN RAISE NOTICE 'x;y'; END; $body$ LANGUAGE plpgsql; SELECT 1",
             ),
             (SqlDialect::PostgreSql, "SELECT $$a;b$$; SELECT $tag$c;$d$e$tag$"),
+            (SqlDialect::PostgreSql, r"SELECT 'C:\dir\'; SELECT 2"),
+            (SqlDialect::Sqlite, r"SELECT 'C:\dir\'; SELECT 2"),
+            (SqlDialect::PostgreSql, r"SELECT E'a\'b;c'; SELECT 2"),
+            (SqlDialect::MySql, r"SELECT 'C:\\dir\\'; SELECT 2"),
         ];
         for (dialect, sql) in cases {
             let expected = split_statements(sql, *dialect).unwrap();
@@ -3463,6 +3678,73 @@ mod tests {
             }
             assert_eq!(&streamed, &expected, "{sql} 逐字喂入应与整串一致");
         }
+    }
+
+    #[test]
+    fn statement_splitter_and_guard_handle_trailing_backslash_by_dialect() {
+        // PostgreSQL / SQLite 普通单引号字符串内 `\` 不是转义符，末尾 `\` 不得吞掉闭合单引号
+        for dialect in [SqlDialect::PostgreSql, SqlDialect::Sqlite] {
+            let parts = split_statements(r"SELECT 'C:\dir\'; SELECT 2", dialect)
+                .unwrap_or_else(|e| panic!("{dialect:?} 应正确切分尾部反斜杠字符串: {e:?}"));
+            assert_eq!(parts, vec![r"SELECT 'C:\dir\'", "SELECT 2"]);
+
+            let prepared = prepare_query_sql_for_dialect(
+                r"SELECT 'C:\dir\' AS path",
+                QueryOptions::default(),
+                dialect,
+            )
+            .unwrap_or_else(|e| panic!("{dialect:?} 单条 guard 应放行: {e:?}"));
+            assert!(matches!(prepared.kind, PreparedSqlKind::Read { .. }));
+        }
+
+        // PostgreSQL 仅 E'...' 扩展字符串启用 `\` 转义；标识符尾部带 `e` 不得误判为 E'...'
+        let pg_ext = split_statements(r"SELECT E'a\'b;c'; SELECT col_e'x'", SqlDialect::PostgreSql)
+            .expect("PG E'...' 应正确处理转义");
+        assert_eq!(pg_ext, vec![r"SELECT E'a\'b;c'", "SELECT col_e'x'"]);
+
+        // MySQL 普通单引号内 `\'` 是转义，未闭合时仍应拒绝
+        assert!(split_statements(r"SELECT 'C:\dir\'", SqlDialect::MySql).is_err());
+        assert_eq!(
+            split_statements(r"SELECT 'C:\\dir\\'; SELECT 2", SqlDialect::MySql).unwrap(),
+            vec![r"SELECT 'C:\\dir\\'", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn typed_edit_value_preserves_leading_and_trailing_zeros_for_text_and_decimal() {
+        assert_eq!(
+            mysql_edit_value(Some("varchar(20)"), "007"),
+            FilterValue::Text("007".to_string())
+        );
+        assert_eq!(
+            mysql_edit_value(Some("decimal(10,2)"), "12.30"),
+            FilterValue::Text("12.30".to_string())
+        );
+        assert_eq!(
+            mysql_edit_value(Some("int(11)"), "007"),
+            FilterValue::Int(7)
+        );
+        assert_eq!(
+            mysql_edit_value(Some("tinyint(1)"), "true"),
+            FilterValue::Int(1)
+        );
+
+        assert_eq!(
+            sqlite_edit_value(Some("TEXT"), "007"),
+            FilterValue::Text("007".to_string())
+        );
+        assert_eq!(
+            sqlite_edit_value(Some("VARCHAR(16)"), "12.30"),
+            FilterValue::Text("12.30".to_string())
+        );
+        assert_eq!(
+            sqlite_edit_value(Some("INTEGER"), "42"),
+            FilterValue::Int(42)
+        );
+        assert_eq!(
+            sqlite_edit_value(Some("REAL"), "1.5"),
+            FilterValue::Float(1.5)
+        );
     }
 
     /// SQLite 方言：读语句追加 LIMIT，PRAGMA / EXPLAIN 按元数据读，其余要写确认。

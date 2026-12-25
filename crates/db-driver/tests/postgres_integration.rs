@@ -1126,3 +1126,554 @@ async fn postgres_dump_style_sql_roundtrip() {
 
     driver.close().await;
 }
+
+// === M4：PostgreSQL SSL 接线与完整 DDL 元数据（索引 / UNIQUE / CHECK / FK） ===
+
+fn parse_pg_url_parts(url: &str) -> (String, u16, String, String, String) {
+    let without_scheme = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+        .expect("TINY_SQL_TEST_POSTGRES_URL 应以 postgres:// 或 postgresql:// 开头");
+    let before_query = without_scheme.split('?').next().unwrap_or(without_scheme);
+    let (auth, host_db) = before_query.rsplit_once('@').expect("URL 应包含 user@host");
+    let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
+    let (host_port, database) = host_db.split_once('/').unwrap_or((host_db, ""));
+    let (host, port) = host_port
+        .rsplit_once(':')
+        .map(|(h, p)| (h, p.parse::<u16>().expect("端口应为合法 u16")))
+        .unwrap_or((host_port, 5432));
+    (
+        host.to_string(),
+        port,
+        user.to_string(),
+        password.to_string(),
+        database.to_string(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_connect_with_settings_wires_ssl_mode_and_classifies_errors() {
+    use db_driver::{PostgresConnectSettings, PostgresTlsMode};
+
+    let url = postgres_url();
+    let (host, port, user, password, database) = parse_pg_url_parts(&url);
+
+    // 显式 Disable 应正常建连（除非目标实例强制 hostssl，此时也应归入 ConnectFailed/Tls*）
+    let driver = PostgresDriver::connect_with_settings(
+        &host,
+        port,
+        &user,
+        &password,
+        &database,
+        PostgresConnectSettings {
+            ssl_mode: PostgresTlsMode::Disable,
+            connect_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Disable 模式连接本地测试库失败");
+    assert_eq!(driver.ping().await.expect("ping 失败"), 1);
+    driver.close().await;
+
+    // Require/VerifyFull 连非 TLS 本地库或未配受信任 CA 时，不得误放行，应归类为 TLS 错误
+    let tls_err = PostgresDriver::connect_with_settings(
+        &host,
+        port,
+        &user,
+        &password,
+        &database,
+        PostgresConnectSettings {
+            ssl_mode: PostgresTlsMode::VerifyFull,
+            connect_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .await;
+    if let Err(err) = tls_err {
+        assert!(
+            matches!(
+                err,
+                DriverError::TlsHandshakeFailed(_) | DriverError::TlsVerifyFailed(_)
+            ),
+            "VerifyFull 失败应分类为 TLS 错误，实际: {err:?}"
+        );
+    }
+
+    // 不可达端口即使开 Require 也保持 ConnectFailed，不误报为 TLS 错误
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("分配临时端口失败");
+    let closed_port = probe.local_addr().expect("读取临时端口失败").port();
+    drop(probe);
+    let conn_err = PostgresDriver::connect_with_settings(
+        "127.0.0.1",
+        closed_port,
+        &user,
+        &password,
+        &database,
+        PostgresConnectSettings {
+            ssl_mode: PostgresTlsMode::Require,
+            connect_timeout: Some(Duration::from_secs(3)),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .expect("关闭端口必须连接失败");
+    assert!(
+        matches!(conn_err, DriverError::ConnectFailed(_)),
+        "端口拒绝连接应为 ConnectFailed，实际: {conn_err:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_ddl_metadata_captures_unique_check_fk_and_indexes() {
+    let driver = connect().await;
+    for sql in [
+        "DROP TABLE IF EXISTS a_ddl_child",
+        "DROP TABLE IF EXISTS z_ddl_parent",
+        "CREATE TABLE z_ddl_parent (\
+            id INT PRIMARY KEY, \
+            code VARCHAR(32) NOT NULL, \
+            CONSTRAINT uq_parent_code UNIQUE (code)\
+        )",
+        "CREATE TABLE a_ddl_child (\
+            id INT PRIMARY KEY, \
+            parent_id INT NOT NULL, \
+            email VARCHAR(100) NOT NULL, \
+            score INT NOT NULL, \
+            CONSTRAINT uq_child_email UNIQUE (email), \
+            CONSTRAINT chk_child_score CHECK (score >= 0), \
+            CONSTRAINT fk_child_parent FOREIGN KEY (parent_id) REFERENCES z_ddl_parent (id)\
+        )",
+        "CREATE INDEX idx_child_parent ON a_ddl_child (parent_id)",
+        "CREATE UNIQUE INDEX idx_child_lower_email ON a_ddl_child (lower(email))",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .unwrap_or_else(|e| panic!("准备 DDL 测试表失败 {sql}: {e:?}"));
+    }
+
+    let scope = pg_current_scope(&driver).await;
+    let columns = driver
+        .list_columns(&scope, "a_ddl_child")
+        .await
+        .expect("list_columns 失败");
+    assert_eq!(columns.len(), 4);
+
+    let constraints = driver
+        .list_constraints(&scope, "a_ddl_child")
+        .await
+        .expect("list_constraints 失败");
+    assert!(constraints
+        .iter()
+        .any(|c| c.constraint_type == "PRIMARY KEY" && c.columns == vec!["id"]));
+    assert!(constraints
+        .iter()
+        .any(|c| c.name == "uq_child_email" && c.constraint_type == "UNIQUE"));
+    assert!(constraints.iter().any(|c| {
+        c.name == "chk_child_score"
+            && c.constraint_type == "CHECK"
+            && c.reference.as_deref().is_some_and(|r| r.contains("score"))
+    }));
+    assert!(constraints.iter().any(|c| {
+        c.name == "fk_child_parent"
+            && c.constraint_type == "FOREIGN KEY"
+            && c.reference
+                .as_deref()
+                .is_some_and(|r| r.contains("z_ddl_parent"))
+    }));
+
+    let indexes = driver
+        .list_indexes(&scope, "a_ddl_child")
+        .await
+        .expect("list_indexes 失败");
+    assert!(indexes
+        .iter()
+        .any(|i| i.name == "idx_child_parent" && i.columns == vec!["parent_id"]));
+    // UNIQUE 约束会自动伴生同名索引，DDL 重建层必须按约束名去重跳过
+    assert!(indexes.iter().any(|i| i.name == "uq_child_email"));
+    // 表达式索引 `lower(email)` 在 pg_index 里无普通列引用，不会出现在普通列索引中或不会生成空列索引
+    assert!(!indexes.iter().any(|i| i.columns.is_empty()));
+
+    for sql in [
+        "DROP TABLE IF EXISTS a_ddl_child",
+        "DROP TABLE IF EXISTS z_ddl_parent",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .expect("清理失败");
+    }
+    driver.close().await;
+}
+
+// === FR-261c PG 类型感知 apply_table_edits 与 Data Diff 集成测试 ===
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_apply_table_edits_preserves_leading_zeros_and_typed_columns() {
+    use db_driver::{TableBrowseQuery, TableOrder};
+
+    let driver = connect().await;
+    pg_setup_edit_table(
+        &driver,
+        "edit_typed_probe",
+        "CREATE TABLE edit_typed_probe (
+            id UUID PRIMARY KEY,
+            code VARCHAR(10) NOT NULL,
+            txt TEXT NOT NULL,
+            ch CHAR(4) NOT NULL,
+            flag BOOL NOT NULL,
+            s INT2 NOT NULL,
+            i INT4 NOT NULL,
+            b INT8 NOT NULL,
+            f4 FLOAT4 NOT NULL,
+            f8 FLOAT8 NOT NULL,
+            amt NUMERIC(10, 2) NOT NULL,
+            d DATE NOT NULL,
+            ts TIMESTAMP NOT NULL,
+            tstz TIMESTAMPTZ NOT NULL,
+            j JSON NOT NULL,
+            jb JSONB NOT NULL
+        )",
+    )
+    .await;
+    let scope = pg_current_scope(&driver).await;
+    let pk = vec!["id".to_string()];
+    let uid = "550e8400-e29b-41d4-a716-446655440000";
+
+    let insert = TableEdit::Insert {
+        values: vec![
+            pg_cell("id", Some(uid)),
+            pg_cell("code", Some("007")),
+            pg_cell("txt", Some("0042")),
+            pg_cell("ch", Some("0001")),
+            pg_cell("flag", Some("true")),
+            pg_cell("s", Some("12")),
+            pg_cell("i", Some("345")),
+            pg_cell("b", Some("9000000000")),
+            pg_cell("f4", Some("1.5")),
+            pg_cell("f8", Some("2.25")),
+            pg_cell("amt", Some("12.30")),
+            pg_cell("d", Some("2026-08-18")),
+            pg_cell("ts", Some("2026-08-18 10:20:30")),
+            pg_cell("tstz", Some("2026-08-18 10:20:30 UTC")),
+            pg_cell("j", Some("{\"a\":1}")),
+            pg_cell("jb", Some("{\"ok\":true}")),
+        ],
+    };
+    let applied = driver
+        .apply_table_edits(
+            &scope,
+            "edit_typed_probe",
+            &pk,
+            &[insert],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("类型感知 Insert 应成功");
+    assert_eq!(applied.applied, 1);
+
+    let page = driver
+        .browse_table(
+            &scope,
+            "edit_typed_probe",
+            &TableBrowseQuery {
+                filters: vec![],
+                order: Some(TableOrder {
+                    column: "id".to_string(),
+                    descending: false,
+                }),
+                limit: 10,
+                offset: 0,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("browse_table 失败");
+    assert_eq!(page.row_set.rows.len(), 1);
+    let row = &page.row_set.rows[0];
+    assert_eq!(row[0].as_deref(), Some(uid));
+    assert_eq!(row[1].as_deref(), Some("007"), "VARCHAR 前导零必须保留");
+    assert_eq!(row[2].as_deref(), Some("0042"), "TEXT 前导零必须保留");
+    assert_eq!(row[3].as_deref(), Some("0001"), "CHAR 前导零必须保留");
+    assert_eq!(row[4].as_deref(), Some("true"));
+    assert_eq!(row[5].as_deref(), Some("12"));
+    assert_eq!(row[6].as_deref(), Some("345"));
+    assert_eq!(row[7].as_deref(), Some("9000000000"));
+    assert_eq!(row[8].as_deref(), Some("1.5"));
+    assert_eq!(row[9].as_deref(), Some("2.25"));
+    assert_eq!(
+        row[10]
+            .as_deref()
+            .and_then(|v| BigDecimal::from_str(v).ok()),
+        Some(BigDecimal::from_str("12.30").unwrap())
+    );
+    assert_eq!(row[11].as_deref(), Some("2026-08-18"));
+    assert_eq!(row[12].as_deref(), Some("2026-08-18 10:20:30"));
+    assert_eq!(row[13].as_deref(), Some("2026-08-18 10:20:30 UTC"));
+    assert_eq!(row[14].as_deref(), Some("{\"a\":1}"));
+    assert_eq!(row[15].as_deref(), Some("{\"ok\":true}"));
+
+    // Update 与 Delete 走 UUID 主键与类型感知绑定
+    let updates = vec![TableEdit::Update {
+        pk: vec![pg_cell("id", Some(uid))],
+        changes: vec![
+            pg_cell("code", Some("008")),
+            pg_cell("flag", Some("false")),
+            pg_cell("amt", Some("99.95")),
+            pg_cell("jb", Some("{\"ok\":false}")),
+        ],
+    }];
+    let res = driver
+        .apply_table_edits(
+            &scope,
+            "edit_typed_probe",
+            &pk,
+            &updates,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("类型感知 Update 应成功");
+    assert_eq!(res.applied, 1);
+
+    let after_update = driver
+        .browse_table(
+            &scope,
+            "edit_typed_probe",
+            &TableBrowseQuery {
+                filters: vec![],
+                order: None,
+                limit: 10,
+                offset: 0,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("读取更新结果失败");
+    assert_eq!(after_update.row_set.rows[0][1].as_deref(), Some("008"));
+    assert_eq!(after_update.row_set.rows[0][4].as_deref(), Some("false"));
+    assert_eq!(
+        after_update.row_set.rows[0][10]
+            .as_deref()
+            .and_then(|v| BigDecimal::from_str(v).ok()),
+        Some(BigDecimal::from_str("99.95").unwrap())
+    );
+    assert_eq!(
+        after_update.row_set.rows[0][15].as_deref(),
+        Some("{\"ok\":false}")
+    );
+
+    let del = vec![TableEdit::Delete {
+        pk: vec![pg_cell("id", Some(uid))],
+    }];
+    let res = driver
+        .apply_table_edits(
+            &scope,
+            "edit_typed_probe",
+            &pk,
+            &del,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("UUID 主键 Delete 应成功");
+    assert_eq!(res.applied, 1);
+
+    driver
+        .query_with_options(
+            "DROP TABLE IF EXISTS edit_typed_probe",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("清理失败");
+    driver.close().await;
+}
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_data_diff_compares_and_syncs_typed_rows() {
+    use db_driver::{compare_table_data, DataDiffKind};
+
+    let driver = connect().await;
+    pg_setup_edit_table(
+        &driver,
+        "dd_pg_src",
+        "CREATE TABLE dd_pg_src (
+            id UUID PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            active BOOL NOT NULL,
+            amt NUMERIC(10, 2) NOT NULL,
+            d DATE NOT NULL,
+            payload JSONB
+        )",
+    )
+    .await;
+    pg_setup_edit_table(
+        &driver,
+        "dd_pg_dst",
+        "CREATE TABLE dd_pg_dst (
+            id UUID PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            active BOOL NOT NULL,
+            amt NUMERIC(10, 2) NOT NULL,
+            d DATE NOT NULL,
+            payload JSONB
+        )",
+    )
+    .await;
+    pg_setup_edit_table(
+        &driver,
+        "dd_pg_bytea",
+        "CREATE TABLE dd_pg_bytea (id INT PRIMARY KEY, raw BYTEA)",
+    )
+    .await;
+
+    let id_same = "11111111-1111-1111-1111-111111111111";
+    let id_mod = "22222222-2222-2222-2222-222222222222";
+    let id_add = "33333333-3333-3333-3333-333333333333";
+    let id_del = "44444444-4444-4444-4444-444444444444";
+
+    driver
+        .query_with_options(
+            &format!(
+                "INSERT INTO dd_pg_src VALUES
+                  ('{id_same}', '001', true, 10.00, '2026-08-18', '{{\"v\":1}}'),
+                  ('{id_mod}', '007', true, 25.50, '2026-08-19', '{{\"v\":2}}'),
+                  ('{id_add}', '009', false, 99.00, '2026-08-20', NULL)"
+            ),
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("填充源表失败");
+    driver
+        .query_with_options(
+            &format!(
+                "INSERT INTO dd_pg_dst VALUES
+                  ('{id_same}', '001', true, 10.00, '2026-08-18', '{{\"v\":1}}'),
+                  ('{id_mod}', '007', false, 20.00, '2026-08-19', '{{\"v\":1}}'),
+                  ('{id_del}', '999', true, 1.00, '2026-08-17', NULL)"
+            ),
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("填充目标表失败");
+
+    let scope = pg_current_scope(&driver).await;
+
+    // BYTEA 列必须被拒绝
+    let bytea_err = compare_table_data(
+        &driver,
+        &scope,
+        "dd_pg_bytea",
+        &driver,
+        &scope,
+        "dd_pg_bytea",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bytea_err.i18n_key(), "error.diff.unsupported_column_type");
+
+    let diff = compare_table_data(
+        &driver,
+        &scope,
+        "dd_pg_src",
+        &driver,
+        &scope,
+        "dd_pg_dst",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("PG Data Diff 失败");
+    assert_eq!(diff.unchanged_count, 1);
+    assert_eq!(diff.rows.len(), 3);
+    assert_eq!(diff.rows[0].kind, DataDiffKind::Modified);
+    assert_eq!(diff.rows[1].kind, DataDiffKind::Added);
+    assert_eq!(diff.rows[2].kind, DataDiffKind::Deleted);
+
+    // 把全部差异转换为 TableEdit 在单事务同步到 dd_pg_dst
+    let edits: Vec<TableEdit> = diff
+        .rows
+        .iter()
+        .map(|row| match row.kind {
+            DataDiffKind::Added => TableEdit::Insert {
+                values: diff
+                    .shared_columns
+                    .iter()
+                    .zip(row.source_values.as_ref().unwrap().iter())
+                    .map(|(col, val)| pg_cell(col, val.as_deref()))
+                    .collect(),
+            },
+            DataDiffKind::Modified => TableEdit::Update {
+                pk: diff
+                    .pk_columns
+                    .iter()
+                    .zip(row.pk_values.iter())
+                    .map(|(col, val)| pg_cell(col, val.as_deref()))
+                    .collect(),
+                changes: row
+                    .changed_columns
+                    .iter()
+                    .map(|&idx| {
+                        pg_cell(
+                            &diff.shared_columns[idx],
+                            row.source_values.as_ref().unwrap()[idx].as_deref(),
+                        )
+                    })
+                    .collect(),
+            },
+            DataDiffKind::Deleted => TableEdit::Delete {
+                pk: diff
+                    .pk_columns
+                    .iter()
+                    .zip(row.pk_values.iter())
+                    .map(|(col, val)| pg_cell(col, val.as_deref()))
+                    .collect(),
+            },
+        })
+        .collect();
+
+    let applied = driver
+        .apply_table_edits(
+            &scope,
+            "dd_pg_dst",
+            &diff.pk_columns,
+            &edits,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("同步 PG 差异失败");
+    assert_eq!(applied.applied, 3);
+
+    let after = compare_table_data(
+        &driver,
+        &scope,
+        "dd_pg_src",
+        &driver,
+        &scope,
+        "dd_pg_dst",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("二次对比失败");
+    assert!(after.rows.is_empty(), "全量同步后差异应清零");
+    assert_eq!(after.unchanged_count, 3);
+
+    for sql in [
+        "DROP TABLE IF EXISTS dd_pg_src",
+        "DROP TABLE IF EXISTS dd_pg_dst",
+        "DROP TABLE IF EXISTS dd_pg_bytea",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .expect("清理失败");
+    }
+    driver.close().await;
+}

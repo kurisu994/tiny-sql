@@ -1438,3 +1438,115 @@ async fn structure_view_mysql_metadata_completes_quickly() {
         .ok();
     driver.close().await;
 }
+
+/// 回归（FAIL-2）：MySQL VARCHAR 主键 `"007"` 与 VARCHAR/DECIMAL 列 `"007"`/`"12.30"` 的
+/// `apply_table_edits` 及 Data Diff 同步往返不丢零、不误报冲突。
+#[tokio::test]
+#[ignore = "需要本地 MySQL"]
+async fn mysql_apply_table_edits_and_data_diff_preserve_text_zeros_and_pk() {
+    use db_driver::compare_table_data;
+
+    let url = test_url();
+    let driver = MySqlDriver::connect_url(&url).await.expect("连接失败");
+    setup_edit_table(
+        &driver,
+        "dd_mysql_src",
+        "CREATE TABLE dd_mysql_src (
+            id VARCHAR(16) PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            price_text VARCHAR(16) NOT NULL,
+            amt DECIMAL(10, 2) NOT NULL
+        )",
+    )
+    .await;
+    setup_edit_table(
+        &driver,
+        "dd_mysql_dst",
+        "CREATE TABLE dd_mysql_dst (
+            id VARCHAR(16) PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            price_text VARCHAR(16) NOT NULL,
+            amt DECIMAL(10, 2) NOT NULL
+        )",
+    )
+    .await;
+
+    driver
+        .query_with_options(
+            "INSERT INTO dd_mysql_src (id, code, price_text, amt) VALUES
+             ('007', '007', '12.30', 12.30),
+             ('008', '009', '00.50', 99.90)",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("填充源表失败");
+    driver
+        .query_with_options(
+            "INSERT INTO dd_mysql_dst (id, code, price_text, amt) VALUES
+             ('007', '000', '10.00', 10.00)",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("填充目标表失败");
+
+    let scope = probe_scope();
+    let applied = driver
+        .apply_table_edits(
+            &scope,
+            "dd_mysql_dst",
+            &["id".to_string()],
+            &[
+                TableEdit::Update {
+                    pk: vec![cell("id", Some("007"))],
+                    changes: vec![
+                        cell("code", Some("007")),
+                        cell("price_text", Some("12.30")),
+                        cell("amt", Some("12.30")),
+                    ],
+                },
+                TableEdit::Insert {
+                    values: vec![
+                        cell("id", Some("008")),
+                        cell("code", Some("009")),
+                        cell("price_text", Some("00.50")),
+                        cell("amt", Some("99.90")),
+                    ],
+                },
+            ],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("MySQL VARCHAR 主键 007 编辑不应失败或丢零");
+    assert_eq!(applied.applied, 2);
+
+    let diff = compare_table_data(
+        &driver,
+        &scope,
+        "dd_mysql_src",
+        &driver,
+        &scope,
+        "dd_mysql_dst",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("MySQL Data Diff 失败");
+    assert!(
+        diff.rows.is_empty(),
+        "同步后不得因丢零产生残余差异: {:?}",
+        diff.rows
+    );
+    assert_eq!(diff.unchanged_count, 2);
+
+    for sql in [
+        "DROP TABLE IF EXISTS dd_mysql_src",
+        "DROP TABLE IF EXISTS dd_mysql_dst",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .ok();
+    }
+    driver.close().await;
+}

@@ -888,3 +888,302 @@ async fn sqlite_read_only_connection_rejects_writes() {
 
     driver.close().await;
 }
+
+// === FR-261c Data Diff 集成测试 ===
+
+#[tokio::test]
+async fn sqlite_data_diff_compares_and_syncs_subset_in_single_transaction() {
+    use db_driver::{compare_table_data, DataDiffKind};
+
+    let src_db = TempDb::new("diff-src");
+    let dst_db = TempDb::new("diff-dst");
+    let src = open(&src_db).await;
+    let dst = open(&dst_db).await;
+
+    src.query_many(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT, src_extra TEXT);
+         INSERT INTO items (id, name, note, src_extra) VALUES
+           (1, 'same', 'ok', 'x'),
+           (2, 'empty-note', '', 'x'),
+           (3, 'added-row', NULL, 'x');",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化源库失败");
+
+    dst.query_many(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT, dst_extra TEXT);
+         INSERT INTO items (id, name, note, dst_extra) VALUES
+           (1, 'same', 'ok', 'y'),
+           (2, 'empty-note', NULL, 'y'),
+           (4, 'deleted-row', 'old', 'y');",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化目标库失败");
+
+    let diff = compare_table_data(
+        &src,
+        &scope(),
+        "items",
+        &dst,
+        &scope(),
+        "items",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Data Diff 对比失败");
+
+    assert_eq!(diff.pk_columns, vec!["id"]);
+    assert_eq!(diff.shared_columns, vec!["id", "name", "note"]);
+    assert_eq!(diff.unchanged_count, 1);
+    assert_eq!(diff.rows.len(), 3);
+    assert_eq!(diff.rows[0].kind, DataDiffKind::Modified);
+    assert_eq!(diff.rows[0].changed_columns, vec![2]); // "" vs NULL
+    assert_eq!(diff.rows[1].kind, DataDiffKind::Added);
+    assert_eq!(diff.rows[2].kind, DataDiffKind::Deleted);
+
+    // 仅勾选 Added 与 Modified，不删除 id=4
+    let edits = vec![
+        TableEdit::Update {
+            pk: vec![EditCell {
+                column: "id".to_string(),
+                value: Some("2".to_string()),
+            }],
+            changes: vec![EditCell {
+                column: "note".to_string(),
+                value: Some(String::new()),
+            }],
+        },
+        TableEdit::Insert {
+            values: vec![
+                EditCell {
+                    column: "id".to_string(),
+                    value: Some("3".to_string()),
+                },
+                EditCell {
+                    column: "name".to_string(),
+                    value: Some("added-row".to_string()),
+                },
+                EditCell {
+                    column: "note".to_string(),
+                    value: None,
+                },
+            ],
+        },
+    ];
+    let applied = dst
+        .apply_table_edits(
+            &scope(),
+            "items",
+            &diff.pk_columns,
+            &edits,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("同步子集失败");
+    assert_eq!(applied.applied, 2);
+
+    // 复查：仅剩未勾选的 Deleted 行
+    let after = compare_table_data(
+        &src,
+        &scope(),
+        "items",
+        &dst,
+        &scope(),
+        "items",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("二次对比失败");
+    assert_eq!(after.unchanged_count, 3);
+    assert_eq!(after.rows.len(), 1);
+    assert_eq!(after.rows[0].kind, DataDiffKind::Deleted);
+
+    src.close().await;
+    dst.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_data_diff_enforces_pk_blob_and_10000_row_limits() {
+    use db_driver::compare_table_data;
+
+    let src_db = TempDb::new("diff-guard-src");
+    let dst_db = TempDb::new("diff-guard-dst");
+    let src = open(&src_db).await;
+    let dst = open(&dst_db).await;
+
+    src.query_many(
+        "CREATE TABLE no_pk (id INTEGER, val TEXT);
+         CREATE TABLE with_blob (id INTEGER PRIMARY KEY, raw BLOB);
+         CREATE TABLE big_tbl (id INTEGER PRIMARY KEY);
+         WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001)
+         INSERT INTO big_tbl (id) SELECT x FROM cnt;",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化测试表失败");
+    dst.query_many(
+        "CREATE TABLE no_pk (id INTEGER, val TEXT);
+         CREATE TABLE with_blob (id INTEGER PRIMARY KEY, raw BLOB);
+         CREATE TABLE big_tbl (id INTEGER PRIMARY KEY);",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化目标测试表失败");
+
+    let err = compare_table_data(
+        &src,
+        &scope(),
+        "no_pk",
+        &dst,
+        &scope(),
+        "no_pk",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.i18n_key(), "error.driver.no_primary_key");
+
+    let err = compare_table_data(
+        &src,
+        &scope(),
+        "with_blob",
+        &dst,
+        &scope(),
+        "with_blob",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.i18n_key(), "error.diff.unsupported_column_type");
+
+    let err = compare_table_data(
+        &src,
+        &scope(),
+        "big_tbl",
+        &dst,
+        &scope(),
+        "big_tbl",
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.i18n_key(), "error.diff.table_too_large");
+
+    src.close().await;
+    dst.close().await;
+}
+
+/// 回归（FAIL-2）：SQLite TEXT/VARCHAR 主键 `"007"` 与普通列 `"007"`/`"12.30"` 的
+/// `apply_table_edits` 及 Data Diff 同步往返不丢前导/尾随零、不误报 EditConflict。
+#[tokio::test]
+async fn sqlite_apply_table_edits_and_data_diff_preserve_text_zeros_and_pk() {
+    use db_driver::compare_table_data;
+
+    let src_db = TempDb::new("diff-zeros-src");
+    let dst_db = TempDb::new("diff-zeros-dst");
+    let src = open(&src_db).await;
+    let dst = open(&dst_db).await;
+
+    src.query_many(
+        "CREATE TABLE codes (
+            id TEXT PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            price_text TEXT NOT NULL
+         );
+         INSERT INTO codes (id, code, price_text) VALUES
+           ('007', '007', '12.30'),
+           ('008', '009', '00.50');",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化源库失败");
+
+    dst.query_many(
+        "CREATE TABLE codes (
+            id TEXT PRIMARY KEY,
+            code VARCHAR(16) NOT NULL,
+            price_text TEXT NOT NULL
+         );
+         INSERT INTO codes (id, code, price_text) VALUES
+           ('007', '000', '10.00');",
+        write_options(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("初始化目标库失败");
+
+    // 1. 直接 apply_table_edits 以 TEXT 主键 "007" 更新及插入 "009" 不应丢零或报 EditConflict
+    let applied = dst
+        .apply_table_edits(
+            &scope(),
+            "codes",
+            &["id".to_string()],
+            &[
+                TableEdit::Update {
+                    pk: vec![EditCell {
+                        column: "id".to_string(),
+                        value: Some("007".to_string()),
+                    }],
+                    changes: vec![
+                        EditCell {
+                            column: "code".to_string(),
+                            value: Some("007".to_string()),
+                        },
+                        EditCell {
+                            column: "price_text".to_string(),
+                            value: Some("12.30".to_string()),
+                        },
+                    ],
+                },
+                TableEdit::Insert {
+                    values: vec![
+                        EditCell {
+                            column: "id".to_string(),
+                            value: Some("008".to_string()),
+                        },
+                        EditCell {
+                            column: "code".to_string(),
+                            value: Some("009".to_string()),
+                        },
+                        EditCell {
+                            column: "price_text".to_string(),
+                            value: Some("00.50".to_string()),
+                        },
+                    ],
+                },
+            ],
+            CancellationToken::new(),
+        )
+        .await
+        .expect("TEXT 主键 007 编辑不应冲突或丢零");
+    assert_eq!(applied.applied, 2);
+
+    // 2. Data Diff 二次比对必须完全一致（若丢零则会变成 "7" / "12.3" 再次出现差异）
+    let diff = compare_table_data(
+        &src,
+        &scope(),
+        "codes",
+        &dst,
+        &scope(),
+        "codes",
+        CancellationToken::new(),
+    )
+    .await
+    .expect("Data Diff 对比失败");
+    assert!(
+        diff.rows.is_empty(),
+        "同步后不得因丢零产生残余差异: {:?}",
+        diff.rows
+    );
+    assert_eq!(diff.unchanged_count, 2);
+
+    src.close().await;
+    dst.close().await;
+}
