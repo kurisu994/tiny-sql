@@ -53,6 +53,8 @@ function quoteIdent(name: string, driver: StoredConnection["driver"]): string {
 
 type Status = "idle" | "connecting" | "connected" | "error";
 type HopRuntimeStatus = "pending" | "connected" | "failed" | "lost";
+/** 工作区顶层视图：浏览 / 结构对比 / 关系图 / 权限 */
+export type WorkspaceView = "browse" | "compare" | "er" | "privilege";
 
 export interface TopologyHopStatus {
   status: HopRuntimeStatus;
@@ -592,6 +594,8 @@ interface SessionState {
   lostHops: number[];
   /** 已打开且未关闭的连接，切换焦点时不再拆旧隧道 */
   openSessions: OpenSessionInfo[];
+  /** 当前工作区视图（供全局命令面板切回浏览视图） */
+  workspace: WorkspaceView;
 
   open: (
     id: string,
@@ -674,6 +678,8 @@ interface SessionState {
     path: string,
     options?: { force?: boolean },
   ) => Promise<"saved" | "conflict" | "failed">;
+  /** 切换工作区视图 */
+  setWorkspace: (workspace: WorkspaceView) => void;
   /** 连接配置更新后同步内存中的 activeConnection（FR-270 / FR-271） */
   syncStoredConnection: (connection: StoredConnection) => void;
   /** 丢弃所有浏览 tab 的未提交编辑 */
@@ -720,6 +726,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   databaseRtt: idleRttMetric(),
   lostHops: [],
   openSessions: [],
+  workspace: "browse",
 
   open: async (id, passphrase, connection, rememberPassphrase) => {
     const requestEpoch = beginSessionRequest();
@@ -924,6 +931,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       hopStatuses: {},
       databaseRtt: idleRttMetric(),
       lostHops: [],
+      workspace: "browse",
     });
     if (openId) {
       try {
@@ -1885,6 +1893,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     return "saved";
   },
+
+  setWorkspace: (workspace) => set({ workspace }),
 
   syncStoredConnection: (connection) => {
     const { openId, activeConnection } = get();

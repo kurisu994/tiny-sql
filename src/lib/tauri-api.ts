@@ -15,7 +15,7 @@ export interface SshHopConfig {
   host: string;
   port: number;
   username: string;
-  authType: "password" | "privateKey";
+  authType: "password" | "privateKey" | "agent";
   password?: string | null;
   privateKeyPath?: string | null;
 }
@@ -99,6 +99,8 @@ export interface StoredConnection {
   readOnly?: boolean;
   /** 环境标签（FR-271），旧记录缺省 none */
   env?: ConnectionEnv;
+  /** 单层连接分组名（可选），null 表示未分组 */
+  group?: string | null;
 }
 
 /** 测试连接的耗时明细（毫秒，可能不足 1ms 带小数） */
@@ -127,6 +129,8 @@ export interface ConnectionInput {
   advanced: AdvancedConfig;
   readOnly?: boolean;
   env?: ConnectionEnv;
+  /** 单层连接分组名（可选），null 表示未分组 */
+  group?: string | null;
 }
 
 /** 错误 i18n key → 中文文案 */
@@ -139,6 +143,11 @@ export const ERROR_ZH: Record<string, string> = {
   "error.ssh.channel_open_failed": "SSH 通道开启失败",
   "error.ssh.local_listen_failed": "本地端口监听失败",
   "error.ssh.invalid_auth_type": "SSH 认证方式非法",
+  "error.ssh.agent_unavailable": "本机 SSH Agent 不可用，请确认已启动 Agent 且已加载密钥",
+  "error.ssh.config_not_found": "未找到 ~/.ssh/config 文件",
+  "error.ssh.config_read_failed": "读取 ~/.ssh/config 失败",
+  "error.ssh.config_host_not_found": "SSH Config 中未找到该 Host 配置",
+  "error.ssh.proxyjump_cycle": "SSH Config 的 ProxyJump 存在循环引用",
   "error.ssh.host_key_mismatch": "SSH 主机指纹与已信任记录不一致，已拒绝连接",
   "error.ssh.host_key_rejected": "未信任该 SSH 主机指纹",
   "error.ssh.tunnel_lost": "SSH 隧道已断开（keepalive 超时）",
@@ -197,11 +206,22 @@ export const ERROR_ZH: Record<string, string> = {
   "error.copy.target_mismatch": "手输的目标表名与实际目标不一致，已拒绝",
   "error.copy.cancelled": "数据拷贝已取消",
   "error.copy.failed": "数据拷贝失败",
+  "error.diff.cross_driver": "不能跨数据库类型对比表数据",
+  "error.diff.table_too_large": "数据对比仅支持 1 万行以内的表，当前表超出上限",
+  "error.diff.pk_mismatch": "源表与目标表的主键定义不一致，无法按主键对比",
+  "error.diff.no_shared_columns": "源表与目标表没有可对比的同名列",
+  "error.diff.unsupported_column_type": "暂不支持对比或同步二进制/不可解码列",
   "error.privilege.unsupported": "当前数据库类型不支持该权限操作",
   "error.privilege.forbidden": "当前账号无权查看或修改用户权限",
   "error.sqlfile.read_failed": "SQL 文件读取失败，请检查路径与权限",
   "error.sqlfile.write_failed": "SQL 文件写入失败，请检查路径与磁盘权限",
   "error.sqlfile.too_large": "SQL 文件过大（超过 8MB），请拆分后打开",
+  "error.snippet.empty_title": "SQL 收藏标题不能为空",
+  "error.snippet.empty_sql": "SQL 收藏内容不能为空",
+  "error.ai.disabled": "AI 副驾驶默认关闭，请在设置中启用",
+  "error.ai.invalid_config": "AI 接口地址或模型配置不合法",
+  "error.ai.missing_key": "未配置 API Key，请在设置中填写",
+  "error.ai.request_failed": "AI 服务请求失败，请检查地址、密钥或本地服务状态",
 };
 
 /** 把后端返回的错误（可能是 i18n key）翻译成中文 */
@@ -365,9 +385,10 @@ export const connectionApi = {
     password: string,
     path: string,
     includePrivateKeys: boolean,
+    includeSnippets = false,
   ) =>
     invoke<void>("connection_share_export", {
-      input: { ids, password, path, includePrivateKeys },
+      input: { ids, password, path, includePrivateKeys, includeSnippets },
     }),
   sharePreview: (path: string, password: string) =>
     invoke<SharePreviewResult>("connection_share_preview", {
@@ -387,6 +408,7 @@ export interface SharePreviewItem {
 
 export interface SharePreviewResult {
   connections: SharePreviewItem[];
+  snippetCount?: number;
 }
 
 // === 数据浏览（schema / 结果集）===
@@ -1027,3 +1049,23 @@ export const exportApi = {
   query: (id: string, sql: string, format: ExportFormat, path: string) =>
     invoke<ExportResult>("db_export_query", { id, sql, format, path }),
 };
+
+export { sshApi, type KnownHostEntry, type SshConfigImportResponse } from "@/lib/api/ssh";
+export { snippetApi, type SnippetInput, type SqlSnippet } from "@/lib/api/snippets";
+export {
+  dataDiffApi,
+  type DataDiffApplyInput,
+  type DataDiffCompareInput,
+  type DataDiffEndpoint,
+  type DataDiffKind,
+  type DataDiffResult,
+  type DataDiffRow,
+} from "@/lib/api/data-diff";
+export {
+  aiApi,
+  type AiAssistInput,
+  type AiAssistMode,
+  type AiAssistResult,
+  type AiColumnSchema,
+  type AiTableSchema,
+} from "@/lib/api/ai";

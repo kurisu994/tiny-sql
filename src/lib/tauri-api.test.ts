@@ -30,4 +30,19 @@ describe("translateError", () => {
       translateError({ key: "error.driver.query_failed", line: "secret" }),
     ).toBe("SQL 执行失败");
   });
+
+  it("翻译 BYOK AI 相关错误 key", () => {
+    expect(translateError("error.ai.disabled")).toBe(
+      "AI 副驾驶默认关闭，请在设置中启用",
+    );
+    expect(translateError("error.ai.invalid_config")).toBe(
+      "AI 接口地址或模型配置不合法",
+    );
+    expect(translateError("error.ai.missing_key")).toBe(
+      "未配置 API Key，请在设置中填写",
+    );
+    expect(translateError({ key: "error.ai.request_failed" })).toBe(
+      "AI 服务请求失败，请检查地址、密钥或本地服务状态",
+    );
+  });
 });

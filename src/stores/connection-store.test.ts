@@ -45,22 +45,37 @@ const sampleConn: StoredConnection = {
 
 beforeEach(() => {
   mockInvoke.mockReset();
-  useConnectionStore.setState({ connections: [], loading: false, error: null });
+  useConnectionStore.setState({
+    connections: [],
+    loading: false,
+    initialized: false,
+    error: null,
+  });
 });
 
 describe("connection-store", () => {
-  it("load 拉取列表并清空 loading", async () => {
+  it("load 拉取列表并清空 loading 且标记 initialized", async () => {
+    expect(useConnectionStore.getState().initialized).toBe(false);
     mockInvoke.mockResolvedValueOnce([sampleConn]);
     await useConnectionStore.getState().load();
     expect(mockInvoke).toHaveBeenCalledWith("connection_list");
     expect(useConnectionStore.getState().connections).toHaveLength(1);
     expect(useConnectionStore.getState().loading).toBe(false);
+    expect(useConnectionStore.getState().initialized).toBe(true);
   });
 
-  it("load 出错时把 i18n key 翻译进 error", async () => {
+  it("load 返回空列表时也会把 initialized 置为 true", async () => {
+    mockInvoke.mockResolvedValueOnce([]);
+    await useConnectionStore.getState().load();
+    expect(useConnectionStore.getState().connections).toEqual([]);
+    expect(useConnectionStore.getState().initialized).toBe(true);
+  });
+
+  it("load 出错时把 i18n key 翻译进 error 并标记 initialized", async () => {
     mockInvoke.mockRejectedValueOnce("error.driver.connect_failed");
     await useConnectionStore.getState().load();
     expect(useConnectionStore.getState().error).toBe("数据库连接失败");
+    expect(useConnectionStore.getState().initialized).toBe(true);
   });
 
   it("create 后重新拉取列表", async () => {

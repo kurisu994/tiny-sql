@@ -85,6 +85,32 @@ describe("buildPostgresCreateTablePreview", () => {
     expect(ddl).toContain('CREATE UNIQUE INDEX "idx_orders_email" ON "app"."orders" ("email");');
   });
 
+  it("跳过 UNIQUE 约束同名底层索引与空列索引", () => {
+    const ddl = buildPostgresCreateTablePreview(
+      "public",
+      "accounts",
+      [
+        col({ name: "id" }),
+        col({ name: "email", dataType: "text", nullable: false }),
+        col({ name: "code", dataType: "text", nullable: true }),
+      ],
+      [
+        { name: "accounts_pkey", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+        { name: "accounts_email_key", constraintType: "UNIQUE", columns: ["email"], reference: null },
+      ],
+      [
+        { name: "accounts_pkey", indexType: "PRIMARY", columns: ["id"], unique: true },
+        { name: "accounts_email_key", indexType: "UNIQUE", columns: ["email"], unique: true },
+        { name: "idx_expr_empty", indexType: "INDEX", columns: [], unique: false },
+        { name: "idx_accounts_code", indexType: "INDEX", columns: ["code"], unique: false },
+      ],
+    );
+    expect(ddl).toContain('CONSTRAINT "accounts_email_key" UNIQUE ("email")');
+    expect(ddl).not.toContain('CREATE UNIQUE INDEX "accounts_email_key"');
+    expect(ddl).not.toContain("idx_expr_empty");
+    expect(ddl).toContain('CREATE INDEX "idx_accounts_code" ON "public"."accounts" ("code");');
+  });
+
   it("标识符转义：内部双引号双写", () => {
     const ddl = buildPostgresCreateTablePreview(
       "public",

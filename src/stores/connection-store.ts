@@ -15,6 +15,8 @@ import {
 interface ConnectionState {
   connections: StoredConnection[];
   loading: boolean;
+  /** 首轮连接列表加载是否已落定（区分“尚未加载”与“已加载但列表为空”） */
+  initialized: boolean;
   error: string | null;
   /** 拉取连接列表 */
   load: () => Promise<void>;
@@ -31,12 +33,13 @@ interface ConnectionState {
 export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connections: [],
   loading: false,
+  initialized: false,
   error: null,
 
   load: async () => {
     set({ loading: true });
     if (!isTauriRuntime()) {
-      set({ connections: [], error: null, loading: false });
+      set({ connections: [], error: null, loading: false, initialized: true });
       return;
     }
     try {
@@ -45,7 +48,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     } catch (e) {
       set({ error: translateError(e) });
     } finally {
-      set({ loading: false });
+      set({ loading: false, initialized: true });
     }
   },
 

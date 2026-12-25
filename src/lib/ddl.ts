@@ -201,9 +201,17 @@ export function buildPostgresCreateTablePreview(
 
   const statements = [`CREATE TABLE ${qualified} (\n${lines.join(",\n")}\n);`];
 
-  // 非主键索引（pg_indexes 视图不含 PK 隐式索引，防御性排除 primary 类型）
+  const constraintBackedIndexNames = new Set(
+    constraints
+      .filter((c) => c.constraintType === "PRIMARY KEY" || c.constraintType === "UNIQUE")
+      .map((c) => c.name),
+  );
+
+  // 非主键/非约束底层索引（PK 与 UNIQUE 约束会自动建同名索引），并跳过空列索引
   for (const index of indexes) {
     if (index.indexType === "PRIMARY") continue;
+    if (constraintBackedIndexNames.has(index.name)) continue;
+    if (index.columns.length === 0) continue;
     const unique = index.unique ? "UNIQUE " : "";
     const columnList = index.columns.map(quoteIdent).join(", ");
     statements.push(

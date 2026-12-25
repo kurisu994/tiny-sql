@@ -25,6 +25,16 @@ export const EDITOR_HEIGHT_MAX = 560;
 export type { ThemePreference };
 /** 代理地址最大长度，防止误粘贴超长内容塞满 localStorage */
 const PROXY_MAX_LENGTH = 512;
+/** AI 接口地址与模型名最大长度，仅存非敏感偏好 */
+const AI_URL_MAX_LENGTH = 512;
+const AI_MODEL_MAX_LENGTH = 128;
+
+/** BYOK AI 服务商类型（FR-265） */
+export type AiProvider = "openai_compatible" | "ollama";
+
+export function isAiProvider(value: unknown): value is AiProvider {
+  return value === "openai_compatible" || value === "ollama";
+}
 
 /**
  * 更新代理支持的 scheme，与后端 reqwest 的能力一一对应。
@@ -77,6 +87,14 @@ export interface Settings {
   editorHeight: number;
   /** 界面外观：跟随系统 / 浅色 / 深色 */
   theme: ThemePreference;
+  /** BYOK AI 副驾驶总开关（默认关闭；FR-265） */
+  aiEnabled: boolean;
+  /** BYOK AI 服务商（openai_compatible / ollama） */
+  aiProvider: AiProvider;
+  /** BYOK AI 接口地址（不含密钥） */
+  aiBaseUrl: string;
+  /** BYOK AI 模型名称 */
+  aiModel: string;
 }
 
 /** 把编辑器高度限制在可拖范围内；非法值回落默认高度 */
@@ -95,6 +113,10 @@ export const DEFAULT_SETTINGS: Settings = {
   editorFontSize: 12,
   editorHeight: DEFAULT_EDITOR_HEIGHT,
   theme: "system",
+  aiEnabled: false,
+  aiProvider: "openai_compatible",
+  aiBaseUrl: "",
+  aiModel: "",
 };
 
 /** 逐字段校验读回的 JSON：任何字段缺失或越界都退回默认值，不整体丢弃 */
@@ -138,6 +160,23 @@ function sanitize(raw: unknown): Settings {
         : DEFAULT_SETTINGS.editorHeight,
     ),
     theme: isThemePreference(value.theme) ? value.theme : DEFAULT_SETTINGS.theme,
+    aiEnabled:
+      typeof value.aiEnabled === "boolean"
+        ? value.aiEnabled
+        : DEFAULT_SETTINGS.aiEnabled,
+    aiProvider: isAiProvider(value.aiProvider)
+      ? value.aiProvider
+      : DEFAULT_SETTINGS.aiProvider,
+    aiBaseUrl:
+      typeof value.aiBaseUrl === "string" &&
+      value.aiBaseUrl.length <= AI_URL_MAX_LENGTH
+        ? value.aiBaseUrl
+        : DEFAULT_SETTINGS.aiBaseUrl,
+    aiModel:
+      typeof value.aiModel === "string" &&
+      value.aiModel.length <= AI_MODEL_MAX_LENGTH
+        ? value.aiModel
+        : DEFAULT_SETTINGS.aiModel,
   };
 }
 
@@ -161,6 +200,10 @@ function snapshot(state: Settings): Settings {
     editorFontSize: state.editorFontSize,
     editorHeight: state.editorHeight,
     theme: state.theme,
+    aiEnabled: state.aiEnabled,
+    aiProvider: state.aiProvider,
+    aiBaseUrl: state.aiBaseUrl,
+    aiModel: state.aiModel,
   };
 }
 

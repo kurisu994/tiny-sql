@@ -127,4 +127,53 @@ describe("useDragSort", () => {
     expect(onReorder).not.toHaveBeenCalled();
     expect(screen.getByTestId("state")).toHaveTextContent("-/-");
   });
+
+  it("启用 groupAttr 时仅在同组内计算插槽并回调组内新顺序", () => {
+    function GroupedDemo({
+      onReorder,
+    }: {
+      onReorder: (nextIds: string[], groupKey?: string | null) => void;
+    }) {
+      const items = [
+        { id: "a1", group: "g1" },
+        { id: "a2", group: "g1" },
+        { id: "b1", group: "g2" },
+      ];
+      const { containerRef, activeGroup, dropIndex, startDrag } =
+        useDragSort<HTMLDivElement>(
+          items.map((i) => i.id),
+          onReorder,
+          { groupAttr: "data-drag-group" },
+        );
+      return (
+        <div ref={containerRef}>
+          <ul>
+            {items.map((item) => (
+              <li
+                key={item.id}
+                data-drag-id={item.id}
+                data-drag-group={item.group}
+                data-testid={`item-${item.id}`}
+                onPointerDown={(e) => startDrag(item.id, e)}
+              >
+                {item.id}
+              </li>
+            ))}
+          </ul>
+          <p data-testid="group-state">{`${activeGroup ?? "-"}/${dropIndex ?? "-"}`}</p>
+        </div>
+      );
+    }
+
+    const onReorder = vi.fn();
+    render(<GroupedDemo onReorder={onReorder} />);
+
+    // 把 g1 的 a1 向下拖到远低于 g2(b1) 的位置，仍只应在 g1 内排到 a2 之后
+    fireEvent.pointerDown(screen.getByTestId("item-a1"), { button: 0, clientY: 25 });
+    fireEvent(window, new MouseEvent("pointermove", { clientY: 200 }));
+    expect(screen.getByTestId("group-state")).toHaveTextContent("g1/2");
+    fireEvent(window, new MouseEvent("pointerup", { clientY: 200 }));
+
+    expect(onReorder).toHaveBeenCalledWith(["a2", "a1"], "g1");
+  });
 });
