@@ -61,6 +61,9 @@ pub struct StoredConnection {
     /// 环境标签 none/prod/staging/dev（FR-271）。缺省 none。
     #[serde(default = "default_env")]
     pub env: String,
+    /// 单层连接分组名（可选，R3.2）。None 表示未分组。
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 fn default_env() -> String {
@@ -73,6 +76,13 @@ pub fn normalize_env(raw: &str) -> String {
         "prod" | "staging" | "dev" => raw.trim().to_ascii_lowercase(),
         _ => "none".into(),
     }
+}
+
+/// 归一化单层连接分组名：去除首尾空白，空字符串转为 `None`。
+pub fn normalize_group(group: Option<String>) -> Option<String> {
+    group
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// SSH 隧道配置 —— 支持任意 N 跳串联，hops 顺序即链路顺序
@@ -163,7 +173,7 @@ pub struct SshHop {
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// "password" | "privateKey"
+    /// "password" | "privateKey" | "agent"
     pub auth_type: String,
     #[serde(default)]
     pub password: Option<String>,
@@ -321,6 +331,7 @@ mod tests {
             sort_order: None,
             read_only: false,
             env: default_env(),
+            group: None,
         }
     }
 
@@ -410,10 +421,44 @@ mod tests {
         assert_eq!(conn.advanced.keep_alive_interval_seconds, 60);
         assert!(!conn.read_only);
         assert_eq!(conn.env, "none");
+        assert_eq!(conn.group, None);
         assert_eq!(normalize_env("PROD"), "prod");
         assert_eq!(normalize_env("weird"), "none");
+        assert_eq!(normalize_group(None), None);
+        assert_eq!(normalize_group(Some(String::new())), None);
+        assert_eq!(normalize_group(Some("   ".into())), None);
+        assert_eq!(
+            normalize_group(Some("  核心库  ".into())),
+            Some("核心库".to_string())
+        );
         assert_eq!(conn.advanced.keep_alive_failure_threshold, 3);
         assert!(conn.advanced.write_timeout_enabled);
+    }
+
+    #[test]
+    fn group_field_roundtrips_and_defaults_to_none_when_missing() {
+        let (dir, _security, store) = temp_store();
+        let mut conn = sample("c-group", "127.0.0.1");
+        conn.group = normalize_group(Some(" 生产集群 ".into()));
+        store.upsert(conn).unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].group.as_deref(), Some("生产集群"));
+
+        let legacy: StoredConnection = serde_json::from_str(
+            r#"{
+                "id": "c-legacy",
+                "name": "legacy",
+                "host": "127.0.0.1",
+                "port": 3306,
+                "user": "root"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.group, None);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

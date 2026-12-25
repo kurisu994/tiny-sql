@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use db_driver::{
     Driver, DriverKind, MySqlConnectSettings, MySqlTlsMode, PostgresConnectSettings,
-    SqliteConnectSettings,
+    PostgresTlsMode, SqliteConnectSettings,
 };
 use serde::{Deserialize, Serialize};
 use ssh_multihop::{
@@ -52,6 +52,8 @@ pub struct ConnectionInput {
     pub read_only: bool,
     #[serde(default)]
     pub env: String,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// 列出所有连接，按用户手动排序（FR-003）。
@@ -106,6 +108,7 @@ pub async fn connection_create(
         sort_order: None,
         read_only: input.read_only,
         env: store::normalize_env(&input.env),
+        group: store::normalize_group(input.group),
     };
     state.store.lock().unwrap().upsert(conn.clone())?;
     Ok(conn)
@@ -118,6 +121,7 @@ pub async fn connection_update(
     mut connection: StoredConnection,
 ) -> Result<(), String> {
     connection.env = store::normalize_env(&connection.env);
+    connection.group = store::normalize_group(connection.group);
     state.store.lock().unwrap().upsert(connection)
 }
 
@@ -241,6 +245,7 @@ fn to_runtime_hop(hop: &store::SshHop, passphrase: Option<&str>) -> Result<SshHo
             path: hop.private_key_path.clone().unwrap_or_default(),
             passphrase: passphrase.map(|s| s.to_string()),
         },
+        "agent" => SshAuth::Agent,
         _ => return Err("error.ssh.invalid_auth_type".to_string()),
     };
     Ok(SshHop {
@@ -269,10 +274,21 @@ fn build_mysql_settings(
     })
 }
 
-fn build_postgres_settings(advanced: &AdvancedConfig) -> PostgresConnectSettings {
-    PostgresConnectSettings {
+fn build_postgres_settings(
+    ssl: &SslConfig,
+    advanced: &AdvancedConfig,
+) -> Result<PostgresConnectSettings, String> {
+    let ssl_mode = ssl
+        .mode
+        .parse::<PostgresTlsMode>()
+        .map_err(|e| e.i18n_key().to_string())?;
+    Ok(PostgresConnectSettings {
+        ssl_mode,
+        ssl_root_cert_path: non_empty_owned(&ssl.ca_path),
+        ssl_client_cert_path: non_empty_owned(&ssl.client_cert_path),
+        ssl_client_key_path: non_empty_owned(&ssl.client_key_path),
         connect_timeout: build_connect_timeout(advanced),
-    }
+    })
 }
 
 /// SQLite 连接参数。客户端不做隐式建库：路径不存在直接报连接失败。
@@ -336,17 +352,20 @@ async fn connect_database_driver(
             .map(ActiveDriver::MySql)
             .map_err(|error| error.i18n_key().to_string())
         }
-        DriverKind::PostgreSql => db_driver::PostgresDriver::connect_with_settings(
-            target.host,
-            target.port,
-            target.user,
-            target.password,
-            target.database,
-            build_postgres_settings(target.advanced),
-        )
-        .await
-        .map(ActiveDriver::PostgreSql)
-        .map_err(|error| error.i18n_key().to_string()),
+        DriverKind::PostgreSql => {
+            let settings = build_postgres_settings(target.ssl, target.advanced)?;
+            db_driver::PostgresDriver::connect_with_settings(
+                target.host,
+                target.port,
+                target.user,
+                target.password,
+                target.database,
+                settings,
+            )
+            .await
+            .map(ActiveDriver::PostgreSql)
+            .map_err(|error| error.i18n_key().to_string())
+        }
         // SQLite 用 database 字段承载文件路径，host/port/账号一律不参与
         DriverKind::Sqlite => db_driver::SqliteDriver::connect_with_settings(
             target.database,
@@ -854,7 +873,7 @@ mod tests {
                 assert_eq!(path, "~/.ssh/id_ed25519");
                 assert_eq!(passphrase.as_deref(), Some("test-secret"));
             }
-            SshAuth::Password(_) => panic!("应构造私钥认证"),
+            SshAuth::Password(_) | SshAuth::Agent => panic!("应构造私钥认证"),
         }
     }
 
@@ -979,7 +998,67 @@ mod tests {
 
         match &hops[0].auth {
             SshAuth::PrivateKey { passphrase, .. } => assert!(passphrase.is_none()),
-            SshAuth::Password(_) => panic!("应构造私钥认证"),
+            SshAuth::Password(_) | SshAuth::Agent => panic!("应构造私钥认证"),
         }
+    }
+
+    #[test]
+    fn agent_auth_type_maps_to_ssh_auth_agent_and_ignores_passphrase() {
+        let ssh = SshConfig {
+            enabled: true,
+            hops: vec![store::SshHop {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth_type: "agent".to_string(),
+                password: None,
+                private_key_path: None,
+            }],
+        };
+
+        let hops = build_runtime_hops(&ssh, Some("ignored-passphrase")).unwrap();
+        assert!(matches!(hops[0].auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn postgres_settings_wires_ssl_mode_certs_and_timeout() {
+        let ssl = SslConfig {
+            mode: "verify_identity".to_string(),
+            ca_path: " /etc/ssl/ca.pem ".to_string(),
+            client_cert_path: "".to_string(),
+            client_key_path: "  /etc/ssl/client.key".to_string(),
+        };
+        let advanced = AdvancedConfig {
+            connect_timeout_enabled: true,
+            connect_timeout_seconds: 15,
+            ..Default::default()
+        };
+
+        let settings = build_postgres_settings(&ssl, &advanced).unwrap();
+        assert_eq!(settings.ssl_mode, PostgresTlsMode::VerifyFull);
+        assert_eq!(
+            settings.ssl_root_cert_path.as_deref(),
+            Some("/etc/ssl/ca.pem")
+        );
+        assert_eq!(settings.ssl_client_cert_path, None);
+        assert_eq!(
+            settings.ssl_client_key_path.as_deref(),
+            Some("/etc/ssl/client.key")
+        );
+        assert_eq!(settings.connect_timeout, Some(Duration::from_secs(15)));
+
+        let default_settings =
+            build_postgres_settings(&SslConfig::default(), &AdvancedConfig::default()).unwrap();
+        assert_eq!(default_settings.ssl_mode, PostgresTlsMode::Disable);
+    }
+
+    #[test]
+    fn postgres_settings_rejects_invalid_ssl_mode() {
+        let ssl = SslConfig {
+            mode: "invalid-mode".to_string(),
+            ..Default::default()
+        };
+        let err = build_postgres_settings(&ssl, &AdvancedConfig::default()).unwrap_err();
+        assert_eq!(err, "error.driver.connect_failed");
     }
 }

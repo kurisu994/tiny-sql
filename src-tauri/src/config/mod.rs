@@ -5,9 +5,11 @@
 //! - [`history`]：SQL 历史整体加密落盘（history.enc，FR-106）
 //! - [`ssh_known_hosts`]：SSH 信任库（known_hosts.json，明文，TOFU 用）
 //! - [`recent_files`]：最近打开的 SQL 文件列表（recent_files.json，明文，FR-240）
+//! - [`snippets`]：SQL 收藏夹整体加密落盘（snippets.enc，R3.1）
 
 pub mod encryption;
 pub mod history;
 pub mod recent_files;
+pub mod snippets;
 pub mod ssh_known_hosts;
 pub mod store;

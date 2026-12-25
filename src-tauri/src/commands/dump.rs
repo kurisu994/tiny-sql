@@ -3,19 +3,23 @@
 //! 设计要点：
 //! - 导出：表级（或当前 scope 全表）DDL + 分批 INSERT，后端流式写文件，
 //!   不经过前端序列化；MySQL DDL 用 `SHOW CREATE TABLE` 原文，PostgreSQL
-//!   由元数据简化重建（列 / NOT NULL / 默认值 / 主键，不含索引与外键——
-//!   完整结构以结构视图 DDL 预览为准，本文件面向数据迁移场景），SQLite 取
-//!   `sqlite_master.sql` 原文；
+//!   由元数据完整重建（列 / NOT NULL / 默认值 / PK / UNIQUE / CHECK / FK /
+//!   独立 CREATE INDEX，全库导出时将外键延后为尾部 ALTER TABLE 语句），SQLite
+//!   取 `sqlite_master.sql` 原文；
 //! - 数据按 `browse_table` 分页循环（每页 10000），多行 VALUES 批量 INSERT
 //!   （每语句 ≤ 500 行）；字符串单引号双写转义，NULL 写无引号 NULL；
 //! - 导入：大文件流式读取 + 方言分号状态机增量分句（复用 FR-243 状态机），
 //!   逐条执行，禁止整文件载入内存；失败定位语句序号；
 //! - dump 文件本质是写操作集合：导入一次性确认整个文件，不逐条确认。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 
-use db_driver::{ColumnMeta, Driver, DriverError, DriverKind, MetadataScope, TableBrowseQuery};
+use db_driver::{
+    ColumnMeta, ConstraintMeta, Driver, DriverError, DriverKind, IndexMeta, MetadataScope,
+    TableBrowseQuery,
+};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
@@ -82,19 +86,68 @@ fn quote_ident(kind: DriverKind, name: &str) -> String {
     }
 }
 
-/// PostgreSQL 简化建表 DDL（列 / NOT NULL / 默认值 / 主键；不含索引与外键）。
-fn build_pg_simple_ddl(
+fn ensure_trailing_semicolon(ddl: &str) -> String {
+    let trimmed = ddl.trim_end();
+    if trimmed.ends_with(';') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed};")
+    }
+}
+
+fn qualified_table_ident(kind: DriverKind, scope: &MetadataScope, table: &str) -> String {
+    match kind {
+        DriverKind::PostgreSql => format!(
+            "{}.{}",
+            quote_ident(kind, scope.schema.as_deref().unwrap_or("public")),
+            quote_ident(kind, table)
+        ),
+        DriverKind::MySql | DriverKind::Sqlite => quote_ident(kind, table),
+    }
+}
+
+fn build_drop_table_stmt(kind: DriverKind, scope: &MetadataScope, table: &str) -> String {
+    match kind {
+        DriverKind::PostgreSql => format!(
+            "DROP TABLE IF EXISTS {} CASCADE;",
+            qualified_table_ident(kind, scope, table)
+        ),
+        DriverKind::MySql | DriverKind::Sqlite => {
+            format!("DROP TABLE IF EXISTS {};", quote_ident(kind, table))
+        }
+    }
+}
+
+struct PgFullDdl {
+    ddl: String,
+    deferred_fk_alters: Vec<String>,
+}
+
+/// PostgreSQL 完整建表 DDL（列 / NOT NULL / 默认值 / PK / UNIQUE / CHECK / FK / 独立索引）。
+///
+/// - `defer_foreign_keys = true` 时把 `FOREIGN KEY` 拆成 `deferred_fk_alters`，供多表 dump
+///   在所有表创建与数据导入完成后统一追加，规避表字母序导致的建表/插数顺序失败。
+/// - 自动跳过与 `PRIMARY KEY` / `UNIQUE` 约束同名的底层索引以及空列索引。
+fn build_pg_full_ddl_parts(
     schema: &str,
     table: &str,
     columns: &[ColumnMeta],
-    pk_columns: &[String],
-) -> String {
+    constraints: &[ConstraintMeta],
+    indexes: &[IndexMeta],
+    defer_foreign_keys: bool,
+) -> PgFullDdl {
+    let qualified = format!(
+        "{}.{}",
+        quote_ident(DriverKind::PostgreSql, schema),
+        quote_ident(DriverKind::PostgreSql, table)
+    );
+
     let mut lines: Vec<String> = columns
         .iter()
         .map(|column| {
             let mut line = format!(
-                "  \"{}\" {}",
-                column.name.replace('"', "\"\""),
+                "  {} {}",
+                quote_ident(DriverKind::PostgreSql, &column.name),
                 column.data_type
             );
             if let Some(default) = &column.default_value {
@@ -106,20 +159,134 @@ fn build_pg_simple_ddl(
             line
         })
         .collect();
-    if !pk_columns.is_empty() {
-        let pk_list = pk_columns
+
+    if let Some(pk) = constraints
+        .iter()
+        .find(|c| c.constraint_type == "PRIMARY KEY" && !c.columns.is_empty())
+    {
+        let pk_list = pk
+            .columns
             .iter()
-            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+            .map(|c| quote_ident(DriverKind::PostgreSql, c))
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(format!("  PRIMARY KEY ({pk_list})"));
+        if pk.name.trim().is_empty() {
+            lines.push(format!("  PRIMARY KEY ({pk_list})"));
+        } else {
+            lines.push(format!(
+                "  CONSTRAINT {} PRIMARY KEY ({pk_list})",
+                quote_ident(DriverKind::PostgreSql, &pk.name)
+            ));
+        }
     }
-    format!(
-        "CREATE TABLE \"{}\".\"{}\" (\n{}\n);",
-        schema.replace('"', "\"\""),
-        table.replace('"', "\"\""),
+
+    let mut deferred_fk_alters = Vec::new();
+    for constraint in constraints {
+        match constraint.constraint_type.as_str() {
+            "UNIQUE" if !constraint.columns.is_empty() => {
+                let cols = constraint
+                    .columns
+                    .iter()
+                    .map(|c| quote_ident(DriverKind::PostgreSql, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if constraint.name.trim().is_empty() {
+                    lines.push(format!("  UNIQUE ({cols})"));
+                } else {
+                    lines.push(format!(
+                        "  CONSTRAINT {} UNIQUE ({cols})",
+                        quote_ident(DriverKind::PostgreSql, &constraint.name)
+                    ));
+                }
+            }
+            "CHECK" => {
+                if let Some(reference) = &constraint.reference {
+                    if constraint.name.trim().is_empty() {
+                        lines.push(format!("  {reference}"));
+                    } else {
+                        lines.push(format!(
+                            "  CONSTRAINT {} {reference}",
+                            quote_ident(DriverKind::PostgreSql, &constraint.name)
+                        ));
+                    }
+                }
+            }
+            "FOREIGN KEY" => {
+                if let Some(reference) = &constraint.reference {
+                    if defer_foreign_keys {
+                        let alter = if constraint.name.trim().is_empty() {
+                            format!("ALTER TABLE {qualified} ADD {reference};")
+                        } else {
+                            format!(
+                                "ALTER TABLE {qualified} ADD CONSTRAINT {} {reference};",
+                                quote_ident(DriverKind::PostgreSql, &constraint.name)
+                            )
+                        };
+                        deferred_fk_alters.push(alter);
+                    } else if constraint.name.trim().is_empty() {
+                        lines.push(format!("  {reference}"));
+                    } else {
+                        lines.push(format!(
+                            "  CONSTRAINT {} {reference}",
+                            quote_ident(DriverKind::PostgreSql, &constraint.name)
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut statements = vec![format!(
+        "CREATE TABLE {qualified} (\n{}\n);",
         lines.join(",\n")
-    )
+    )];
+
+    let constraint_backed_names: HashSet<&str> = constraints
+        .iter()
+        .filter(|c| c.constraint_type == "PRIMARY KEY" || c.constraint_type == "UNIQUE")
+        .map(|c| c.name.as_str())
+        .collect();
+
+    for index in indexes {
+        if index.index_type == "PRIMARY" {
+            continue;
+        }
+        if constraint_backed_names.contains(index.name.as_str()) {
+            continue;
+        }
+        if index.columns.is_empty() {
+            continue;
+        }
+        let unique = if index.unique { "UNIQUE " } else { "" };
+        let cols = index
+            .columns
+            .iter()
+            .map(|c| quote_ident(DriverKind::PostgreSql, c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(format!(
+            "CREATE {unique}INDEX {} ON {qualified} ({cols});",
+            quote_ident(DriverKind::PostgreSql, &index.name)
+        ));
+    }
+
+    PgFullDdl {
+        ddl: statements.join("\n\n"),
+        deferred_fk_alters,
+    }
+}
+
+/// PostgreSQL 单表完整建表 DDL（含内联约束与独立 CREATE INDEX，测试辅助）。
+#[cfg(test)]
+fn build_pg_full_ddl(
+    schema: &str,
+    table: &str,
+    columns: &[ColumnMeta],
+    constraints: &[ConstraintMeta],
+    indexes: &[IndexMeta],
+) -> String {
+    build_pg_full_ddl_parts(schema, table, columns, constraints, indexes, false).ddl
 }
 
 /// 导出 SQL dump（FR-252）：DDL + 分批 INSERT 流式写文件。
@@ -135,6 +302,7 @@ pub async fn db_export_dump(
         table,
         path,
     } = input;
+    let query_id = Uuid::new_v4().to_string();
     let (driver, token) = {
         let lifecycle = state.connection_lifecycle(&id);
         let _lifecycle = lifecycle.lock().await;
@@ -143,7 +311,7 @@ pub async fn db_export_dump(
             .map_err(QueryCommandError::from_key)?;
         let token = CancellationToken::new();
         state.queries.lock().await.insert(
-            Uuid::new_v4().to_string(),
+            query_id.clone(),
             ActiveQuery {
                 connection_id: id.clone(),
                 cancel_token: token.clone(),
@@ -152,18 +320,19 @@ pub async fn db_export_dump(
         (driver, token)
     };
     let kind = Driver::kind(&driver);
-    let scope = match kind {
-        DriverKind::MySql => MetadataScope::mysql(&database),
-        DriverKind::PostgreSql => {
-            let schema = schema
-                .filter(|value| !value.trim().is_empty())
-                .ok_or(DriverError::SchemaRequired)
-                .map_err(QueryCommandError::from)?;
-            MetadataScope::postgresql(&database, schema)
-        }
-        DriverKind::Sqlite => MetadataScope::sqlite(&database),
+    let scope_result = match kind {
+        DriverKind::MySql => Ok(MetadataScope::mysql(&database)),
+        DriverKind::PostgreSql => schema
+            .filter(|value| !value.trim().is_empty())
+            .map(|schema| MetadataScope::postgresql(&database, schema))
+            .ok_or_else(|| QueryCommandError::from(DriverError::SchemaRequired)),
+        DriverKind::Sqlite => Ok(MetadataScope::sqlite(&database)),
     };
-    let result = run_export(&driver, kind, &scope, table.as_deref(), &path, token).await;
+    let result = match scope_result {
+        Ok(scope) => run_export(&driver, kind, &scope, table.as_deref(), &path, token).await,
+        Err(err) => Err(err),
+    };
+    state.queries.lock().await.remove(&query_id);
     result
 }
 
@@ -205,6 +374,7 @@ async fn run_export(
     )?;
 
     let mut total_rows = 0usize;
+    let mut deferred_fk_alters: Vec<String> = Vec::new();
     for (table_index, table_name) in tables.iter().enumerate() {
         if token.is_cancelled() {
             return Err(QueryCommandError::from(DriverError::QueryCancelled));
@@ -214,7 +384,7 @@ async fn run_export(
             .map_err(QueryCommandError::from)?;
         let column_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
 
-        // DDL：MySQL 用 SHOW CREATE TABLE 原文；PG 元数据简化重建；SQLite 取 sqlite_master 原文
+        // DDL：MySQL 用 SHOW CREATE TABLE 原文；PG 元数据完整重建；SQLite 取 sqlite_master 原文
         let ddl = match kind {
             DriverKind::MySql => {
                 let qualified = format!(
@@ -243,17 +413,19 @@ async fn run_export(
                 let constraints = Driver::list_constraints(driver, scope, table_name)
                     .await
                     .map_err(QueryCommandError::from)?;
-                let pk_columns = constraints
-                    .iter()
-                    .find(|c| c.constraint_type == "PRIMARY KEY")
-                    .map(|c| c.columns.clone())
-                    .unwrap_or_default();
-                build_pg_simple_ddl(
+                let indexes = Driver::list_indexes(driver, scope, table_name)
+                    .await
+                    .map_err(QueryCommandError::from)?;
+                let mut parts = build_pg_full_ddl_parts(
                     scope.schema.as_deref().unwrap_or("public"),
                     table_name,
                     &columns,
-                    &pk_columns,
-                )
+                    &constraints,
+                    &indexes,
+                    table.is_none(),
+                );
+                deferred_fk_alters.append(&mut parts.deferred_fk_alters);
+                parts.ddl
             }
             // SQLite 在 sqlite_master 里存了建表语句原文，直接取回最忠实
             DriverKind::Sqlite => {
@@ -286,13 +458,11 @@ async fn run_export(
             &mut out,
             &format!("\n-- 表 {}：{}", table_index + 1, table_name),
         )?;
-        write_line(
-            &mut out,
-            &format!("DROP TABLE IF EXISTS {};", quote_ident(kind, table_name)),
-        )?;
-        write_line(&mut out, &ddl)?;
+        write_line(&mut out, &build_drop_table_stmt(kind, scope, table_name))?;
+        write_line(&mut out, &ensure_trailing_semicolon(&ddl))?;
 
         // 数据：分页拉取 + 多行 VALUES 批量 INSERT
+        let insert_table = qualified_table_ident(kind, scope, table_name);
         let column_list = column_names
             .iter()
             .map(|c| quote_ident(kind, c))
@@ -332,12 +502,7 @@ async fn run_export(
                     .join(",\n  ");
                 write_line(
                     &mut out,
-                    &format!(
-                        "INSERT INTO {} ({}) VALUES\n  {};",
-                        quote_ident(kind, table_name),
-                        column_list,
-                        values
-                    ),
+                    &format!("INSERT INTO {insert_table} ({column_list}) VALUES\n  {values};"),
                 )?;
                 total_rows += chunk.len();
             }
@@ -345,6 +510,12 @@ async fn run_export(
                 break;
             }
             offset += DUMP_PAGE_SIZE;
+        }
+    }
+    if !deferred_fk_alters.is_empty() {
+        write_line(&mut out, "\n-- 外键约束")?;
+        for alter in &deferred_fk_alters {
+            write_line(&mut out, alter)?;
         }
     }
     out.flush()
@@ -400,6 +571,14 @@ pub async fn db_import_dump(
     result
 }
 
+fn sql_dialect_for_driver(kind: DriverKind) -> db_driver::SqlDialect {
+    match kind {
+        DriverKind::MySql => db_driver::SqlDialect::MySql,
+        DriverKind::PostgreSql => db_driver::SqlDialect::PostgreSql,
+        DriverKind::Sqlite => db_driver::SqlDialect::Sqlite,
+    }
+}
+
 async fn run_import_dump(
     driver: &crate::state::ActiveDriver,
     database: &str,
@@ -423,11 +602,7 @@ async fn run_import_dump(
     let file =
         File::open(path).map_err(|_| QueryCommandError::from_key("error.sqlfile.read_failed"))?;
     let mut reader = std::io::BufReader::new(file);
-    let dialect = match Driver::kind(driver) {
-        DriverKind::MySql => db_driver::SqlDialect::MySql,
-        DriverKind::PostgreSql => db_driver::SqlDialect::PostgreSql,
-        DriverKind::Sqlite => db_driver::SqlDialect::Sqlite,
-    };
+    let dialect = sql_dialect_for_driver(Driver::kind(driver));
     let mut splitter = db_driver::StatementSplitter::new(dialect);
     let mut executed = 0usize;
     let mut buffer = [0u8; IMPORT_CHUNK_SIZE];
@@ -498,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn pg_simple_ddl_rebuilds_columns_and_pk() {
+    fn pg_full_ddl_rebuilds_constraints_and_skips_backing_and_empty_indexes() {
         let columns = vec![
             ColumnMeta {
                 name: "id".to_string(),
@@ -509,24 +684,415 @@ mod tests {
                 comment: None,
             },
             ColumnMeta {
-                name: "name".to_string(),
+                name: "email".to_string(),
                 data_type: "text".to_string(),
+                nullable: false,
+                column_key: "UNI".to_string(),
+                default_value: None,
+                comment: None,
+            },
+            ColumnMeta {
+                name: "parent_id".to_string(),
+                data_type: "integer".to_string(),
                 nullable: true,
-                column_key: "".to_string(),
+                column_key: "MUL".to_string(),
                 default_value: None,
                 comment: None,
             },
         ];
-        let ddl = build_pg_simple_ddl("public", "t", &columns, &["id".to_string()]);
-        assert!(ddl.contains("CREATE TABLE \"public\".\"t\""));
+        let constraints = vec![
+            ConstraintMeta {
+                name: "t_pkey".to_string(),
+                constraint_type: "PRIMARY KEY".to_string(),
+                columns: vec!["id".to_string()],
+                reference: None,
+            },
+            ConstraintMeta {
+                name: "t_email_key".to_string(),
+                constraint_type: "UNIQUE".to_string(),
+                columns: vec!["email".to_string()],
+                reference: None,
+            },
+            ConstraintMeta {
+                name: "t_id_check".to_string(),
+                constraint_type: "CHECK".to_string(),
+                columns: vec![],
+                reference: Some("CHECK ((id > 0))".to_string()),
+            },
+            ConstraintMeta {
+                name: "t_parent_fkey".to_string(),
+                constraint_type: "FOREIGN KEY".to_string(),
+                columns: vec!["parent_id".to_string()],
+                reference: Some("FOREIGN KEY (parent_id) REFERENCES parents(id)".to_string()),
+            },
+        ];
+        let indexes = vec![
+            IndexMeta {
+                name: "t_pkey".to_string(),
+                columns: vec!["id".to_string()],
+                unique: true,
+                index_type: "PRIMARY".to_string(),
+            },
+            IndexMeta {
+                name: "t_email_key".to_string(),
+                columns: vec!["email".to_string()],
+                unique: true,
+                index_type: "UNIQUE".to_string(),
+            },
+            IndexMeta {
+                name: "idx_empty_expr".to_string(),
+                columns: vec![],
+                unique: false,
+                index_type: "INDEX".to_string(),
+            },
+            IndexMeta {
+                name: "idx_t_parent".to_string(),
+                columns: vec!["parent_id".to_string()],
+                unique: false,
+                index_type: "INDEX".to_string(),
+            },
+        ];
+
+        let ddl = build_pg_full_ddl("app", "t", &columns, &constraints, &indexes);
+        assert!(ddl.contains("CREATE TABLE \"app\".\"t\""));
         assert!(ddl.contains("\"id\" integer DEFAULT nextval('t_id_seq'::regclass) NOT NULL"));
-        assert!(ddl.contains("\"name\" text"));
-        assert!(ddl.contains("PRIMARY KEY (\"id\")"));
+        assert!(ddl.contains("CONSTRAINT \"t_pkey\" PRIMARY KEY (\"id\")"));
+        assert!(ddl.contains("CONSTRAINT \"t_email_key\" UNIQUE (\"email\")"));
+        assert!(ddl.contains("CONSTRAINT \"t_id_check\" CHECK ((id > 0))"));
+        assert!(ddl.contains(
+            "CONSTRAINT \"t_parent_fkey\" FOREIGN KEY (parent_id) REFERENCES parents(id)"
+        ));
+        assert!(ddl.contains("CREATE INDEX \"idx_t_parent\" ON \"app\".\"t\" (\"parent_id\");"));
+        assert!(!ddl.contains("CREATE UNIQUE INDEX \"t_pkey\""));
+        assert!(!ddl.contains("CREATE UNIQUE INDEX \"t_email_key\""));
+        assert!(!ddl.contains("idx_empty_expr"));
+
+        // 多表模式：外键延后为 ALTER TABLE 语句
+        let deferred = build_pg_full_ddl_parts("app", "t", &columns, &constraints, &indexes, true);
+        assert!(!deferred.ddl.contains("FOREIGN KEY"));
+        assert_eq!(
+            deferred.deferred_fk_alters,
+            vec![
+                "ALTER TABLE \"app\".\"t\" ADD CONSTRAINT \"t_parent_fkey\" FOREIGN KEY (parent_id) REFERENCES parents(id);".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn pg_drop_and_insert_use_schema_qualified_idents() {
+        let scope = MetadataScope::postgresql("db1", "app");
+        assert_eq!(
+            build_drop_table_stmt(DriverKind::PostgreSql, &scope, "orders"),
+            "DROP TABLE IF EXISTS \"app\".\"orders\" CASCADE;"
+        );
+        assert_eq!(
+            qualified_table_ident(DriverKind::PostgreSql, &scope, "orders"),
+            "\"app\".\"orders\""
+        );
+        let mysql_scope = MetadataScope::mysql("db1");
+        assert_eq!(
+            build_drop_table_stmt(DriverKind::MySql, &mysql_scope, "orders"),
+            "DROP TABLE IF EXISTS `orders`;"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要本地 PostgreSQL：设置 TINY_SQL_TEST_POSTGRES_URL 后运行"]
+    async fn pg_multi_table_dump_export_import_handles_reverse_fk_order() {
+        let url =
+            std::env::var("TINY_SQL_TEST_POSTGRES_URL").expect("未设置 TINY_SQL_TEST_POSTGRES_URL");
+        let driver = db_driver::PostgresDriver::connect_url(&url)
+            .await
+            .expect("PostgreSQL 连接失败");
+        let active = crate::state::ActiveDriver::PostgreSql(driver.clone());
+        let current_db: String = Driver::query(
+            &active,
+            "SELECT current_database()",
+            db_driver::QueryOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .rows[0][0]
+            .clone()
+            .unwrap();
+        let schema = format!("dump_fk_{}", Uuid::new_v4().simple());
+        for sql in [
+            format!("CREATE SCHEMA \"{schema}\""),
+            format!(
+                "CREATE TABLE \"{schema}\".\"z_parent\" (\
+                    id INT PRIMARY KEY, \
+                    code VARCHAR(32) NOT NULL UNIQUE\
+                )"
+            ),
+            format!(
+                "CREATE TABLE \"{schema}\".\"a_child\" (\
+                    id INT PRIMARY KEY, \
+                    parent_id INT NOT NULL REFERENCES \"{schema}\".\"z_parent\" (id), \
+                    amount INT CHECK (amount > 0), \
+                    note TEXT\
+                )"
+            ),
+            format!("CREATE INDEX \"idx_a_child_note\" ON \"{schema}\".\"a_child\" (note)"),
+            format!("INSERT INTO \"{schema}\".\"z_parent\" VALUES (1, 'P1')"),
+            format!("INSERT INTO \"{schema}\".\"a_child\" VALUES (10, 1, 5, 'C:\\dir\\')"),
+        ] {
+            Driver::query(
+                &active,
+                &sql,
+                db_driver::QueryOptions {
+                    row_limit: 10,
+                    allow_write: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("准备测试表失败 {sql}: {e:?}"));
+        }
+
+        let dump_path =
+            std::env::temp_dir().join(format!("tiny-sql-pg-dump-{}.sql", Uuid::new_v4()));
+        let dump_path_str = dump_path.to_string_lossy().to_string();
+        let scope = MetadataScope::postgresql(&current_db, &schema);
+
+        let exported = run_export(
+            &active,
+            DriverKind::PostgreSql,
+            &scope,
+            None,
+            &dump_path_str,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("多表 dump 导出失败");
+        assert_eq!(exported.tables, 2);
+        assert_eq!(exported.rows, 2);
+
+        let sql_text = std::fs::read_to_string(&dump_path).expect("读取 dump 文件失败");
+        assert!(sql_text.contains(&format!(
+            "DROP TABLE IF EXISTS \"{schema}\".\"a_child\" CASCADE;"
+        )));
+        assert!(sql_text.contains(&format!("INSERT INTO \"{schema}\".\"a_child\"")));
+        assert!(sql_text.contains("CHECK ((amount > 0))"));
+        assert!(sql_text.contains(&format!(
+            "CREATE INDEX \"idx_a_child_note\" ON \"{schema}\".\"a_child\""
+        )));
+        assert!(sql_text.contains(&format!(
+            "ALTER TABLE \"{schema}\".\"a_child\" ADD CONSTRAINT"
+        )));
+
+        // 清理后导入验证：a_child 在 z_parent 之前被重建，依赖尾部 ALTER TABLE 才能成功
+        for sql in [
+            format!("DROP TABLE \"{schema}\".\"a_child\" CASCADE"),
+            format!("DROP TABLE \"{schema}\".\"z_parent\" CASCADE"),
+        ] {
+            Driver::query(
+                &active,
+                &sql,
+                db_driver::QueryOptions {
+                    row_limit: 10,
+                    allow_write: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let imported = run_import_dump(
+            &active,
+            &current_db,
+            Some(schema.clone()),
+            &dump_path_str,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("多表 dump 导入失败");
+        assert_eq!(imported.failed_at, None, "导入不应有失败语句: {imported:?}");
+
+        let child_constraints = Driver::list_constraints(&active, &scope, "a_child")
+            .await
+            .unwrap();
+        assert!(
+            child_constraints
+                .iter()
+                .any(|c| c.constraint_type == "FOREIGN KEY"),
+            "导入后应恢复 FOREIGN KEY"
+        );
+        assert!(
+            child_constraints
+                .iter()
+                .any(|c| c.constraint_type == "CHECK"),
+            "导入后应恢复 CHECK"
+        );
+        let child_indexes = Driver::list_indexes(&active, &scope, "a_child")
+            .await
+            .unwrap();
+        assert!(
+            child_indexes.iter().any(|i| i.name == "idx_a_child_note"),
+            "导入后应恢复独立索引"
+        );
+        let child_rows = Driver::query(
+            &active,
+            &format!("SELECT id, parent_id, amount, note FROM \"{schema}\".\"a_child\""),
+            db_driver::QueryOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(child_rows.rows.len(), 1);
+        assert_eq!(child_rows.rows[0][2].as_deref(), Some("5"));
+        assert_eq!(child_rows.rows[0][3].as_deref(), Some("C:\\dir\\"));
+
+        // 清理 schema 与临时文件
+        Driver::query(
+            &active,
+            &format!("DROP SCHEMA \"{schema}\" CASCADE"),
+            db_driver::QueryOptions {
+                row_limit: 10,
+                allow_write: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        std::fs::remove_file(&dump_path).ok();
+        Driver::close(&active).await;
     }
 
     #[test]
     fn quote_ident_escapes_by_dialect() {
         assert_eq!(quote_ident(DriverKind::MySql, "a`b"), "`a``b`");
         assert_eq!(quote_ident(DriverKind::PostgreSql, "a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn quote_literal_and_splitter_preserve_trailing_backslash_for_pg_and_sqlite() {
+        for kind in [DriverKind::PostgreSql, DriverKind::Sqlite] {
+            let lit = quote_literal(kind, r"C:\dir\");
+            assert_eq!(lit, r"'C:\dir\'");
+            let sql = format!("INSERT INTO \"t\" (\"p\") VALUES ({lit});\nSELECT 1;");
+            let mut splitter = db_driver::StatementSplitter::new(sql_dialect_for_driver(kind));
+            let stmts = splitter.feed(&sql, true).expect("尾部反斜杠不应破坏切句");
+            assert_eq!(stmts.len(), 2);
+            assert!(stmts[0].contains(r"'C:\dir\'"));
+            assert_eq!(stmts[1], "SELECT 1");
+        }
+
+        // MySQL 仍转义反斜杠
+        let mysql_lit = quote_literal(DriverKind::MySql, r"C:\dir\");
+        assert_eq!(mysql_lit, r"'C:\\dir\\'");
+        let mysql_sql = format!("INSERT INTO `t` (`p`) VALUES ({mysql_lit}); SELECT 1;");
+        let mut splitter =
+            db_driver::StatementSplitter::new(sql_dialect_for_driver(DriverKind::MySql));
+        let stmts = splitter
+            .feed(&mysql_sql, true)
+            .expect("MySQL 反斜杠转义应正常切句");
+        assert_eq!(stmts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sqlite_dump_export_import_preserves_trailing_backslash() {
+        let dir = std::env::temp_dir().join(format!("tiny-sql-dump-bs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let dump_path = dir.join("dump.sql");
+
+        let driver = db_driver::SqliteDriver::connect_with_settings(
+            db_path.to_str().unwrap(),
+            db_driver::SqliteConnectSettings {
+                create_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("SQLite 建库失败");
+        let active = crate::state::ActiveDriver::Sqlite(driver);
+        for sql in [
+            "CREATE TABLE paths (id INTEGER PRIMARY KEY, path TEXT NOT NULL)",
+            r"INSERT INTO paths (id, path) VALUES (1, 'C:\dir\'), (2, 'it''s\ok\')",
+        ] {
+            Driver::query(
+                &active,
+                sql,
+                db_driver::QueryOptions {
+                    row_limit: 10,
+                    allow_write: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let scope = MetadataScope::sqlite("main");
+        let exported = run_export(
+            &active,
+            DriverKind::Sqlite,
+            &scope,
+            None,
+            dump_path.to_str().unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SQLite dump 导出失败");
+        assert_eq!(exported.tables, 1);
+        assert_eq!(exported.rows, 2);
+
+        Driver::query(
+            &active,
+            "DROP TABLE paths",
+            db_driver::QueryOptions {
+                row_limit: 10,
+                allow_write: true,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let imported = run_import_dump(
+            &active,
+            "main",
+            None,
+            dump_path.to_str().unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SQLite dump 导入失败");
+        assert_eq!(imported.failed_at, None, "导入不应失败: {imported:?}");
+
+        let rows = Driver::query(
+            &active,
+            "SELECT id, path FROM paths ORDER BY id",
+            db_driver::QueryOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[0][1].as_deref(), Some(r"C:\dir\"));
+        assert_eq!(rows.rows[1][1].as_deref(), Some(r"it's\ok\"));
+
+        Driver::close(&active).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ensure_trailing_semicolon_appends_missing_semicolon_for_mysql_and_sqlite_ddl() {
+        let mysql_ddl = "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB\n  ";
+        assert_eq!(
+            ensure_trailing_semicolon(mysql_ddl),
+            "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;"
+        );
+
+        let sqlite_ddl = "CREATE TABLE paths (id INTEGER PRIMARY KEY)";
+        assert_eq!(
+            ensure_trailing_semicolon(sqlite_ddl),
+            "CREATE TABLE paths (id INTEGER PRIMARY KEY);"
+        );
+
+        let pg_ddl = "CREATE TABLE \"public\".\"t\" (\n  \"id\" integer NOT NULL\n);";
+        assert_eq!(ensure_trailing_semicolon(pg_ddl), pg_ddl);
     }
 }

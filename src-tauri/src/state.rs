@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::config::history::HistoryStore;
 use crate::config::recent_files::RecentFilesStore;
+use crate::config::snippets::SnippetStore;
 use crate::config::ssh_known_hosts::SshKnownHostsStore;
 use crate::config::store::ConnectionStore;
 use crate::security::SecurityManager;
@@ -238,6 +239,8 @@ pub struct AppState {
     pub security: Arc<SecurityManager>,
     /// SQL 历史加密存储（FR-106）。
     pub history: HistoryStore,
+    /// SQL 收藏夹加密存储（R3.1）。
+    pub snippets: SnippetStore,
     /// 最近打开的 SQL 文件列表（FR-240，明文路径）。
     pub recent_files: RecentFilesStore,
 }
@@ -248,6 +251,7 @@ impl AppState {
         known_hosts: SshKnownHostsStore,
         security: Arc<SecurityManager>,
         history: HistoryStore,
+        snippets: SnippetStore,
         recent_files: RecentFilesStore,
     ) -> Self {
         Self {
@@ -261,6 +265,7 @@ impl AppState {
             passphrases: Mutex::new(HashMap::new()),
             security,
             history,
+            snippets,
             recent_files,
         }
     }

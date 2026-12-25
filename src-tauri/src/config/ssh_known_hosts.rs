@@ -6,12 +6,23 @@
 //! **铁律（NFR-012）**：只读写本文件，**绝不读写** `~/.ssh/known_hosts`，
 //! 不污染用户的 OpenSSH 信任域。
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// known_hosts 文件名
 pub const KNOWN_HOSTS_FILENAME: &str = "known_hosts.json";
+
+/// 单条已信任主机记录（供前端展示与管理）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub host_port: String,
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
 
 /// SSH 信任库 —— host:port → sha256 指纹的内存缓存 + JSON 持久化。
 ///
@@ -50,6 +61,51 @@ impl SshKnownHostsStore {
             entries.clone()
         };
         self.persist(&snapshot)
+    }
+
+    /// 列出所有已信任的主机指纹，按 `host:port` 升序排列。
+    /// 使用 `rsplit_once(':')` 解析端口以兼容 IPv6 地址。
+    pub fn list(&self) -> Vec<KnownHostEntry> {
+        let entries = self.entries.lock().unwrap();
+        let mut list: Vec<KnownHostEntry> = entries
+            .iter()
+            .map(|(host_port, fingerprint)| {
+                let (host, port) = Self::parse_host_port(host_port);
+                KnownHostEntry {
+                    host_port: host_port.clone(),
+                    host,
+                    port,
+                    fingerprint: fingerprint.clone(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.host_port.cmp(&b.host_port));
+        list
+    }
+
+    /// 移除指定 `host:port` 的已信任指纹并原子落盘。
+    /// 移除后下次连接该主机 `get()` 返回 `None`，从而重新走标准 TOFU 确认。
+    pub fn remove(&self, host_port: &str) -> Result<bool, String> {
+        let snapshot = {
+            let mut entries = self.entries.lock().unwrap();
+            if entries.remove(host_port).is_none() {
+                return Ok(false);
+            }
+            entries.clone()
+        };
+        self.persist(&snapshot)?;
+        Ok(true)
+    }
+
+    /// 用 `rsplit_once(':')` 解析 `host:port`，兼容 IPv6 字面量。
+    fn parse_host_port(host_port: &str) -> (String, u16) {
+        match host_port.rsplit_once(':') {
+            Some((host, port_str)) => match port_str.parse::<u16>() {
+                Ok(port) => (host.to_string(), port),
+                Err(_) => (host_port.to_string(), 22),
+            },
+            None => (host_port.to_string(), 22),
+        }
     }
 
     /// host:port 归一化为存储 key。
@@ -108,6 +164,44 @@ mod tests {
         let store = SshKnownHostsStore::new(dir.clone());
         store.insert("h", 22, "SHA256:a").unwrap();
         assert_eq!(store.get("h", 2222), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_supports_ipv6_and_remove_clears_and_persists() {
+        let dir = temp_dir();
+        let store = SshKnownHostsStore::new(dir.clone());
+        store.insert("bastion.internal", 22, "SHA256:v4").unwrap();
+        store.insert("::1", 2222, "SHA256:v6").unwrap();
+
+        let entries = store.list();
+        assert_eq!(
+            entries,
+            vec![
+                KnownHostEntry {
+                    host_port: "::1:2222".to_string(),
+                    host: "::1".to_string(),
+                    port: 2222,
+                    fingerprint: "SHA256:v6".to_string(),
+                },
+                KnownHostEntry {
+                    host_port: "bastion.internal:22".to_string(),
+                    host: "bastion.internal".to_string(),
+                    port: 22,
+                    fingerprint: "SHA256:v4".to_string(),
+                },
+            ]
+        );
+
+        assert!(store.remove("bastion.internal:22").unwrap());
+        assert!(!store.remove("bastion.internal:22").unwrap());
+        assert_eq!(store.get("bastion.internal", 22), None);
+
+        // 重载后仍应已移除，下次连接必须重新触发 TOFU
+        let reloaded = SshKnownHostsStore::new(dir.clone());
+        assert_eq!(reloaded.get("bastion.internal", 22), None);
+        assert_eq!(reloaded.get("::1", 2222), Some("SHA256:v6".to_string()));
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

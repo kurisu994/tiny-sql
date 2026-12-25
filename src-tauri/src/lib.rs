@@ -7,6 +7,7 @@
 use tauri::Emitter;
 use tauri::Manager;
 
+pub mod ai;
 pub mod commands;
 pub mod config;
 pub mod security;
@@ -81,9 +82,9 @@ pub fn run() {
                         .build(),
                 )?;
             }
-            // 初始化主密码安全管理、连接配置加密存储、SQL 历史与 SSH 信任库
+            // 初始化主密码安全管理、连接配置加密存储、SQL 历史、收藏夹与 SSH 信任库
             // （security.json / master.key / connections.enc / history.enc /
-            // known_hosts.json 都落在 app data 目录）
+            // snippets.enc / known_hosts.json 都落在 app data 目录）
             let app_data_dir = app.path().app_data_dir()?;
             let security = std::sync::Arc::new(
                 security::SecurityManager::new(app_data_dir.clone())
@@ -93,6 +94,8 @@ pub fn run() {
                 .map_err(std::io::Error::other)?;
             let history =
                 config::history::HistoryStore::new(app_data_dir.clone(), security.clone());
+            let snippets =
+                config::snippets::SnippetStore::new(app_data_dir.clone(), security.clone());
             let recent_files = config::recent_files::RecentFilesStore::new(app_data_dir.clone());
             let known_hosts = config::ssh_known_hosts::SshKnownHostsStore::new(app_data_dir);
             app.manage(state::AppState::new(
@@ -100,6 +103,7 @@ pub fn run() {
                 known_hosts,
                 security,
                 history,
+                snippets,
                 recent_files,
             ));
             Ok(())
@@ -137,9 +141,15 @@ pub fn run() {
             commands::backup::db_backup_restore,
             commands::copy::db_copy_preview,
             commands::copy::db_copy_table_rows,
+            commands::data_diff::db_data_diff_compare,
+            commands::data_diff::db_data_diff_apply,
             commands::privilege::db_list_accounts,
             commands::privilege::db_show_grants,
             commands::ssh_tofu::ssh_tofu_decision,
+            commands::ssh::ssh_known_hosts_list,
+            commands::ssh::ssh_known_hosts_remove,
+            commands::ssh::ssh_config_list_hosts,
+            commands::ssh::ssh_config_resolve_host,
             commands::security::security_status,
             commands::security::security_setup,
             commands::security::security_unlock,
@@ -149,6 +159,9 @@ pub fn run() {
             commands::share::connection_share_export,
             commands::share::connection_share_preview,
             commands::share::connection_share_import,
+            commands::snippets::snippet_list,
+            commands::snippets::snippet_upsert,
+            commands::snippets::snippet_delete,
             commands::history::history_list,
             commands::history::history_clear,
             commands::export::db_export_query,
@@ -162,6 +175,9 @@ pub fn run() {
             commands::sql_file::sql_file_recent_list,
             commands::sql_file::sql_file_recent_touch,
             commands::sql_file::sql_file_recent_remove,
+            commands::ai::ai_get_key_status,
+            commands::ai::ai_set_api_key,
+            commands::ai::ai_assist,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
