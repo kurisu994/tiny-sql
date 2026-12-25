@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import { listen } from "@tauri-apps/api/event";
 
 import { Button } from "@/components/ui/button";
+import { DataDiffView } from "@/components/data-diff-view";
 import {
   diffSchemas,
   formatDiffReport,
@@ -89,6 +90,7 @@ export function CompareView() {
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
   const [hideEqual, setHideEqual] = useState(true);
   const [direction, setDirection] = useState<SyncDirection>("toRight");
+  const [compareMode, setCompareMode] = useState<"schema" | "data">("schema");
   const compareGen = useRef(0);
 
   const leftSession = openSessions.find((item) => item.id === left.connectionId) ?? null;
@@ -239,12 +241,46 @@ export function CompareView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden p-3 text-xs">
+      <div className="flex shrink-0 items-center gap-2">
+        <div className="inline-flex rounded border border-neutral-200 p-0.5 dark:border-neutral-800">
+          <button
+            type="button"
+            onClick={() => setCompareMode("schema")}
+            className={cn(
+              "rounded px-2.5 py-1",
+              compareMode === "schema"
+                ? "bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900"
+                : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100",
+            )}
+          >
+            结构对比
+          </button>
+          <button
+            type="button"
+            onClick={() => setCompareMode("data")}
+            className={cn(
+              "rounded px-2.5 py-1",
+              compareMode === "data"
+                ? "bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900"
+                : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100",
+            )}
+          >
+            数据对比
+          </button>
+        </div>
+      </div>
+
       {openSessions.length < 2 && (
         <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
           请先在左侧列表双击打开两条连接（切换焦点不会断开旧连接），再来对比。
         </p>
       )}
-      <div className="grid shrink-0 grid-cols-2 gap-3">
+
+      {compareMode === "data" ? (
+        <DataDiffView initialLeft={left} initialRight={right} />
+      ) : (
+        <>
+          <div className="grid shrink-0 grid-cols-2 gap-3">
         <SidePicker
           label="左侧（参考）"
           pick={left}
@@ -382,6 +418,8 @@ export function CompareView() {
           rightName={rightSession.connection.name}
           tables={diff?.tables.map((table) => table.name) ?? []}
         />
+      )}
+        </>
       )}
     </div>
   );

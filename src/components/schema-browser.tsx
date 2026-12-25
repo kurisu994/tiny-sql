@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Virtuoso } from "react-virtuoso";
 import {
   CopyIcon,
   DatabaseBackupIcon,
@@ -9,14 +8,20 @@ import {
   KeyRoundIcon,
   PlusIcon,
   RefreshCwIcon,
+  SparklesIcon,
   Table2Icon,
   UploadIcon,
   WaypointsIcon,
   XIcon,
 } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
+import { AiInlineBar } from "@/components/ai-inline-bar";
 import { HistoryPanel } from "@/components/history-panel";
+import { ResultTable } from "@/components/result-table";
+import { SnippetPanel } from "@/components/snippet-panel";
+import { SnippetParamDialog } from "@/components/snippet-param-dialog";
+import type { AiAssistMode } from "@/lib/api/ai";
+import type { SqlSnippet } from "@/lib/api/snippets";
 import { BackupDialog } from "@/components/backup-dialog";
 import { CompareView } from "@/components/compare-view";
 import { ErView } from "@/components/er-view";
@@ -26,7 +31,7 @@ import { CreateTableDialog } from "@/components/create-table-dialog";
 import { BrowseView } from "@/components/browse-view";
 import { SqlCodeEditor } from "@/components/sql-code-editor";
 import { TopologyGraph } from "@/components/topology-graph";
-import { useColumnWidths } from "@/hooks/use-column-widths";
+import { buildAiTableSchemas, summarizeExplainNodes } from "@/lib/ai-context";
 import {
   connectionEnv,
   connectionSafetyLine,
@@ -34,9 +39,7 @@ import {
   envTextClass,
   isReadOnly,
 } from "@/lib/connection-meta";
-import { formatCellDisplay } from "@/lib/cell-inspect";
 import { buildExplainTree, explainSql, type ExplainNode } from "@/lib/explain";
-import { parseForeignKey } from "@/lib/schema-er";
 import { needsWriteConfirmation } from "@/lib/sql-guard";
 import { sqlToExecute } from "@/lib/sql-editor";
 import {
@@ -118,15 +121,23 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
     rollbackTransaction,
     openSqlFileFromPath,
     saveTabToFile,
+    workspace,
+    setWorkspace,
     reconnect,
     close,
   } = useSessionStore();
   const confirm = useConfirmStore((s) => s.confirm);
   const confirmWrite = useSettingsStore((s) => s.confirmWrite);
+  const aiEnabled = useSettingsStore((s) => s.aiEnabled);
   const activeTab = selectActiveTab({ tabs, activeTabId });
   /** 编辑器光标 / 选区。用 ref 避免每次移动光标都重渲染整棵工作台。 */
   const editorSelection = useRef({ cursor: 0, from: 0, to: 0 });
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [snippetsOpen, setSnippetsOpen] = useState(false);
+  const [snippetParamTarget, setSnippetParamTarget] = useState<{
+    snippet: SqlSnippet;
+    params: string[];
+  } | null>(null);
   const [objectQuery, setObjectQuery] = useState("");
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
@@ -139,9 +150,10 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
   const [backupOpen, setBackupOpen] = useState(false);
   const [importingDump, setImportingDump] = useState(false);
   const [dumpMsg, setDumpMsg] = useState<string | null>(null);
-  const [workspace, setWorkspace] = useState<"browse" | "compare" | "er" | "privilege">("browse");
   const [explainTree, setExplainTree] = useState<ExplainNode[] | null>(null);
   const [explainTruncated, setExplainTruncated] = useState(false);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [aiMode, setAiMode] = useState<AiAssistMode>("generate");
 
   /** 导入 SQL dump（FR-252）：选文件 → 确认（写操作一次性确认）→ 流式执行 */
   async function importDump() {
@@ -379,6 +391,32 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
         ? schemas.map((schema) => schema.name)
         : databases.map((database) => database.name),
     [connection.driver, databases, schemas],
+  );
+
+  const aiTables = useMemo(
+    () =>
+      aiEnabled
+        ? buildAiTableSchemas({
+            tables,
+            columnsByTable,
+            constraintsByTable,
+            selectedTable: activeTab?.selectedTable ?? null,
+            currentSql: activeTab?.sqlText ?? "",
+          })
+        : [],
+    [
+      aiEnabled,
+      tables,
+      columnsByTable,
+      constraintsByTable,
+      activeTab?.selectedTable,
+      activeTab?.sqlText,
+    ],
+  );
+
+  const explainSummary = useMemo(
+    () => (explainTree ? summarizeExplainNodes(explainTree) : null),
+    [explainTree],
   );
 
   /**
@@ -985,6 +1023,7 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
                   const opening = !fileMenuOpen;
                   setFileMenuOpen(opening);
                   setHistoryOpen(false);
+                  setSnippetsOpen(false);
                   if (opening) {
                     setRecentFiles(await sqlFileApi.recentList().catch(() => []));
                   }
@@ -1059,7 +1098,36 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               )}
               <button
                 type="button"
-                onClick={() => setHistoryOpen((v) => !v)}
+                onClick={() => {
+                  setSnippetsOpen((v) => !v);
+                  setHistoryOpen(false);
+                  setFileMenuOpen(false);
+                }}
+                className="rounded px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+              >
+                收藏
+              </button>
+              {snippetsOpen && (
+                <div className="absolute right-0 top-full z-20 mt-1 w-[28rem] max-w-[80vw]">
+                  <SnippetPanel
+                    connectionId={connection.id}
+                    connectionName={connection.name}
+                    currentSql={activeTab?.browse ? "" : (activeTab?.sqlText ?? "")}
+                    onRequestParams={(snippet, params) =>
+                      setSnippetParamTarget({ snippet, params })
+                    }
+                    onClose={() => setSnippetsOpen(false)}
+                    onBlockedMessage={(msg) => setDumpMsg(msg)}
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setHistoryOpen((v) => !v);
+                  setSnippetsOpen(false);
+                  setFileMenuOpen(false);
+                }}
                 className="rounded px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
               >
                 历史
@@ -1089,6 +1157,14 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
                 onSelectionChange={(selection) => {
                   editorSelection.current = selection;
                 }}
+                onOpenAiAssist={
+                  aiEnabled
+                    ? () => {
+                        setAiMode("generate");
+                        setAiOpen(true);
+                      }
+                    : undefined
+                }
                 disabled={!connected || activeTab.queryRunning}
                 queryErrorMsg={activeTab.queryErrorMsg}
                 driver={connection.driver}
@@ -1183,6 +1259,21 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               >
                 ANALYZE
               </button>
+              {aiEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiMode("generate");
+                    setAiOpen((prev) => !prev);
+                  }}
+                  disabled={!connected || !activeTab}
+                  title="AI SQL 副驾驶（⌘I）"
+                  className="flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                >
+                  <SparklesIcon className="size-3.5" />
+                  AI 助手
+                </button>
+              )}
               {activeTab?.transaction?.inTransaction ? (
                 <div className="flex items-center gap-1.5 rounded-md border border-violet-200 bg-violet-50 px-2 py-1 dark:border-violet-900 dark:bg-violet-950/40">
                   <span className="text-xs font-medium text-violet-700 dark:text-violet-300">
@@ -1255,9 +1346,37 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               </div>
             </div>
             {activeTab?.queryErrorMsg && (
-              <p className="mt-2 text-xs text-red-600 dark:text-red-300">
-                {activeTab.queryErrorMsg}
-              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <p className="text-xs text-red-600 dark:text-red-300">
+                  {activeTab.queryErrorMsg}
+                </p>
+                {aiEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAiMode("diagnose");
+                      setAiOpen(true);
+                    }}
+                    className="rounded border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                  >
+                    AI 诊断修复
+                  </button>
+                )}
+              </div>
+            )}
+            {aiEnabled && (
+              <AiInlineBar
+                open={aiOpen}
+                mode={aiMode}
+                driver={connection.driver}
+                currentSql={activeTab?.sqlText ?? ""}
+                errorMessage={activeTab?.queryErrorMsg ?? null}
+                explainSummary={explainSummary}
+                tables={aiTables}
+                onModeChange={setAiMode}
+                onApplySql={(sql) => setSqlText(sql)}
+                onClose={() => setAiOpen(false)}
+              />
             )}
             </div>
           )}
@@ -1285,9 +1404,25 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
                 )}
                 {explainTree && (
                   <div className="max-h-48 overflow-auto border-b border-neutral-200 p-2 text-xs dark:border-neutral-800">
-                    {explainTruncated && (
-                      <p className="mb-1 text-amber-600">计划过大，已截断展示</p>
-                    )}
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      {explainTruncated ? (
+                        <p className="text-amber-600">计划过大，已截断展示</p>
+                      ) : (
+                        <span className="font-medium text-neutral-500">执行计划</span>
+                      )}
+                      {aiEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAiMode("optimize");
+                            setAiOpen(true);
+                          }}
+                          className="rounded border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/50"
+                        >
+                          AI 索引优化建议
+                        </button>
+                      )}
+                    </div>
                     <ExplainTreeView nodes={explainTree} />
                   </div>
                 )}
@@ -1296,6 +1431,7 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
                     rowSet={activeTab.rowSet}
                     connectionId={connection.id}
                     truncated={activeTab.rowSet.truncated}
+                    showChartToggle={true}
                   />
                 )}
               </>
@@ -1344,6 +1480,12 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
           onOpenChange={setBackupOpen}
         />
       )}
+      <SnippetParamDialog
+        snippet={snippetParamTarget?.snippet ?? null}
+        params={snippetParamTarget?.params ?? []}
+        onClose={() => setSnippetParamTarget(null)}
+        onBlockedMessage={(msg) => setDumpMsg(msg)}
+      />
     </div>
   );
 }
@@ -1705,6 +1847,7 @@ function MultiResultView({
             rowSet={current.outcome.rowSet}
             connectionId={connectionId}
             truncated={current.outcome.rowSet.truncated}
+            showChartToggle={true}
           />
         ) : current.outcome.status === "error" ? (
           <p className="p-4 text-sm text-red-600 dark:text-red-300">
@@ -1749,244 +1892,7 @@ function ExplainTreeView({ nodes }: { nodes: ExplainNode[] }) {
   );
 }
 
-/** 结果集表格（react-virtuoso 虚拟滚动，表头吸顶，序号列冻结，列宽可拖拽并持久化 FR-111） */
-export function ResultTable({
-  rowSet,
-  connectionId,
-  truncated,
-  sort,
-  onSort,
-  constraints,
-  onOpenForeignKey,
-}: {
-  rowSet: RowSet;
-  connectionId: string;
-  truncated?: boolean;
-  /** 当前排序（FR-242）；与 onSort 同时提供时列头可点击切换 */
-  sort?: { column: string; descending: boolean } | null;
-  onSort?: (column: string) => void;
-  constraints?: ConstraintMeta[];
-  onOpenForeignKey?: (
-    table: string,
-    filters: { column: string; value: string }[],
-  ) => void;
-}) {
-  const [inspect, setInspect] = useState<{
-    column: string;
-    value: string | null;
-    row: (string | null)[];
-  } | null>(null);
-  const { widthOf, customized, startResize, reset } = useColumnWidths(
-    connectionId,
-    rowSet.columns,
-  );
-  // 统一的横纵滚动容器：Virtuoso 通过 customScrollParent 复用它，
-  // 表头 sticky top 与序号列 sticky left 才能相对同一滚动框生效
-  const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
-  if (rowSet.columns.length === 0) {
-    return <p className="p-4 text-sm text-neutral-500">（空结果集）</p>;
-  }
-  const gridTemplateColumns = `48px ${rowSet.columns
-    .map((_, i) => `${widthOf(i)}px`)
-    .join(" ")}`;
-  const minWidth =
-    48 + rowSet.columns.reduce((sum, _, i) => sum + widthOf(i), 0);
-
-  return (
-    <div className="flex h-full flex-col">
-      {(truncated || customized) && (
-        <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-1 text-xs dark:border-neutral-800">
-          {truncated && (
-            <span className="text-amber-600 dark:text-amber-300">
-              已截断，请补充 LIMIT 缩小结果集
-            </span>
-          )}
-          {customized && (
-            <button
-              type="button"
-              onClick={reset}
-              className="ml-auto rounded px-1.5 py-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-600 dark:hover:bg-neutral-800 dark:hover:text-neutral-300"
-            >
-              恢复默认列宽
-            </button>
-          )}
-        </div>
-      )}
-      <div ref={setScrollEl} className="min-h-0 flex-1 overflow-auto">
-        <div className="flex min-h-full flex-col text-xs" style={{ minWidth }}>
-          <div
-            className="sticky top-0 z-20 grid bg-neutral-100 dark:bg-neutral-800"
-            style={{ gridTemplateColumns }}
-          >
-            <div className="sticky left-0 z-30 border-r border-b border-neutral-200 bg-neutral-100 px-2 py-1 text-right font-mono text-neutral-400 dark:border-neutral-700 dark:bg-neutral-800">
-              #
-            </div>
-            {rowSet.columns.map((c, ci) => (
-              <div
-                key={`${ci}-${c}`}
-                className={cn(
-                  "relative truncate border-b border-neutral-200 px-2 py-1 text-left font-medium dark:border-neutral-700",
-                  onSort &&
-                    "cursor-pointer select-none hover:bg-neutral-200/70 dark:hover:bg-neutral-700/60",
-                )}
-                title={c}
-                onClick={onSort ? () => onSort(c) : undefined}
-              >
-                {c}
-                {sort?.column === c && (
-                  <span className="ml-0.5 text-blue-500">
-                    {sort.descending ? "↓" : "↑"}
-                  </span>
-                )}
-                <span
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label={`拖拽调整 ${c} 列宽`}
-                  onMouseDown={(e) => startResize(ci, e)}
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize hover:bg-blue-400/60"
-                />
-              </div>
-            ))}
-          </div>
-          {rowSet.rows.length === 0 ? (
-            <p className="p-4 text-sm text-neutral-500">（0 行）</p>
-          ) : (
-            <Virtuoso
-              customScrollParent={scrollEl ?? undefined}
-              data={rowSet.rows}
-              itemContent={(ri, row) => (
-                <div
-                  className="group grid hover:bg-neutral-50 dark:hover:bg-neutral-900"
-                  style={{ gridTemplateColumns }}
-                >
-                  <div className="sticky left-0 z-10 border-r border-b border-neutral-100 bg-background px-2 py-1 text-right font-mono text-neutral-400 group-hover:bg-neutral-50 dark:border-neutral-900 dark:group-hover:bg-neutral-900">
-                    {ri + 1}
-                  </div>
-                  {row.map((cell, ci) => (
-                    <div
-                      key={ci}
-                      role="button"
-                      tabIndex={0}
-                      onDoubleClick={() =>
-                        setInspect({ column: rowSet.columns[ci] ?? "", value: cell, row })
-                      }
-                      className="truncate border-b border-neutral-100 px-2 py-1 dark:border-neutral-900"
-                      title={cell ?? "NULL"}
-                    >
-                      {cell === null ? (
-                        <span className="italic text-neutral-400">NULL</span>
-                      ) : (
-                        cell
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            />
-          )}
-        </div>
-      </div>
-      {inspect && (
-        <CellInspector
-          column={inspect.column}
-          value={inspect.value}
-          row={inspect.row}
-          columns={rowSet.columns}
-          constraints={constraints ?? []}
-          onClose={() => setInspect(null)}
-          onOpenForeignKey={onOpenForeignKey}
-        />
-      )}
-    </div>
-  );
-}
-
-function CellInspector({
-  column,
-  value,
-  row,
-  columns,
-  constraints,
-  onClose,
-  onOpenForeignKey,
-}: {
-  column: string;
-  value: string | null;
-  row: (string | null)[];
-  columns: string[];
-  constraints: ConstraintMeta[];
-  onClose: () => void;
-  onOpenForeignKey?: (
-    table: string,
-    filters: { column: string; value: string }[],
-  ) => void;
-}) {
-  const display = formatCellDisplay(value);
-  const fk = constraints
-    .map((constraint) => {
-      const parsed = parseForeignKey(constraint);
-      if (!parsed) return null;
-      const index = constraint.columns.findIndex(
-        (name) => name.toLowerCase() === column.toLowerCase(),
-      );
-      if (index < 0) return null;
-      return { constraint, parsed, index };
-    })
-    .find(Boolean);
-  const canJump =
-    fk &&
-    value !== null &&
-    fk.constraint.columns.every((name) => {
-      const i = columns.findIndex((c) => c.toLowerCase() === name.toLowerCase());
-      return i >= 0 && row[i] !== null;
-    });
-
-  return (
-    <div className="max-h-56 shrink-0 overflow-auto border-t border-neutral-200 p-2 text-xs dark:border-neutral-800">
-      <div className="mb-1 flex items-center justify-between">
-        <span className="font-mono font-medium">{column}</span>
-        <button type="button" className="text-neutral-500" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-      <p className="mb-1 text-neutral-500">
-        {display.kind === "null"
-          ? "SQL NULL"
-          : display.kind === "empty"
-            ? "空字符串（不是 NULL）"
-            : display.kind === "json"
-              ? "JSON"
-              : "文本"}
-      </p>
-      <pre className="whitespace-pre-wrap break-all font-mono">{display.text}</pre>
-      {canJump && fk && value && (
-        <Button
-          type="button"
-          size="sm"
-          className="mt-2"
-          onClick={() => {
-            const filters = fk.constraint.columns.flatMap((src, i) => {
-              const rowIndex = columns.findIndex(
-                (c) => c.toLowerCase() === src.toLowerCase(),
-              );
-              const dest = fk.parsed.columns[i];
-              const cell = rowIndex >= 0 ? row[rowIndex] : null;
-              return dest && cell !== null && cell !== undefined
-                ? [{ column: dest, value: cell }]
-                : [];
-            });
-            if (filters.length === fk.constraint.columns.length) {
-              onOpenForeignKey?.(fk.parsed.table, filters);
-            }
-          }}
-        >
-          打开引用行 {fk.parsed.table}.{fk.parsed.columns[fk.index]}
-        </Button>
-      )}
-    </div>
-  );
-}
+export { ResultTable } from "@/components/result-table";
 
 /** SQL 编辑器底边：拖拽改高度并记住，双击恢复默认。 */
 function SqlEditorResizeHandle() {

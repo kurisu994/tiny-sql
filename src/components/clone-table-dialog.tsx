@@ -105,7 +105,20 @@ export function CloneTableDialog({
     if (!ok) return;
     setError(null);
     try {
-      await dbApi.query(connection.id, sql, { allowWrite: true });
+      const result = await dbApi.queryMany(connection.id, sql, {
+        allowWrite: true,
+        schema,
+      });
+      const failed = result.statements.find((s) => s.outcome.status === "error");
+      if (failed && failed.outcome.status === "error") {
+        setError(
+          translateError({
+            key: failed.outcome.key,
+            line: failed.outcome.line,
+          }),
+        );
+        return;
+      }
       if (copyData) {
         await dbApi.copyTableRows({
           source: { id: connection.id, database, schema, table: sourceTable },

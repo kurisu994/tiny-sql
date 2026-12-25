@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { PlusIcon, Share2Icon, ShieldCheckIcon } from "lucide-react";
 
 import { listen } from "@tauri-apps/api/event";
 
+import { CommandPalette } from "@/components/command-palette";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ConnectionDialogs } from "@/components/connection-dialogs";
 import { ConnectionForm } from "@/components/connection-form";
+import { ConnectionSidebar } from "@/components/connection-sidebar";
 import { CreateDatabaseDialog } from "@/components/create-database-dialog";
 import { SchemaBrowser } from "@/components/schema-browser";
 import { SettingsDialog } from "@/components/settings-dialog";
@@ -18,31 +19,20 @@ import {
 } from "@/components/security-dialogs";
 import { UpdateCheckResultDialog } from "@/components/update-check-result-dialog";
 import { UpdateDialog } from "@/components/update-dialog";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
-import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
-import { useDragSort } from "@/hooks/use-drag-sort";
+import { useAutoConnect } from "@/hooks/use-auto-connect";
 import { useUpdateChecker } from "@/hooks/use-update-checker";
-import { connectionEnv, envDotClass, envLabel, isReadOnly } from "@/lib/connection-meta";
 import {
   APP_EVENTS,
-  driverLabel,
-  isFileBasedDriver,
   isTauriRuntime,
   type StoredConnection,
 } from "@/lib/tauri-api";
-import { cn } from "@/lib/utils";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useConnectionStore } from "@/stores/connection-store";
 import { useSecurityStore } from "@/stores/security-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useSettingsStore } from "@/stores/settings-store";
+import { useSnippetStore } from "@/stores/snippet-store";
 
 /** 连接表单弹窗的状态：新建、编辑某条，或关闭 */
 type FormState =
@@ -53,17 +43,8 @@ type FormState =
 export default function Home() {
   const { connections, loading, error, load, create, remove, reorder } =
     useConnectionStore();
-  // 连接列表拖拽排序（FR-003）
-  const {
-    containerRef: listRef,
-    draggingId,
-    dropIndex,
-    startDrag,
-    consumeClickSuppression,
-  } = useDragSort<HTMLDivElement>(
-    connections.map((c) => c.id),
-    reorder,
-  );
+  const loadSnippets = useSnippetStore((s) => s.load);
+  const resetSnippets = useSnippetStore((s) => s.reset);
   // 列表高亮选中（仅视觉），与表单弹窗解耦
   const [selectedId, setSelectedId] = useState<string | null>(null);
   // 表单弹窗状态
@@ -84,6 +65,7 @@ export default function Home() {
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
   const {
     updateInfo,
@@ -114,11 +96,38 @@ export default function Home() {
     };
   }, []);
 
+  // 全局快捷键：⌘K / Ctrl+K 打开快速切换面板（捕获阶段拦截，阻止向 CodeMirror 传递 Ctrl-K 删行）
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      if (event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (securityStatus === "locked") return;
+        setPaletteOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+  }, [securityStatus]);
+
   useEffect(() => {
     if (securityInitialized && securityStatus !== "locked") {
       load();
+      void loadSnippets();
+    } else if (securityStatus === "locked") {
+      resetSnippets();
     }
-  }, [securityInitialized, securityStatus, load]);
+  }, [
+    securityInitialized,
+    securityStatus,
+    load,
+    loadSnippets,
+    resetSnippets,
+  ]);
+
+  useAutoConnect();
 
   const showingSession =
     activeConnection !== null &&
@@ -149,7 +158,7 @@ export default function Home() {
     }
   }
 
-  // 复制连接：克隆配置另存为「副本」，由用户再改名
+  // 复制连接：克隆配置另存为「副本」，同时复制分组、只读与环境标签
   async function duplicateConnection(c: StoredConnection) {
     await create({
       name: `${c.name} 副本`,
@@ -162,6 +171,9 @@ export default function Home() {
       ssh: c.ssh,
       ssl: c.ssl,
       advanced: c.advanced,
+      readOnly: c.readOnly ?? false,
+      env: c.env ?? "none",
+      group: c.group ?? null,
     });
   }
 
@@ -207,6 +219,7 @@ export default function Home() {
         onOpenChange={setShareOpen}
         onImported={load}
       />
+      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
       <CreateDatabaseDialog
         open={databaseDialogConn !== null}
         connection={databaseDialogConn}
@@ -236,187 +249,29 @@ export default function Home() {
         </DialogContent>
       </Dialog>
 
-      {/* 左侧连接列表 */}
-      <aside className="flex w-72 flex-col border-r border-neutral-200 dark:border-neutral-800">
-        <div className="flex items-center justify-between border-b border-neutral-200 p-3 dark:border-neutral-800">
-          <h1 className="flex min-w-0 items-center">
-            <img
-              src="/logo.svg"
-              alt="tiny-sql"
-              className="h-8 w-auto"
-              draggable={false}
-            />
-          </h1>
-          <div className="flex items-center gap-1">
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              title={
-                securityStatus === "unlocked"
-                  ? "安全设置（主密码已解锁）"
-                  : "安全设置"
-              }
-              onClick={() => setSecurityDialogOpen(true)}
-              className={
-                securityStatus === "unlocked"
-                  ? "text-emerald-600 dark:text-emerald-400"
-                  : undefined
-              }
-            >
-              <ShieldCheckIcon data-icon="inline-start" />
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              title="加密分享连接"
-              disabled={securityStatus === "locked"}
-              onClick={() => setShareOpen(true)}
-            >
-              <Share2Icon data-icon="inline-start" />
-            </Button>
-            <Button type="button" size="sm" onClick={startCreate}>
-              <PlusIcon data-icon="inline-start" />
-              新建
-            </Button>
-          </div>
-        </div>
-
-        <div ref={listRef} className="flex-1 overflow-y-auto">
-          {loading && connections.length === 0 && (
-            <p className="p-3 text-sm text-neutral-500">加载中…</p>
-          )}
-          {error && <p className="p-3 text-sm text-red-600">{error}</p>}
-          {!loading && connections.length === 0 && !error && (
-            <p className="p-3 text-sm text-neutral-500">还没有连接，点「+ 新建」开始。</p>
-          )}
-          <ul className={cn(draggingId && "cursor-grabbing select-none")}>
-            {connections.map((c, index) => {
-              const isOpen = openId === c.id;
-              const isConnected = isOpen && sessionStatus === "connected";
-              const connecting = sessionStatus === "connecting";
-              return (
-                <li
-                  key={c.id}
-                  data-drag-id={c.id}
-                  className={cn(
-                    "relative border-b border-neutral-100 dark:border-neutral-900",
-                    draggingId === c.id && "opacity-40",
-                  )}
-                >
-                  {/* 拖拽插入位置指示线：落在本项之前，或落在列表最末 */}
-                  {dropIndex === index && (
-                    <span className="pointer-events-none absolute inset-x-0 -top-px z-10 h-0.5 bg-blue-500" />
-                  )}
-                  {dropIndex === connections.length &&
-                    index === connections.length - 1 && (
-                      <span className="pointer-events-none absolute inset-x-0 -bottom-px z-10 h-0.5 bg-blue-500" />
-                    )}
-                  <ContextMenu>
-                    <ContextMenuTrigger asChild>
-                      <button
-                        onPointerDown={(e) => startDrag(c.id, e)}
-                        onClick={() => {
-                          if (consumeClickSuppression()) return;
-                          setSelectedId(c.id);
-                        }}
-                        onDoubleClick={() => openSession(c)}
-                        title="双击连接，拖动排序，右键更多操作"
-                        className={cn(
-                          "flex w-full min-w-0 flex-col items-start gap-0.5 px-3 py-2 text-left hover:bg-neutral-50 data-[state=open]:bg-blue-50 dark:hover:bg-neutral-900 dark:data-[state=open]:bg-blue-950",
-                          selectedId === c.id && "bg-blue-50 dark:bg-blue-950",
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5 truncate text-sm font-medium">
-                          <span
-                            className={cn("inline-block h-2 w-2 shrink-0 rounded-full", envDotClass(connectionEnv(c)))}
-                            title={envLabel(connectionEnv(c)) || "无环境标签"}
-                          />
-                          {c.name}
-                          {isOpen && (
-                            <span className="ml-1 text-green-600">●</span>
-                          )}
-                          {isReadOnly(c) && (
-                            <span className="rounded bg-neutral-200 px-1 text-[10px] font-normal dark:bg-neutral-800">
-                              只读
-                            </span>
-                          )}
-                          {envLabel(connectionEnv(c)) && (
-                            <span className="text-[10px] font-normal text-neutral-500">
-                              {envLabel(connectionEnv(c))}
-                            </span>
-                          )}
-                        </span>
-                        <span className="truncate text-xs text-neutral-500">
-                          {driverLabel(c.driver)} ·{" "}
-                          {isFileBasedDriver(c.driver)
-                            ? c.database
-                            : `${c.host}:${c.port}`}
-                          {c.ssh.enabled && !isFileBasedDriver(c.driver)
-                            ? ` · SSH×${c.ssh.hops.length}`
-                            : ""}
-                        </span>
-                      </button>
-                    </ContextMenuTrigger>
-                    {/* 阻止菜单关闭时把焦点拉回触发器，避免与随后打开的弹窗抢焦点 */}
-                    <ContextMenuContent
-                      className="w-44"
-                      onCloseAutoFocus={(e) => e.preventDefault()}
-                    >
-                      <ContextMenuItem
-                        disabled={isOpen || connecting}
-                        onSelect={() => openSession(c)}
-                      >
-                        连接
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        disabled={!isOpen}
-                        onSelect={() => closeConnection()}
-                      >
-                        断开连接
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        disabled={!isOpen || connecting}
-                        onSelect={() => reconnectConnection(c)}
-                      >
-                        重连
-                      </ContextMenuItem>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem
-                        disabled={connecting}
-                        onSelect={() => openSession(c)}
-                      >
-                        进入命令列界面
-                      </ContextMenuItem>
-                      <ContextMenuItem
-                        disabled={!isConnected || c.driver !== "mysql" || isReadOnly(c)}
-                        onSelect={() => setDatabaseDialogConn(c)}
-                      >
-                        新建数据库
-                      </ContextMenuItem>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem onSelect={() => openEdit(c)}>
-                        编辑连接
-                      </ContextMenuItem>
-                      <ContextMenuItem onSelect={() => duplicateConnection(c)}>
-                        复制连接
-                      </ContextMenuItem>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem
-                        variant="destructive"
-                        onSelect={() => deleteConnection(c)}
-                      >
-                        删除连接
-                      </ContextMenuItem>
-                    </ContextMenuContent>
-                  </ContextMenu>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      </aside>
+      {/* 左侧连接列表（单层分组折叠 + 组内拖拽排序） */}
+      <ConnectionSidebar
+        connections={connections}
+        loading={loading}
+        error={error}
+        selectedId={selectedId}
+        openId={openId}
+        sessionStatus={sessionStatus}
+        securityStatus={securityStatus}
+        onSelectId={setSelectedId}
+        onStartCreate={startCreate}
+        onOpenEdit={openEdit}
+        onOpenSession={openSession}
+        onReconnectSession={(c) => void reconnectConnection(c)}
+        onCloseSession={() => void closeConnection()}
+        onDuplicate={(c) => void duplicateConnection(c)}
+        onDelete={(c) => void deleteConnection(c)}
+        onCreateDatabase={setDatabaseDialogConn}
+        onReorder={(ids) => void reorder(ids)}
+        onOpenSecurity={() => setSecurityDialogOpen(true)}
+        onOpenShare={() => setShareOpen(true)}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
 
       {/* 右侧：已连接 → schema 浏览；否则空状态 */}
       <section className="min-w-0 flex-1">

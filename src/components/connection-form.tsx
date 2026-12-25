@@ -1,28 +1,11 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
+import { ConnectionFormAdvanced } from "@/components/connection-form-advanced";
+import { ConnectionFormSsh } from "@/components/connection-form-ssh";
+import { ConnectionFormSsl } from "@/components/connection-form-ssl";
 import { EyeIcon, EyeOffIcon } from "@/components/icons";
-import {
-  connectionApi,
-  translateError,
-  type AdvancedConfig,
-  type ConnectionInput,
-  type ConnectionTestReport,
-  type DriverKind,
-  type SslConfig,
-  type SslMode,
-  type SshConfig,
-  type SshHopConfig,
-  type ConnectionEnv,
-  type StoredConnection,
-  isFileBasedDriver,
-} from "@/lib/tauri-api";
-import { isReadOnly } from "@/lib/connection-meta";
-import { cn } from "@/lib/utils";
-import { useConfirmStore } from "@/stores/confirm-store";
-import { useConnectionStore } from "@/stores/connection-store";
-import { isTabDirty, useSessionStore } from "@/stores/session-store";
 import { Button } from "@/components/ui/button";
 import {
   Tabs,
@@ -30,6 +13,28 @@ import {
   TabsList,
   TabsTrigger,
 } from "@/components/ui/tabs";
+import {
+  collectGroupNames,
+  normalizeGroupName,
+} from "@/lib/connection-groups";
+import { isReadOnly } from "@/lib/connection-meta";
+import {
+  connectionApi,
+  isFileBasedDriver,
+  translateError,
+  type AdvancedConfig,
+  type ConnectionEnv,
+  type ConnectionInput,
+  type ConnectionTestReport,
+  type DriverKind,
+  type SshConfig,
+  type SslConfig,
+  type StoredConnection,
+} from "@/lib/tauri-api";
+import { cn } from "@/lib/utils";
+import { useConfirmStore } from "@/stores/confirm-store";
+import { useConnectionStore } from "@/stores/connection-store";
+import { isTabDirty, useSessionStore } from "@/stores/session-store";
 
 interface FormFields {
   name: string;
@@ -79,14 +84,6 @@ const DEFAULT_ADVANCED: AdvancedConfig = {
   autoConnect: false,
 };
 
-const SSL_MODE_OPTIONS: { value: SslMode; label: string }[] = [
-  { value: "disabled", label: "禁用" },
-  { value: "preferred", label: "优先使用" },
-  { value: "required", label: "必须使用" },
-  { value: "verify_ca", label: "验证 CA" },
-  { value: "verify_identity", label: "验证主机名" },
-];
-
 type TestState =
   | { kind: "idle" }
   | { kind: "testing" }
@@ -101,6 +98,7 @@ function formatMs(ms: number): string {
 /**
  * 连接编辑表单 —— 新建（editing=null）或编辑已有连接。
  *
+ * 薄层组合常规字段、`ConnectionFormSsh`、`ConnectionFormSsl` 与 `ConnectionFormAdvanced`。
  * 父组件用 key 强制重挂载以重置表单。
  */
 export function ConnectionForm({
@@ -110,8 +108,14 @@ export function ConnectionForm({
   editing: StoredConnection | null;
   onDone: () => void;
 }) {
-  const { create, update, remove } = useConnectionStore();
+  const { connections, create, update, remove } = useConnectionStore();
   const confirm = useConfirmStore((s) => s.confirm);
+  const groupDatalistId = useId();
+  const existingGroups = useMemo(
+    () => collectGroupNames(connections),
+    [connections],
+  );
+
   const [form, setForm] = useState<FormFields>(() =>
     editing
       ? {
@@ -142,6 +146,7 @@ export function ConnectionForm({
   );
   const [readOnly, setReadOnly] = useState(() => isReadOnly(editing));
   const [env, setEnv] = useState<ConnectionEnv>(() => editing?.env ?? "none");
+  const [group, setGroup] = useState<string>(() => editing?.group ?? "");
 
   const toInput = (): ConnectionInput => ({
     name: form.name,
@@ -156,6 +161,7 @@ export function ConnectionForm({
     advanced,
     readOnly,
     env,
+    group: normalizeGroupName(group),
   });
 
   const set = <K extends keyof FormFields>(key: K, value: FormFields[K]) =>
@@ -264,7 +270,7 @@ export function ConnectionForm({
           <TabsTrigger value="ssh" disabled={fileBased}>
             SSH
           </TabsTrigger>
-          <TabsTrigger value="ssl" disabled={driver === "postgresql" || fileBased}>
+          <TabsTrigger value="ssl" disabled={fileBased}>
             SSL
           </TabsTrigger>
           <TabsTrigger value="advanced">高级</TabsTrigger>
@@ -328,6 +334,26 @@ export function ConnectionForm({
               </>
             )}
             <label className="flex flex-col gap-1 text-sm">
+              <span className="text-neutral-600 dark:text-neutral-400">分组（可选）</span>
+              <input
+                type="text"
+                list={groupDatalistId}
+                value={group}
+                onChange={(event) => setGroup(event.target.value)}
+                placeholder="如：核心业务 / 测试环境"
+                autoCapitalize="none"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                className="rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
+              />
+              <datalist id={groupDatalistId}>
+                {existingGroups.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
               <span className="text-neutral-600 dark:text-neutral-400">环境</span>
               <select
                 value={env}
@@ -340,7 +366,7 @@ export function ConnectionForm({
                 <option value="dev">开发</option>
               </select>
             </label>
-            <label className="flex items-center gap-2 text-sm">
+            <label className="col-span-2 flex items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={readOnly}
@@ -351,7 +377,7 @@ export function ConnectionForm({
           </div>
           {driver === "postgresql" && (
             <p className="mt-3 text-xs text-neutral-500">
-              PostgreSQL 默认端口为 5432；证书路径将在安全阶段接入，当前使用驱动默认 TLS 策略。
+              PostgreSQL 默认端口为 5432；可在「SSL」标签页配置 TLS 模式与 CA/客户端证书路径。
             </p>
           )}
           {fileBased && (
@@ -363,7 +389,7 @@ export function ConnectionForm({
         </TabsContent>
 
         <TabsContent value="ssh">
-          <SshSection
+          <ConnectionFormSsh
             ssh={ssh}
             onChange={setSsh}
             testPassphrase={testPassphrase}
@@ -372,11 +398,11 @@ export function ConnectionForm({
         </TabsContent>
 
         <TabsContent value="ssl">
-          <SslSection ssl={ssl} onChange={setSsl} />
+          <ConnectionFormSsl ssl={ssl} onChange={setSsl} />
         </TabsContent>
 
         <TabsContent value="advanced">
-          <AdvancedSection advanced={advanced} onChange={setAdvanced} />
+          <ConnectionFormAdvanced advanced={advanced} onChange={setAdvanced} />
         </TabsContent>
       </Tabs>
 
@@ -483,479 +509,5 @@ function Field({
         )}
       </div>
     </label>
-  );
-}
-
-/** 证书文件选择字段（FR-103）：文本输入 + 「浏览」系统文件选择器。 */
-function FileField({
-  label,
-  value,
-  onChange,
-  disabled = false,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  disabled?: boolean;
-}) {
-  async function browse() {
-    try {
-      const { open } = await import("@tauri-apps/plugin-dialog");
-      const selected = await open({
-        directory: false,
-        multiple: false,
-        filters: [
-          { name: "证书 / 私钥", extensions: ["pem", "crt", "cer", "key", "der"] },
-          { name: "全部文件", extensions: ["*"] },
-        ],
-      });
-      if (typeof selected === "string") onChange(selected);
-    } catch {
-      // Web 预览环境无系统对话框，保留手动输入
-    }
-  }
-  return (
-    <label className="flex flex-col gap-1 text-sm">
-      <span className="text-neutral-600 dark:text-neutral-400">{label}</span>
-      <div className="flex gap-1">
-        <input
-          type="text"
-          value={value}
-          disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
-          autoCapitalize="none"
-          autoCorrect="off"
-          autoComplete="off"
-          spellCheck={false}
-          className="w-full rounded-md border border-neutral-300 px-2 py-1 disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-600 dark:bg-neutral-900"
-        />
-        <button
-          type="button"
-          onClick={browse}
-          disabled={disabled}
-          className="shrink-0 rounded-md border border-neutral-300 px-2 text-xs hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-600 dark:hover:bg-neutral-800"
-        >
-          浏览
-        </button>
-      </div>
-    </label>
-  );
-}
-
-/** SSL 配置区 —— v0.1 默认禁用；启用后传给 sqlx MySQL SSL mode。 */
-function SslSection({
-  ssl,
-  onChange,
-}: {
-  ssl: SslConfig;
-  onChange: (ssl: SslConfig) => void;
-}) {
-  const enabled = ssl.mode !== "disabled";
-  const set = <K extends keyof SslConfig>(key: K, value: SslConfig[K]) =>
-    onChange({ ...ssl, [key]: value });
-
-  return (
-    <div className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-      <label className="flex flex-col gap-1 text-sm">
-        <span className="text-neutral-600 dark:text-neutral-400">SSL 模式</span>
-        <select
-          value={ssl.mode}
-          onChange={(e) => set("mode", e.target.value as SslMode)}
-          className="rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-        >
-          {SSL_MODE_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </label>
-
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <FileField
-          label="CA 证书路径"
-          value={ssl.caPath}
-          disabled={!enabled}
-          onChange={(v) => set("caPath", v)}
-        />
-        <FileField
-          label="客户端证书路径"
-          value={ssl.clientCertPath}
-          disabled={!enabled}
-          onChange={(v) => set("clientCertPath", v)}
-        />
-        <FileField
-          label="客户端私钥路径"
-          value={ssl.clientKeyPath}
-          disabled={!enabled}
-          onChange={(v) => set("clientKeyPath", v)}
-        />
-      </div>
-    </div>
-  );
-}
-
-/** 高级连接参数区 —— 保存截图中的 MySQL 客户端常见连接选项。 */
-function AdvancedSection({
-  advanced,
-  onChange,
-}: {
-  advanced: AdvancedConfig;
-  onChange: (advanced: AdvancedConfig) => void;
-}) {
-  const set = <K extends keyof AdvancedConfig>(
-    key: K,
-    value: AdvancedConfig[K],
-  ) => onChange({ ...advanced, [key]: value });
-
-  return (
-    <div className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-      <AdvancedNumberOption
-        label="保持连接间隔（秒）"
-        enabled={advanced.keepAliveEnabled}
-        value={advanced.keepAliveIntervalSeconds}
-        onEnabledChange={(checked) => set("keepAliveEnabled", checked)}
-        onValueChange={(value) => set("keepAliveIntervalSeconds", value)}
-      />
-      <AdvancedNumberValue
-        label="连续失败阈值（次）"
-        enabled={advanced.keepAliveEnabled}
-        value={advanced.keepAliveFailureThreshold}
-        onValueChange={(value) => set("keepAliveFailureThreshold", value)}
-      />
-      <AdvancedNumberOption
-        label="连接超时（秒）"
-        enabled={advanced.connectTimeoutEnabled}
-        value={advanced.connectTimeoutSeconds}
-        onEnabledChange={(checked) => set("connectTimeoutEnabled", checked)}
-        onValueChange={(value) => set("connectTimeoutSeconds", value)}
-      />
-      <AdvancedNumberOption
-        label="读取超时（秒）"
-        enabled={advanced.readTimeoutEnabled}
-        value={advanced.readTimeoutSeconds}
-        onEnabledChange={(checked) => set("readTimeoutEnabled", checked)}
-        onValueChange={(value) => set("readTimeoutSeconds", value)}
-      />
-      <AdvancedNumberOption
-        label="写入超时（秒）"
-        enabled={advanced.writeTimeoutEnabled}
-        value={advanced.writeTimeoutSeconds}
-        onEnabledChange={(checked) => set("writeTimeoutEnabled", checked)}
-        onValueChange={(value) => set("writeTimeoutSeconds", value)}
-      />
-      <AdvancedToggle
-        label="使用压缩"
-        checked={advanced.compressionEnabled}
-        onChange={(checked) => set("compressionEnabled", checked)}
-      />
-      <AdvancedToggle
-        label="自动连接"
-        checked={advanced.autoConnect}
-        onChange={(checked) => set("autoConnect", checked)}
-      />
-    </div>
-  );
-}
-
-function AdvancedNumberOption({
-  label,
-  enabled,
-  value,
-  onEnabledChange,
-  onValueChange,
-}: {
-  label: string;
-  enabled: boolean;
-  value: number;
-  onEnabledChange: (checked: boolean) => void;
-  onValueChange: (value: number) => void;
-}) {
-  const checkboxId = useId();
-  return (
-    <div className="grid grid-cols-[1rem_minmax(0,1fr)_8rem] items-center gap-3 text-sm">
-      <input
-        id={checkboxId}
-        type="checkbox"
-        checked={enabled}
-        onChange={(e) => onEnabledChange(e.target.checked)}
-        className="size-4 accent-primary"
-      />
-      <label
-        htmlFor={checkboxId}
-        className={cn(
-          "font-medium",
-          !enabled && "text-muted-foreground",
-        )}
-      >
-        {label}
-      </label>
-      <input
-        aria-label={label}
-        type="number"
-        min={1}
-        value={value}
-        disabled={!enabled}
-        onChange={(e) => onValueChange(normalizePositiveInt(e.target.value, value))}
-        className="h-8 rounded-md border border-neutral-300 px-2 text-right disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-600 dark:bg-neutral-900"
-      />
-    </div>
-  );
-}
-
-function AdvancedToggle({
-  label,
-  checked,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-}) {
-  return (
-    <label className="grid grid-cols-[1rem_minmax(0,1fr)] items-center gap-3 text-sm">
-      <input
-        type="checkbox"
-        checked={checked}
-        onChange={(e) => onChange(e.target.checked)}
-        className="size-4 accent-primary"
-      />
-      <span
-        className={cn(
-          "font-medium",
-          !checked && "text-muted-foreground",
-        )}
-      >
-        {label}
-      </span>
-    </label>
-  );
-}
-
-function AdvancedNumberValue({
-  label,
-  enabled,
-  value,
-  onValueChange,
-}: {
-  label: string;
-  enabled: boolean;
-  value: number;
-  onValueChange: (value: number) => void;
-}) {
-  const inputId = useId();
-  return (
-    <div className="grid grid-cols-[1rem_minmax(0,1fr)_8rem] items-center gap-3 text-sm">
-      <span aria-hidden="true" />
-      <label
-        htmlFor={inputId}
-        className={cn("font-medium", !enabled && "text-muted-foreground")}
-      >
-        {label}
-      </label>
-      <input
-        id={inputId}
-        type="number"
-        min={1}
-        value={value}
-        disabled={!enabled}
-        onChange={(e) => onValueChange(normalizePositiveInt(e.target.value, value))}
-        className="h-8 rounded-md border border-neutral-300 px-2 text-right disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-600 dark:bg-neutral-900"
-      />
-    </div>
-  );
-}
-
-function normalizePositiveInt(value: string, fallback: number): number {
-  const next = Number(value);
-  if (!Number.isFinite(next) || next < 1) return fallback;
-  return Math.floor(next);
-}
-
-const EMPTY_HOP: SshHopConfig = {
-  host: "",
-  port: 22,
-  username: "",
-  authType: "password",
-  password: "",
-  privateKeyPath: "",
-};
-
-/**
- * SSH 跳板配置区 —— 开关 + N 跳数组编辑器（增删 / 调序）。
- *
- * hops 顺序即链路顺序：第 1 跳本地直连，最后一跳对目标库开转发。
- * passphrase 不在此收集（仅会话内存，连接时按需弹窗）。
- */
-function SshSection({
-  ssh,
-  onChange,
-  testPassphrase,
-  onTestPassphraseChange,
-}: {
-  ssh: SshConfig;
-  onChange: (ssh: SshConfig) => void;
-  testPassphrase: string;
-  onTestPassphraseChange: (passphrase: string) => void;
-}) {
-  const setHop = (i: number, patch: Partial<SshHopConfig>) =>
-    onChange({
-      ...ssh,
-      hops: ssh.hops.map((h, idx) => (idx === i ? { ...h, ...patch } : h)),
-    });
-
-  const addHop = () =>
-    onChange({ ...ssh, hops: [...ssh.hops, { ...EMPTY_HOP }] });
-
-  const removeHop = (i: number) =>
-    onChange({ ...ssh, hops: ssh.hops.filter((_, idx) => idx !== i) });
-
-  const moveHop = (i: number, dir: -1 | 1) => {
-    const j = i + dir;
-    if (j < 0 || j >= ssh.hops.length) return;
-    const hops = [...ssh.hops];
-    [hops[i], hops[j]] = [hops[j], hops[i]];
-    onChange({ ...ssh, hops });
-  };
-
-  return (
-    <div className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-      <label className="flex items-center gap-2 text-sm font-medium">
-        <input
-          type="checkbox"
-          checked={ssh.enabled}
-          onChange={(e) => onChange({ ...ssh, enabled: e.target.checked })}
-        />
-        通过 SSH 跳板连接
-      </label>
-
-      {ssh.enabled && (
-        <div className="flex flex-col gap-3">
-          {ssh.hops.length === 0 && (
-            <p className="text-xs text-neutral-500">
-              还没有跳板，点下方「+ 添加跳板」。第 1 跳为本地直连的堡垒机。
-            </p>
-          )}
-          {ssh.hops.map((hop, i) => (
-            <HopEditor
-              key={i}
-              index={i}
-              total={ssh.hops.length}
-              hop={hop}
-              onChange={(patch) => setHop(i, patch)}
-              onRemove={() => removeHop(i)}
-              onMove={(dir) => moveHop(i, dir)}
-            />
-          ))}
-          <button
-            onClick={addHop}
-            className="self-start rounded-md border border-dashed border-neutral-400 px-3 py-1 text-xs hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
-          >
-            + 添加跳板
-          </button>
-          <p className="text-xs text-neutral-500">
-            私钥 passphrase 仅在连接时按需输入，不会保存。
-          </p>
-          {ssh.hops.some((hop) => hop.authType === "privateKey") && (
-            <Field
-              label="私钥 passphrase（仅测试）"
-              type="password"
-              value={testPassphrase}
-              onChange={onTestPassphraseChange}
-            />
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 单跳编辑器 */
-function HopEditor({
-  index,
-  total,
-  hop,
-  onChange,
-  onRemove,
-  onMove,
-}: {
-  index: number;
-  total: number;
-  hop: SshHopConfig;
-  onChange: (patch: Partial<SshHopConfig>) => void;
-  onRemove: () => void;
-  onMove: (dir: -1 | 1) => void;
-}) {
-  return (
-    <div className="flex flex-col gap-2 rounded-md bg-neutral-50 p-2 dark:bg-neutral-900">
-      <div className="flex items-center gap-2 text-xs text-neutral-500">
-        <span className="font-medium">第 {index + 1} 跳</span>
-        <button
-          onClick={() => onMove(-1)}
-          disabled={index === 0}
-          className="rounded px-1 hover:bg-neutral-200 disabled:opacity-30 dark:hover:bg-neutral-700"
-          title="上移"
-        >
-          ↑
-        </button>
-        <button
-          onClick={() => onMove(1)}
-          disabled={index === total - 1}
-          className="rounded px-1 hover:bg-neutral-200 disabled:opacity-30 dark:hover:bg-neutral-700"
-          title="下移"
-        >
-          ↓
-        </button>
-        <button
-          onClick={onRemove}
-          className="ml-auto rounded px-1 text-red-600 hover:bg-red-100 dark:hover:bg-red-950"
-          title="删除该跳"
-        >
-          ✕
-        </button>
-      </div>
-
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="主机" value={hop.host} onChange={(v) => onChange({ host: v })} />
-        <Field
-          label="端口"
-          type="number"
-          value={String(hop.port)}
-          onChange={(v) => onChange({ port: Number(v) })}
-        />
-        <Field
-          label="用户"
-          value={hop.username}
-          onChange={(v) => onChange({ username: v })}
-        />
-        <label className="flex flex-col gap-1 text-sm">
-          <span className="text-neutral-600 dark:text-neutral-400">认证方式</span>
-          <select
-            value={hop.authType}
-            onChange={(e) =>
-              onChange({ authType: e.target.value as SshHopConfig["authType"] })
-            }
-            className="rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-          >
-            <option value="password">密码</option>
-            <option value="privateKey">私钥</option>
-          </select>
-        </label>
-        {hop.authType === "password" ? (
-          <Field
-            label="SSH 密码"
-            type="password"
-            value={hop.password ?? ""}
-            onChange={(v) => onChange({ password: v })}
-          />
-        ) : (
-          <Field
-            label="私钥路径（支持 ~）"
-            value={hop.privateKeyPath ?? ""}
-            onChange={(v) => onChange({ privateKeyPath: v })}
-          />
-        )}
-      </div>
-    </div>
   );
 }

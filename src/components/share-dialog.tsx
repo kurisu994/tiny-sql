@@ -18,6 +18,7 @@ import {
   type StoredConnection,
 } from "@/lib/tauri-api";
 import { useConfirmStore } from "@/stores/confirm-store";
+import { useSnippetStore } from "@/stores/snippet-store";
 
 interface ShareDialogProps {
   open: boolean;
@@ -37,11 +38,14 @@ export function ShareDialog({
   onImported,
 }: ShareDialogProps) {
   const confirm = useConfirmStore((s) => s.confirm);
+  const loadSnippets = useSnippetStore((s) => s.load);
   const [selected, setSelected] = useState<string[]>([]);
   const [password, setPassword] = useState("");
   const [includeKeys, setIncludeKeys] = useState(false);
+  const [includeSnippets, setIncludeSnippets] = useState(false);
   const [importPassword, setImportPassword] = useState("");
   const [preview, setPreview] = useState<SharePreviewItem[] | null>(null);
+  const [previewSnippetCount, setPreviewSnippetCount] = useState(0);
   const [importPath, setImportPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,7 +83,13 @@ export function ShareDialog({
     setError(null);
     setMessage(null);
     try {
-      await connectionApi.shareExport(selected, password, path, includeKeys);
+      await connectionApi.shareExport(
+        selected,
+        password,
+        path,
+        includeKeys,
+        includeSnippets,
+      );
       setMessage("已导出分享文件");
     } catch (e) {
       setError(translateError(e));
@@ -103,8 +113,10 @@ export function ShareDialog({
       const result = await connectionApi.sharePreview(path, importPassword);
       setImportPath(path);
       setPreview(result.connections);
+      setPreviewSnippetCount(result.snippetCount ?? 0);
     } catch (e) {
       setPreview(null);
+      setPreviewSnippetCount(0);
       setImportPath(null);
       setError(translateError(e));
     } finally {
@@ -114,9 +126,11 @@ export function ShareDialog({
 
   async function doImport() {
     if (!importPath) return;
+    const snippetNote =
+      previewSnippetCount > 0 ? `及 ${previewSnippetCount} 条绑定 SQL 收藏` : "";
     const ok = await confirm({
       title: "导入连接",
-      message: `将导入 ${preview?.length ?? 0} 条连接（新 id，不覆盖已有，不带入对方主机指纹）。`,
+      message: `将导入 ${preview?.length ?? 0} 条连接${snippetNote}（新 id，不覆盖已有，不带入对方主机指纹）。`,
       confirmText: "导入",
     });
     if (!ok) return;
@@ -124,8 +138,13 @@ export function ShareDialog({
     setError(null);
     try {
       const count = await connectionApi.shareImport(importPath, importPassword);
-      setMessage(`已导入 ${count} 条连接`);
+      setMessage(
+        previewSnippetCount > 0
+          ? `已导入 ${count} 条连接与 ${previewSnippetCount} 条 SQL 收藏`
+          : `已导入 ${count} 条连接`,
+      );
       await onImported();
+      await loadSnippets();
     } catch (e) {
       setError(translateError(e));
     } finally {
@@ -181,6 +200,14 @@ export function ShareDialog({
               />
               包含私钥文件内容（默认只保留路径）
             </label>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={includeSnippets}
+                onChange={(e) => setIncludeSnippets(e.target.checked)}
+              />
+              包含绑定到所选连接的 SQL 收藏片段
+            </label>
             <Button
               type="button"
               disabled={busy || selected.length === 0 || !password}
@@ -208,13 +235,20 @@ export function ShareDialog({
               选择文件并预览
             </Button>
             {preview && (
-              <ul className="rounded border border-neutral-200 p-2 text-xs dark:border-neutral-800">
-                {preview.map((item) => (
-                  <li key={`${item.name}-${item.driver}`}>
-                    {item.name} · {item.driver} · {item.hopCount} 跳
-                  </li>
-                ))}
-              </ul>
+              <div className="rounded border border-neutral-200 p-2 text-xs dark:border-neutral-800">
+                <ul>
+                  {preview.map((item) => (
+                    <li key={`${item.name}-${item.driver}`}>
+                      {item.name} · {item.driver} · {item.hopCount} 跳
+                    </li>
+                  ))}
+                </ul>
+                {previewSnippetCount > 0 && (
+                  <p className="mt-1 border-t border-neutral-100 pt-1 text-neutral-500 dark:border-neutral-800">
+                    附带 {previewSnippetCount} 条绑定 SQL 收藏片段
+                  </p>
+                )}
+              </div>
             )}
             <Button
               type="button"

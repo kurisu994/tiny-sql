@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { CheckIcon, KeyRoundIcon, RotateCcwIcon, XIcon } from "lucide-react";
 
+import { SettingsAiTab } from "@/components/settings-ai-tab";
+import { SettingsTrustedHosts } from "@/components/settings-trusted-hosts";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -152,10 +154,12 @@ export function SettingsDialog({
         </DialogHeader>
 
         <Tabs defaultValue="general">
-          <TabsList className="grid w-full grid-cols-4">
+          <TabsList className="grid w-full grid-cols-6">
             <TabsTrigger value="general">通用</TabsTrigger>
             <TabsTrigger value="editor">编辑器</TabsTrigger>
             <TabsTrigger value="security">安全</TabsTrigger>
+            <TabsTrigger value="trusted-hosts">信任主机</TabsTrigger>
+            <TabsTrigger value="ai">AI 助手</TabsTrigger>
             <TabsTrigger value="about">关于</TabsTrigger>
           </TabsList>
 
@@ -339,6 +343,14 @@ export function SettingsDialog({
                 </Button>
               }
             />
+          </TabsContent>
+
+          <TabsContent value="trusted-hosts" className="min-h-56">
+            <SettingsTrustedHosts />
+          </TabsContent>
+
+          <TabsContent value="ai" className="min-h-56">
+            <SettingsAiTab />
           </TabsContent>
 
           <TabsContent value="about" className="min-h-56">

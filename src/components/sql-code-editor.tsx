@@ -2,7 +2,7 @@
 
 import { sql } from "@codemirror/lang-sql";
 import { forceLinting, linter, lintGutter, type Diagnostic } from "@codemirror/lint";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { useEffect, useMemo, useRef } from "react";
@@ -27,6 +27,8 @@ interface SqlCodeEditorProps {
   onRun: () => void;
   /** 光标或选区变化，供「执行当前语句」读取，不触发父组件重渲染 */
   onSelectionChange?: (selection: { cursor: number; from: number; to: number }) => void;
+  /** 聚焦编辑器按 ⌘I / Ctrl+I 唤起 AI 副驾驶（未启用 AI 时不传入） */
+  onOpenAiAssist?: () => void;
   disabled: boolean;
   queryErrorMsg: string | null;
   driver: DriverKind;
@@ -105,6 +107,7 @@ export function SqlCodeEditor({
   onChange,
   onRun,
   onSelectionChange,
+  onOpenAiAssist,
   disabled,
   queryErrorMsg,
   driver,
@@ -118,6 +121,7 @@ export function SqlCodeEditor({
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRun);
   const onSelectionRef = useRef(onSelectionChange);
+  const onOpenAiAssistRef = useRef(onOpenAiAssist);
 
   const completionMetadata = useMemo<SqlCompletionMetadata>(
     () => ({
@@ -133,6 +137,7 @@ export function SqlCodeEditor({
   onChangeRef.current = onChange;
   onRunRef.current = onRun;
   onSelectionRef.current = onSelectionChange;
+  onOpenAiAssistRef.current = onOpenAiAssist;
 
   function publishSelection(state: EditorState) {
     const selection = state.selection.main;
@@ -154,15 +159,25 @@ export function SqlCodeEditor({
           basicSetup,
           editorTheme,
           lintGutter(),
-          keymap.of([
-            {
-              key: "Mod-Enter",
-              run: () => {
-                onRunRef.current();
-                return true;
+          Prec.high(
+            keymap.of([
+              {
+                key: "Mod-Enter",
+                run: () => {
+                  onRunRef.current();
+                  return true;
+                },
               },
-            },
-          ]),
+              {
+                key: "Mod-i",
+                run: () => {
+                  if (!onOpenAiAssistRef.current) return false;
+                  onOpenAiAssistRef.current();
+                  return true;
+                },
+              },
+            ]),
+          ),
           editableCompartment.of(editableExtensions(disabled)),
           languageCompartment.of(sqlExtension(completionMetadata)),
           lintCompartment.of(sqlLintExtension(queryErrorMsg, driver)),
