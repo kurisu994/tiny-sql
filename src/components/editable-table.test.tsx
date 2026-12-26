@@ -145,4 +145,71 @@ describe("EditableTable（FR-250）", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onCellEdit).toHaveBeenCalledWith("__new_1", "id", "99");
   });
+
+  it("原值 NULL 双击后未输入直接失焦不误改为空串；快捷置 NULL 按钮右键不误触、Tab 可达且点击仅提交一次", () => {
+    const { onCellEdit } = renderTable();
+    // 第 1 行 note 为 NULL：双击后直接 blur 不应写回 ""
+    const nullCell = screen.getByText("NULL");
+    fireEvent.doubleClick(nullCell);
+    const input = screen.getByDisplayValue("");
+    fireEvent.blur(input);
+    expect(onCellEdit).not.toHaveBeenCalled();
+
+    // 双击 beta：右键按下 NULL 按钮不应触发提交
+    fireEvent.doubleClick(screen.getByText("beta"));
+    const betaInput = screen.getByDisplayValue("beta");
+    const nullBtn = screen.getByRole("button", { name: "置为 NULL" });
+    fireEvent.mouseDown(nullBtn, { button: 2 });
+    expect(onCellEdit).not.toHaveBeenCalled();
+
+    // Tab 焦点从输入框移至同容器内的 NULL 按钮：编辑器保持挂载不提前卸载
+    fireEvent.blur(betaInput, { relatedTarget: nullBtn });
+    expect(screen.getByRole("button", { name: "置为 NULL" })).toBeInTheDocument();
+    expect(onCellEdit).not.toHaveBeenCalled();
+
+    // 左键点击 / 键盘激活「置为 NULL」按钮：严格仅回调一次 null
+    fireEvent.click(nullBtn);
+    expect(onCellEdit).toHaveBeenCalledTimes(1);
+    expect(onCellEdit).toHaveBeenCalledWith('"2"', "name", null);
+  });
+
+  it("仅实际改动的单元格带 data-dirty-cell 标记，支持 F2 键盘进入编辑", () => {
+    const dirty: PendingEdit[] = [
+      {
+        rowKey: '"1"',
+        kind: "update",
+        original: { id: "1", name: "alpha", note: null },
+        values: { name: "gamma" },
+      },
+    ];
+    const { container, onCellEdit } = (() => {
+      const mocks = {
+        onCellEdit: vi.fn(),
+        onToggleDelete: vi.fn(),
+        onAddRow: vi.fn(),
+      };
+      const view = render(
+        <EditableTable
+          rowSet={rowSet}
+          connectionId="c1"
+          pkColumns={["id"]}
+          pendingEdits={dirty}
+          {...mocks}
+        />,
+      );
+      return { container: view.container, ...mocks };
+    })();
+
+    const dirtyCells = container.querySelectorAll('[data-dirty-cell="true"]');
+    expect(dirtyCells).toHaveLength(1);
+    expect(dirtyCells[0]?.textContent).toContain("gamma");
+
+    // 聚焦单元格后按 F2 进入编辑
+    const betaCell = screen.getByTitle("beta");
+    fireEvent.keyDown(betaCell, { key: "F2" });
+    const input = screen.getByDisplayValue("beta");
+    fireEvent.change(input, { target: { value: "beta2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onCellEdit).toHaveBeenCalledWith('"2"', "name", "beta2");
+  });
 });

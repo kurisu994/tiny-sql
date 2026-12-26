@@ -1,31 +1,34 @@
 "use client";
 
-import { useState } from "react";
-import { BarChart3Icon, Table2Icon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangleIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
+  BarChart3Icon,
+  CheckIcon,
+  RotateCcwIcon,
+  Table2Icon,
+} from "lucide-react";
 import { Virtuoso } from "react-virtuoso";
 
+import { CellInspector } from "@/components/grid/cell-inspector";
+import { GridCellValue } from "@/components/grid/cell-value";
 import { QuickChartPanel } from "@/components/quick-chart-panel";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useColumnWidths } from "@/hooks/use-column-widths";
-import { formatCellDisplay } from "@/lib/cell-inspect";
-import { parseForeignKey } from "@/lib/schema-er";
 import type { ConstraintMeta, RowSet } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
-/**
- * 结果集表格（react-virtuoso 虚拟滚动，表头吸顶，序号列冻结，列宽可拖拽并持久化 FR-111）。
- * 当 `showChartToggle` 为 true（仅 SQL 查询结果）时，工具栏提供「表格 / 图表」切换（FR-264）。
- */
-export function ResultTable({
-  rowSet,
-  connectionId,
-  truncated,
-  sort,
-  onSort,
-  constraints,
-  onOpenForeignKey,
-  showChartToggle = false,
-}: {
+/** 单元格游标定位 */
+interface CellCoords {
+  ri: number;
+  ci: number;
+}
+
+/** ResultTable 公开属性契约（与 schema-browser.tsx 保持完全向后兼容） */
+export interface ResultTableProps {
   rowSet: RowSet;
   connectionId: string;
   truncated?: boolean;
@@ -39,13 +42,34 @@ export function ResultTable({
   ) => void;
   /** 仅 SQL 查询结果启用「图表」切换；表数据浏览模式保持 false */
   showChartToggle?: boolean;
-}) {
-  const [inspect, setInspect] = useState<{
-    column: string;
-    value: string | null;
-    row: (string | null)[];
-  } | null>(null);
+}
+
+/**
+ * 高密度虚拟滚动结果表格（Apple Numbers / TablePlus 风格，FR-111 / FR-264）：
+ * - 基于 react-virtuoso 虚拟滚动，表头半透明吸顶，序号列冻结且背景不透字；
+ * - 响应全局紧凑/标准密度 CSS Token（--density-row-height / --density-grid-font-size）；
+ * - 支持单击焦点、方向键游标移动、无选区时 Cmd/Ctrl+C 复制单元格原值、响应式右侧检查器抽屉；
+ * - 当 `showChartToggle` 为 true（仅 SQL 查询结果）时，工具栏提供统一分段式「表格 / 图表」切换。
+ */
+export function ResultTable({
+  rowSet,
+  connectionId,
+  truncated,
+  sort,
+  onSort,
+  constraints,
+  onOpenForeignKey,
+  showChartToggle = false,
+}: ResultTableProps) {
+  const [activeCell, setActiveCell] = useState<CellCoords | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"table" | "chart">("table");
+  const [copyFeedback, setCopyFeedback] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number>(0);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const { widthOf, customized, startResize, reset } = useColumnWidths(
     connectionId,
     rowSet.columns,
@@ -53,67 +77,221 @@ export function ResultTable({
   // 统一的横纵滚动容器：Virtuoso 通过 customScrollParent 复用它，
   // 表头 sticky top 与序号列 sticky left 才能相对同一滚动框生效
   const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
+
+  // 监测主区宽度：窄于 480px 时右侧检查器自动切为浮动覆盖抽屉（Apple HIG §2.1C）
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0;
+      setContainerWidth(width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // 结果集变化时收起过期焦点与检查器，避免越界引用旧行
+  useEffect(() => {
+    setActiveCell(null);
+    setInspectorOpen(false);
+  }, [rowSet]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const copyActiveCell = useCallback(() => {
+    if (!activeCell) return;
+    const row = rowSet.rows[activeCell.ri];
+    if (!row) return;
+    const raw = row[activeCell.ci];
+    const text = raw === null || raw === undefined ? "NULL" : raw;
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopyFeedback(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopyFeedback(false), 1400);
+      })
+      .catch(() => {
+        // 忽略剪贴板不可用异常
+      });
+  }, [activeCell, rowSet.rows]);
+
+  /** 键盘游标导航 + 无选区 Cmd/Ctrl+C 复制 + Enter 打开检查器 + Esc 关闭 */
+  const handleGridKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.nativeEvent.isComposing) return;
+      const rowCount = rowSet.rows.length;
+      const colCount = rowSet.columns.length;
+      if (rowCount === 0 || colCount === 0) return;
+
+      if (e.key === "Escape" && inspectorOpen) {
+        e.preventDefault();
+        setInspectorOpen(false);
+        return;
+      }
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        const selection =
+          typeof window !== "undefined" ? window.getSelection() : null;
+        if (!selection || selection.isCollapsed) {
+          if (activeCell) {
+            e.preventDefault();
+            copyActiveCell();
+          }
+        }
+        return;
+      }
+
+      if ((e.key === "Enter" || e.key === " ") && activeCell) {
+        e.preventDefault();
+        setInspectorOpen(true);
+        return;
+      }
+
+      if (
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight"
+      ) {
+        e.preventDefault();
+        const cur = activeCell ?? { ri: 0, ci: 0 };
+        const next: CellCoords =
+          e.key === "ArrowUp"
+            ? { ri: Math.max(0, cur.ri - 1), ci: cur.ci }
+            : e.key === "ArrowDown"
+              ? { ri: Math.min(rowCount - 1, cur.ri + 1), ci: cur.ci }
+              : e.key === "ArrowLeft"
+                ? { ri: cur.ri, ci: Math.max(0, cur.ci - 1) }
+                : { ri: cur.ri, ci: Math.min(colCount - 1, cur.ci + 1) };
+        setActiveCell(next);
+        // 同步 DOM 焦点到新游标单元格，保证 VoiceOver 与 Enter/Space 一致作用于当前活动单元格
+        const targetCell = scrollEl?.querySelector<HTMLElement>(
+          `[data-cell-coord="${next.ri}:${next.ci}"]`,
+        );
+        targetCell?.focus({ preventScroll: false });
+      }
+    },
+    [
+      activeCell,
+      copyActiveCell,
+      inspectorOpen,
+      rowSet.columns.length,
+      rowSet.rows.length,
+      scrollEl,
+    ],
+  );
+
   if (rowSet.columns.length === 0) {
-    return <p className="p-4 text-sm text-neutral-500">（空结果集）</p>;
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-muted-foreground">
+        空结果集
+      </div>
+    );
   }
 
   const effectiveMode = showChartToggle ? viewMode : "table";
-  const showToolbar = Boolean(truncated || customized || showChartToggle);
-  const gridTemplateColumns = `48px ${rowSet.columns
+  const showToolbar = Boolean(
+    truncated || customized || showChartToggle || copyFeedback,
+  );
+  const gridTemplateColumns = `52px ${rowSet.columns
     .map((_, i) => `${widthOf(i)}px`)
     .join(" ")}`;
   const minWidth =
-    48 + rowSet.columns.reduce((sum, _, i) => sum + widthOf(i), 0);
+    52 + rowSet.columns.reduce((sum, _, i) => sum + widthOf(i), 0);
+
+  const inspectedRow =
+    inspectorOpen && activeCell ? rowSet.rows[activeCell.ri] : null;
+  const inspectedColumn =
+    inspectorOpen && activeCell ? (rowSet.columns[activeCell.ci] ?? "") : "";
+  const inspectedValue =
+    inspectedRow && activeCell ? (inspectedRow[activeCell.ci] ?? null) : null;
+  const useOverlayInspector = containerWidth > 0 && containerWidth < 480;
 
   return (
-    <div className="flex h-full flex-col">
+    <div
+      ref={containerRef}
+      data-slot="result-table"
+      className="flex h-full flex-col bg-background"
+    >
       {showToolbar && (
-        <div className="flex items-center gap-2 border-b border-neutral-100 px-3 py-1 text-xs dark:border-neutral-800">
+        <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border bg-sidebar/45 px-3 text-xs">
           {showChartToggle && (
-            <div className="flex overflow-hidden rounded border border-neutral-300 dark:border-neutral-700">
+            <div
+              role="group"
+              aria-label="结果展示模式"
+              className="inline-flex items-center rounded-lg bg-muted/90 p-0.5 ring-1 ring-border/70"
+            >
               <button
                 type="button"
                 onClick={() => setViewMode("table")}
                 aria-label="表格视图"
+                aria-pressed={effectiveMode === "table"}
                 className={cn(
-                  "flex items-center gap-1 px-2 py-0.5 text-xs",
+                  "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium transition-all",
                   effectiveMode === "table"
-                    ? "bg-neutral-700 text-white dark:bg-neutral-600"
-                    : "text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800",
+                    ? "bg-background text-foreground shadow-xs dark:bg-card"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <Table2Icon className="size-3" />
+                <Table2Icon className="size-3" strokeWidth={1.75} />
                 表格
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode("chart")}
                 aria-label="图表视图"
+                aria-pressed={effectiveMode === "chart"}
                 className={cn(
-                  "flex items-center gap-1 px-2 py-0.5 text-xs",
+                  "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium transition-all",
                   effectiveMode === "chart"
-                    ? "bg-blue-600 text-white"
-                    : "text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800",
+                    ? "bg-background text-foreground shadow-xs dark:bg-card"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <BarChart3Icon className="size-3" />
+                <BarChart3Icon className="size-3" strokeWidth={1.75} />
                 图表
               </button>
             </div>
           )}
+
           {truncated && (
-            <span className="text-amber-600 dark:text-amber-300">
+            <Badge variant="warning" size="xs">
+              <AlertTriangleIcon className="size-2.5" strokeWidth={2} />
               已截断，请补充 LIMIT 缩小结果集
-            </span>
+            </Badge>
           )}
+
+          {copyFeedback && (
+            <Badge variant="success" size="xs" className="animate-in fade-in-0">
+              <CheckIcon className="size-2.5" strokeWidth={2} />
+              已复制单元格
+            </Badge>
+          )}
+
           {customized && effectiveMode === "table" && (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="xs"
               onClick={reset}
-              className="ml-auto rounded px-1.5 py-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-600 dark:hover:bg-neutral-800 dark:hover:text-neutral-300"
+              className="ml-auto h-6 text-[11px] text-muted-foreground hover:text-foreground"
             >
+              <RotateCcwIcon className="size-3" strokeWidth={1.75} />
               恢复默认列宽
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -123,184 +301,150 @@ export function ResultTable({
           <QuickChartPanel rowSet={rowSet} />
         </div>
       ) : (
-        <>
-          <div ref={setScrollEl} className="min-h-0 flex-1 overflow-auto">
-            <div className="flex min-h-full flex-col text-xs" style={{ minWidth }}>
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          <div
+            ref={setScrollEl}
+            tabIndex={0}
+            onKeyDown={handleGridKeyDown}
+            className="min-h-0 min-w-0 flex-1 overflow-auto outline-none"
+          >
+            <div
+              className="flex min-h-full flex-col text-[length:var(--density-grid-font-size)]"
+              style={{ minWidth }}
+            >
+              {/* 吸顶半透明表头 */}
               <div
-                className="sticky top-0 z-20 grid bg-neutral-100 dark:bg-neutral-800"
+                className="sticky top-0 z-20 grid border-b border-border bg-sidebar/95 backdrop-blur-sm"
                 style={{ gridTemplateColumns }}
               >
-                <div className="sticky left-0 z-30 border-r border-b border-neutral-200 bg-neutral-100 px-2 py-1 text-right font-mono text-neutral-400 dark:border-neutral-700 dark:bg-neutral-800">
+                <div className="sticky left-0 z-30 flex h-[var(--density-row-height)] items-center justify-end border-r border-border bg-sidebar px-2 font-mono text-[11px] font-medium text-muted-foreground tabular-nums select-none">
                   #
                 </div>
-                {rowSet.columns.map((c, ci) => (
-                  <div
-                    key={`${ci}-${c}`}
-                    className={cn(
-                      "relative truncate border-b border-neutral-200 px-2 py-1 text-left font-medium dark:border-neutral-700",
-                      onSort &&
-                        "cursor-pointer select-none hover:bg-neutral-200/70 dark:hover:bg-neutral-700/60",
-                    )}
-                    title={c}
-                    onClick={onSort ? () => onSort(c) : undefined}
-                  >
-                    {c}
-                    {sort?.column === c && (
-                      <span className="ml-0.5 text-blue-500">
-                        {sort.descending ? "↓" : "↑"}
-                      </span>
-                    )}
-                    <span
-                      role="separator"
-                      aria-orientation="vertical"
-                      aria-label={`拖拽调整 ${c} 列宽`}
-                      onMouseDown={(e) => startResize(ci, e)}
-                      onClick={(e) => e.stopPropagation()}
-                      className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize hover:bg-blue-400/60"
-                    />
-                  </div>
-                ))}
+                {rowSet.columns.map((c, ci) => {
+                  const isSorted = sort?.column === c;
+                  return (
+                    <div
+                      key={`${ci}-${c}`}
+                      className={cn(
+                        "relative flex h-[var(--density-row-height)] items-center gap-1 border-r border-grid-border px-[var(--density-pad-x)] text-left font-medium text-foreground/90 select-none last:border-r-0",
+                        onSort &&
+                          "cursor-pointer transition-colors hover:bg-accent/70",
+                      )}
+                      title={c}
+                      onClick={onSort ? () => onSort(c) : undefined}
+                    >
+                      <span className="truncate">{c}</span>
+                      {isSorted &&
+                        (sort.descending ? (
+                          <ArrowDownIcon
+                            className="size-3 shrink-0 text-primary-accent"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <ArrowUpIcon
+                            className="size-3 shrink-0 text-primary-accent"
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        ))}
+                      <span
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label={`拖拽调整 ${c} 列宽`}
+                        onMouseDown={(e) => startResize(ci, e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute inset-y-0 -right-1 z-10 w-2.5 cursor-col-resize after:absolute after:inset-y-1 after:left-1 after:w-0.5 after:rounded-full after:bg-transparent hover:after:bg-primary-accent/70"
+                      />
+                    </div>
+                  );
+                })}
               </div>
+
               {rowSet.rows.length === 0 ? (
-                <p className="p-4 text-sm text-neutral-500">（0 行）</p>
+                <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
+                  暂无匹配数据（0 行）
+                </div>
               ) : (
                 <Virtuoso
                   customScrollParent={scrollEl ?? undefined}
                   data={rowSet.rows}
-                  itemContent={(ri, row) => (
-                    <div
-                      className="group grid hover:bg-neutral-50 dark:hover:bg-neutral-900"
-                      style={{ gridTemplateColumns }}
-                    >
-                      <div className="sticky left-0 z-10 border-r border-b border-neutral-100 bg-background px-2 py-1 text-right font-mono text-neutral-400 group-hover:bg-neutral-50 dark:border-neutral-900 dark:group-hover:bg-neutral-900">
-                        {ri + 1}
-                      </div>
-                      {row.map((cell, ci) => (
-                        <div
-                          key={ci}
-                          role="button"
-                          tabIndex={0}
-                          onDoubleClick={() =>
-                            setInspect({
-                              column: rowSet.columns[ci] ?? "",
-                              value: cell,
-                              row,
-                            })
-                          }
-                          className="truncate border-b border-neutral-100 px-2 py-1 dark:border-neutral-900"
-                          title={cell ?? "NULL"}
-                        >
-                          {cell === null ? (
-                            <span className="italic text-neutral-400">NULL</span>
-                          ) : (
-                            cell
-                          )}
+                  itemContent={(ri, row) => {
+                    const isEven = ri % 2 === 1;
+                    const isActiveRow = activeCell?.ri === ri;
+                    return (
+                      <div
+                        className={cn(
+                          "group grid transition-colors",
+                          isEven ? "bg-muted/25" : "bg-background",
+                          isActiveRow && "bg-primary-subtle/35",
+                          "hover:bg-primary-subtle/50",
+                        )}
+                        style={{ gridTemplateColumns }}
+                      >
+                        {/* 冻结序号列：不透明 bg-background 垫底 + 叠层继承斑马纹与悬停底色 */}
+                        <div className="sticky left-0 z-10 flex h-[var(--density-row-height)] items-center justify-end border-r border-b border-grid-border bg-background px-2 font-mono text-[11px] text-muted-foreground/80 tabular-nums select-none">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "pointer-events-none absolute inset-0 transition-colors",
+                              isEven && "bg-muted/25",
+                              isActiveRow && "bg-primary-subtle/35",
+                              "group-hover:bg-primary-subtle/50",
+                            )}
+                          />
+                          <span className="relative z-10">{ri + 1}</span>
                         </div>
-                      ))}
-                    </div>
-                  )}
+
+                        {row.map((cell, ci) => {
+                          const isFocused =
+                            activeCell?.ri === ri && activeCell?.ci === ci;
+                          const isTabStop = activeCell
+                            ? isFocused
+                            : ri === 0 && ci === 0;
+                          return (
+                            <div
+                              key={ci}
+                              role="button"
+                              tabIndex={isTabStop ? 0 : -1}
+                              data-cell-coord={`${ri}:${ci}`}
+                              onClick={() => setActiveCell({ ri, ci })}
+                              onDoubleClick={() => {
+                                setActiveCell({ ri, ci });
+                                setInspectorOpen(true);
+                              }}
+                              className={cn(
+                                "flex h-[var(--density-row-height)] items-center overflow-hidden border-r border-b border-grid-border px-[var(--density-pad-x)] outline-none last:border-r-0",
+                                isFocused &&
+                                  "bg-primary-subtle/60 ring-1 ring-inset ring-primary-accent",
+                              )}
+                              title={cell ?? "NULL"}
+                            >
+                              <GridCellValue value={cell} />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  }}
                 />
               )}
             </div>
           </div>
-          {inspect && (
+
+          {inspectorOpen && inspectedRow && (
             <CellInspector
-              column={inspect.column}
-              value={inspect.value}
-              row={inspect.row}
+              column={inspectedColumn}
+              value={inspectedValue}
+              row={inspectedRow}
               columns={rowSet.columns}
               constraints={constraints ?? []}
-              onClose={() => setInspect(null)}
+              overlay={useOverlayInspector}
+              onClose={() => setInspectorOpen(false)}
               onOpenForeignKey={onOpenForeignKey}
             />
           )}
-        </>
-      )}
-    </div>
-  );
-}
-
-function CellInspector({
-  column,
-  value,
-  row,
-  columns,
-  constraints,
-  onClose,
-  onOpenForeignKey,
-}: {
-  column: string;
-  value: string | null;
-  row: (string | null)[];
-  columns: string[];
-  constraints: ConstraintMeta[];
-  onClose: () => void;
-  onOpenForeignKey?: (
-    table: string,
-    filters: { column: string; value: string }[],
-  ) => void;
-}) {
-  const display = formatCellDisplay(value);
-  const fk = constraints
-    .map((constraint) => {
-      const parsed = parseForeignKey(constraint);
-      if (!parsed) return null;
-      const index = constraint.columns.findIndex(
-        (name) => name.toLowerCase() === column.toLowerCase(),
-      );
-      if (index < 0) return null;
-      return { constraint, parsed, index };
-    })
-    .find(Boolean);
-  const canJump =
-    fk &&
-    value !== null &&
-    fk.constraint.columns.every((name) => {
-      const i = columns.findIndex((c) => c.toLowerCase() === name.toLowerCase());
-      return i >= 0 && row[i] !== null;
-    });
-
-  return (
-    <div className="max-h-56 shrink-0 overflow-auto border-t border-neutral-200 p-2 text-xs dark:border-neutral-800">
-      <div className="mb-1 flex items-center justify-between">
-        <span className="font-mono font-medium">{column}</span>
-        <button type="button" className="text-neutral-500" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-      <p className="mb-1 text-neutral-500">
-        {display.kind === "null"
-          ? "SQL NULL"
-          : display.kind === "empty"
-            ? "空字符串（不是 NULL）"
-            : display.kind === "json"
-              ? "JSON"
-              : "文本"}
-      </p>
-      <pre className="whitespace-pre-wrap break-all font-mono">{display.text}</pre>
-      {canJump && fk && value && (
-        <Button
-          type="button"
-          size="sm"
-          className="mt-2"
-          onClick={() => {
-            const filters = fk.constraint.columns.flatMap((src, i) => {
-              const rowIndex = columns.findIndex(
-                (c) => c.toLowerCase() === src.toLowerCase(),
-              );
-              const dest = fk.parsed.columns[i];
-              const cell = rowIndex >= 0 ? row[rowIndex] : null;
-              return dest && cell !== null && cell !== undefined
-                ? [{ column: dest, value: cell }]
-                : [];
-            });
-            if (filters.length === fk.constraint.columns.length) {
-              onOpenForeignKey?.(fk.parsed.table, filters);
-            }
-          }}
-        >
-          打开引用行 {fk.parsed.table}.{fk.parsed.columns[fk.index]}
-        </Button>
+        </div>
       )}
     </div>
   );

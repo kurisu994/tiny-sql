@@ -1,51 +1,68 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { CheckIcon, PencilIcon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  AlertCircleIcon,
+  ChevronDownIcon,
+  Columns3Icon,
+  DownloadIcon,
+  FileCode2Icon,
+  FilterIcon,
+  PencilIcon,
+  RefreshCwIcon,
+  Table2Icon,
+  UploadIcon,
+  XIcon,
+} from "lucide-react";
 
 import { EditableTable } from "@/components/editable-table";
+import {
+  BrowsePaginationBar,
+  DirtyActionPill,
+  RetainedDraftBanner,
+} from "@/components/grid/browse-bars";
+import {
+  BrowseFilterBar,
+  normalizeFilters,
+} from "@/components/grid/browse-filter-bar";
 import { ImportCsvDialog } from "@/components/import-csv-dialog";
-import { ResultTable } from "@/components/schema-browser";
+import { ResultTable } from "@/components/result-table";
+import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
+import { createOperationTarget } from "@/components/shared/operation-target";
 import { TableStructureView } from "@/components/table-structure-view";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { isReadOnly } from "@/lib/connection-meta";
-import { cn } from "@/lib/utils";
 import {
   dbApi,
   translateError,
   type ColumnMeta,
-  type FilterOp,
   type TableFilter,
 } from "@/lib/tauri-api";
+import { cn } from "@/lib/utils";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useSessionStore, type QueryTab } from "@/stores/session-store";
 
-/** 筛选操作符选项（FR-242）；needsValue=false 时隐藏值输入并忽略草稿值 */
-const OP_OPTIONS: { value: FilterOp; label: string; needsValue: boolean }[] = [
-  { value: "eq", label: "=", needsValue: true },
-  { value: "notEq", label: "≠", needsValue: true },
-  { value: "gt", label: ">", needsValue: true },
-  { value: "gtEq", label: "≥", needsValue: true },
-  { value: "lt", label: "<", needsValue: true },
-  { value: "ltEq", label: "≤", needsValue: true },
-  { value: "like", label: "包含", needsValue: true },
-  { value: "notLike", label: "不包含", needsValue: true },
-  { value: "isNull", label: "为空", needsValue: false },
-  { value: "isNotNull", label: "非空", needsValue: false },
-];
-
-const PAGE_SIZE_OPTIONS = [100, 500, 1000];
-
-/**
- * 表数据浏览视图（FR-242）：筛选工具栏 + 列头排序结果表格 + 分页器。
- * 筛选 / 排序 / 分页全部在服务端执行（WHERE / ORDER BY / LIMIT / OFFSET）。
- */
-export function BrowseView({
-  tab,
-  connectionId,
-}: {
+/** BrowseView 公开属性契约 */
+export interface BrowseViewProps {
   tab: QueryTab;
   connectionId: string;
-}) {
+}
+
+/**
+ * 表数据浏览视图（Apple HIG §4.1 / FR-242 / P0-01 / P0-06）：
+ * - 三段式紧凑顶栏：数据/结构分段器 + 绑定 OperationTarget 身份徽章 + 筛选/编辑/导入导出菜单；
+ * - 所有筛选、排序、导出、结构查看与外键穿透均绑定 tab.browse 的 database / schema，杜绝跨库串写；
+ * - 完整闭环 P0-06：只要存在未提交草稿（即使已退出编辑模式）或正在提交中，翻页/排序/Enter 筛选/刷新均受守卫保护；
+ * - 结构子视图隐藏筛选栏与底部分页器，保持界面洁净。
+ */
+export function BrowseView({ tab, connectionId }: BrowseViewProps) {
   const browse = tab.browse;
   const {
     browseSetFilters,
@@ -63,90 +80,157 @@ export function BrowseView({
   const confirm = useConfirmStore((s) => s.confirm);
   const selectedDb = useSessionStore((s) => s.selectedDb);
   const selectedSchema = useSessionStore((s) => s.selectedSchema);
+  const activeConnection = useSessionStore((s) => s.activeConnection);
   const tables = useSessionStore((s) => s.tables);
-  const driver = useSessionStore((s) => s.activeConnection?.driver ?? "mysql");
+  const constraintsByTable = useSessionStore((s) => s.constraintsByTable);
+  const openFilteredBrowse = useSessionStore((s) => s.openFilteredBrowse);
+  const openId = useSessionStore((s) => s.openId);
+
+  const driver = activeConnection?.driver ?? "mysql";
+  const targetConnId = browse?.connectionId || connectionId;
+  const targetDb = browse?.database || selectedDb || "";
+  const targetSchema =
+    driver === "postgresql" ? (browse?.schema ?? selectedSchema) : null;
   const tableType =
-    tables.find((item) => item.name === browse?.table)?.tableType ?? "BASE TABLE";
-  // 筛选草稿：本地编辑，点「应用」才提交查询（应用后 store 的 filters 即生效值）
+    tables.find((item) => item.name === browse?.table)?.tableType ??
+    "BASE TABLE";
+
+  // 筛选草稿：本地编辑，点「应用」或按 Enter 才提交服务端生效
   const [drafts, setDrafts] = useState<TableFilter[]>(browse?.filters ?? []);
-  // 子视图：数据 / 结构（FR-251）；结构视图下暂停数据表格渲染
+  const [filterBarOpen, setFilterBarOpen] = useState(
+    () => (browse?.filters.length ?? 0) > 0,
+  );
+  // 子视图：数据 / 结构（FR-251）
   const [subView, setSubView] = useState<"data" | "structure">("data");
-  // CSV 导入（FR-252）：对话框开关 + 目标表列元数据
+  // CSV 导入（FR-252）
   const [importOpen, setImportOpen] = useState(false);
   const [importColumns, setImportColumns] = useState<ColumnMeta[]>([]);
   // SQL dump 导出（FR-252）
   const [dumping, setDumping] = useState(false);
   const [dumpMsg, setDumpMsg] = useState<string | null>(null);
-  const constraintsByTable = useSessionStore((s) => s.constraintsByTable);
-  const openFilteredBrowse = useSessionStore((s) => s.openFilteredBrowse);
-  const openId = useSessionStore((s) => s.openId);
 
   useEffect(() => {
+    setDrafts(browse?.filters ?? []);
+    if ((browse?.filters.length ?? 0) > 0) {
+      setFilterBarOpen(true);
+    }
+  }, [tab.id, browse?.filters]);
+
+  // 异步拉取当前绑定表的外键约束（用于单元格检查器穿透跳转）
+  useEffect(() => {
     const table = browse?.table;
-    if (!table || !openId || !selectedDb || constraintsByTable[table]) return;
+    if (!table || !openId || !targetDb || constraintsByTable[table]) return;
+    if (targetConnId !== openId) return;
     void dbApi
-      .listConstraints(
-        openId,
-        selectedDb,
-        driver === "postgresql" ? selectedSchema : null,
-        table,
-      )
+      .listConstraints(openId, targetDb, targetSchema, table)
       .then((list) => {
         useSessionStore.setState((state) => ({
           constraintsByTable: { ...state.constraintsByTable, [table]: list },
         }));
       })
       .catch(() => {
-        // 约束加载失败时检查器仍可用，只是没有外键跳转
+        // 约束加载失败不影响正常浏览
       });
-  }, [browse?.table, openId, selectedDb, selectedSchema, driver, constraintsByTable]);
+  }, [
+    browse?.table,
+    openId,
+    targetConnId,
+    targetDb,
+    targetSchema,
+    constraintsByTable,
+  ]);
+
+  const operationTarget = useMemo(
+    () =>
+      createOperationTarget(activeConnection, {
+        database: targetDb || null,
+        schema: targetSchema,
+        table: browse?.table ?? null,
+      }),
+    [activeConnection, targetDb, targetSchema, browse?.table],
+  );
 
   if (!browse) return null;
 
   const columns = tab.rowSet?.columns ?? [];
   const running = tab.queryRunning;
   const editMode = browse.editMode;
-  const readOnly = isReadOnly(useSessionStore((s) => s.activeConnection));
+  const readOnly = isReadOnly(activeConnection);
   const pendingCount = browse.pendingEdits.length;
-  const insertCount = browse.pendingEdits.filter((e) => e.kind === "insert").length;
-  const updateCount = browse.pendingEdits.filter((e) => e.kind === "update").length;
-  const deleteCount = browse.pendingEdits.filter((e) => e.kind === "delete").length;
+  const insertCount = browse.pendingEdits.filter(
+    (e) => e.kind === "insert",
+  ).length;
+  const updateCount = browse.pendingEdits.filter(
+    (e) => e.kind === "update",
+  ).length;
+  const deleteCount = browse.pendingEdits.filter(
+    (e) => e.kind === "delete",
+  ).length;
 
-  /** 提交前二次确认（FR-250）：展示变更摘要，确认后调用 store 提交 */
+  /**
+   * 翻页 / 筛选 / 排序 / 刷新前统一脏状态守卫（P0-06）：
+   * - 正在提交中直接阻断；
+   * - 只要 pendingCount > 0（无论 editMode 开关是否开启），必须二次确认后再丢弃继续。
+   */
+  async function confirmIfDirty(actionLabel = "切换数据视图"): Promise<boolean> {
+    if (browse?.submitting) {
+      await confirm({
+        title: "正在提交表格编辑",
+        message: `当前正在向数据库提交修改，无法${actionLabel}。请等待提交完成后再试。`,
+        confirmText: "知道了",
+        hideCancel: true,
+        target: operationTarget,
+      });
+      return false;
+    }
+    if (pendingCount === 0) return true;
+    return confirm({
+      title: "丢弃未提交变更",
+      message: `当前存在 ${pendingCount} 条未提交的表格编辑（新增 ${insertCount} / 修改 ${updateCount} / 删除 ${deleteCount}），${actionLabel}将丢弃它们。确定继续吗？`,
+      confirmText: "丢弃并继续",
+      danger: true,
+      target: operationTarget,
+    });
+  }
+
+  /** 提交前二次确认（FR-250）：展示目标与变更摘要，确认后单事务提交 */
   async function handleCommit() {
+    if (pendingCount === 0 || browse?.submitting) return;
     const ok = await confirm({
       title: "提交表格编辑",
       message: `确定提交 ${pendingCount} 条变更？（新增 ${insertCount} / 修改 ${updateCount} / 删除 ${deleteCount}）\n提交将在单个事务中执行，任一失败将整体回滚。`,
-      confirmText: "提交",
+      confirmText: `提交 ${pendingCount} 条变更`,
       danger: deleteCount > 0,
+      target: operationTarget,
     });
     if (!ok) return;
     const success = await browseCommitEdits(tab.id);
     if (success) {
-      // 提交成功后自动退出编辑模式，回到只读浏览
       browseSetEditMode(tab.id, false);
     }
   }
 
-  /** 放弃前二次确认（仅当存在 dirty） */
+  /** 放弃前二次确认 */
   async function handleDiscard() {
-    if (pendingCount === 0) return;
+    if (pendingCount === 0 || browse?.submitting) return;
     const ok = await confirm({
       title: "放弃表格编辑",
       message: `确定放弃 ${pendingCount} 条未提交变更吗？此操作不可撤销。`,
-      confirmText: "放弃",
+      confirmText: "放弃变更",
       danger: true,
+      target: operationTarget,
     });
     if (ok) browseDiscardEdits(tab.id);
   }
 
-  /** 切换编辑模式：退出时若有 dirty 需确认 */
+  /** 切换编辑模式：退出时若有未提交草稿提示已暂存 */
   async function handleToggleEditMode() {
     if (editMode && pendingCount > 0) {
       const ok = await confirm({
         title: "退出编辑模式",
-        message: `还有 ${pendingCount} 条未提交变更，退出将保留在编辑区（不会丢失），可在重新进入后继续；确定退出吗？`,
-        confirmText: "退出",
+        message: `还有 ${pendingCount} 条未提交变更，退出后会暂存为草稿（不会丢失），可随时点击「继续编辑」恢复。确定退出吗？`,
+        confirmText: "暂存并退出",
+        target: operationTarget,
       });
       if (!ok) return;
     }
@@ -159,32 +243,26 @@ export function BrowseView({
     );
   }
 
-  function applyDrafts() {
-    const filters = drafts
-      .filter((draft) => draft.column)
-      .map((draft) => {
-        const option = OP_OPTIONS.find((o) => o.value === draft.op);
-        return option?.needsValue ? draft : { ...draft, value: "" };
-      });
-    void browseSetFilters(tab.id, filters);
+  function handleAddDraft() {
+    setFilterBarOpen(true);
+    setDrafts((items) => [
+      ...items,
+      { column: columns[0] ?? "", op: "eq", value: "" },
+    ]);
   }
 
-  /** 翻页 / 筛选 / 排序前检查：编辑 dirty 会随数据刷新悬空（FR-250），需确认丢弃 */
-  async function confirmIfDirty(): Promise<boolean> {
-    if (!editMode || pendingCount === 0) return true;
-    return confirm({
-      title: "丢弃未提交变更",
-      message: `还有 ${pendingCount} 条未提交变更，翻页 / 筛选 / 排序将丢弃它们。确定继续吗？`,
-      confirmText: "丢弃并继续",
-      danger: true,
-    });
+  async function runGuardedAction(
+    actionLabel: string,
+    fn: () => Promise<void>,
+  ) {
+    if (!(await confirmIfDirty(actionLabel))) return;
+    if (pendingCount > 0) browseDiscardEdits(tab.id);
+    await fn();
   }
 
   /** 列头点击排序：无 → 升序 → 降序 → 无 */
   const toggleSort = (column: string) => {
-    void (async () => {
-      if (!(await confirmIfDirty())) return;
-      if (pendingCount > 0) browseDiscardEdits(tab.id);
+    void runGuardedAction("切换排序", async () => {
       const current = browse.order;
       if (current?.column !== column) {
         await browseSetOrder(tab.id, { column, descending: false });
@@ -193,269 +271,298 @@ export function BrowseView({
       } else {
         await browseSetOrder(tab.id, null);
       }
-    })();
+    });
   };
+
+  async function handleOpenImportCsv() {
+    if (!targetDb) return;
+    try {
+      const cols = await dbApi.listColumns(
+        targetConnId,
+        targetDb,
+        targetSchema,
+        browse!.table,
+      );
+      setImportColumns(cols);
+      setImportOpen(true);
+    } catch (e) {
+      setDumpMsg(translateError(e));
+    }
+  }
+
+  async function handleExportSqlDump() {
+    if (!targetDb) return;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const path = await save({
+      title: "导出 SQL dump",
+      defaultPath: `${browse!.table}.sql`,
+      filters: [{ name: "SQL", extensions: ["sql"] }],
+    });
+    if (typeof path !== "string") return;
+    setDumpMsg(null);
+    setDumping(true);
+    try {
+      const result = await dbApi.exportDump(targetConnId, {
+        database: targetDb,
+        schema: targetSchema,
+        table: browse!.table,
+        path,
+      });
+      setDumpMsg(`已导出 ${result.rows} 行`);
+    } catch (e) {
+      setDumpMsg(translateError(e));
+    } finally {
+      setDumping(false);
+    }
+  }
 
   const totalPages =
     browse.total !== null
       ? Math.max(1, Math.ceil(browse.total / browse.pageSize))
       : null;
 
+  const showFilterBar =
+    subView === "data" &&
+    (filterBarOpen || drafts.length > 0 || browse.filters.length > 0);
+
   return (
-    <div className="flex h-full flex-col">
-      {/* 筛选工具栏：草稿本地编辑，应用后服务端生效 */}
-      <div className="border-b border-neutral-200 px-3 py-1.5 dark:border-neutral-800">
-        {drafts.map((draft, index) => {
-          const option = OP_OPTIONS.find((o) => o.value === draft.op);
-          return (
-            <div key={index} className="mb-1 flex items-center gap-1.5">
-              <select
-                value={draft.column}
-                onChange={(e) => patchDraft(index, { column: e.target.value })}
-                aria-label={`筛选列 ${index + 1}`}
-                className="rounded border border-neutral-300 bg-white px-1.5 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900"
-              >
-                {columns.map((column) => (
-                  <option key={column} value={column}>
-                    {column}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={draft.op}
-                onChange={(e) =>
-                  patchDraft(index, { op: e.target.value as FilterOp })
-                }
-                aria-label={`筛选操作符 ${index + 1}`}
-                className="rounded border border-neutral-300 bg-white px-1.5 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900"
-              >
-                {OP_OPTIONS.map((op) => (
-                  <option key={op.value} value={op.value}>
-                    {op.label}
-                  </option>
-                ))}
-              </select>
-              {option?.needsValue && (
-                <input
-                  value={draft.value}
-                  onChange={(e) => patchDraft(index, { value: e.target.value })}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") applyDrafts();
-                  }}
-                  placeholder={draft.op === "like" || draft.op === "notLike" ? "如 %关键字%" : "值"}
-                  className="w-40 rounded border border-neutral-300 bg-white px-1.5 py-1 text-xs dark:border-neutral-700 dark:bg-neutral-900"
-                />
-              )}
+    <div data-slot="browse-view" className="flex h-full flex-col bg-background">
+      {/* 三段式紧凑顶栏（Apple HIG §4.1） */}
+      <div className="flex h-[var(--density-toolbar-height)] shrink-0 items-center gap-2 border-b border-border bg-sidebar/50 px-3 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          <div
+            role="group"
+            aria-label="表视图模式"
+            className="inline-flex shrink-0 items-center rounded-lg bg-muted/90 p-0.5 ring-1 ring-border/70"
+          >
+            {(
+              [
+                { value: "data", label: "数据", icon: Table2Icon },
+                { value: "structure", label: "结构", icon: Columns3Icon },
+              ] as const
+            ).map(({ value, label, icon: Icon }) => (
               <button
+                key={value}
                 type="button"
-                onClick={() =>
-                  setDrafts((items) => items.filter((_, i) => i !== index))
-                }
-                aria-label="删除筛选"
-                className="rounded p-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-600 dark:hover:bg-neutral-800"
-              >
-                <XIcon className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          );
-        })}
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() =>
-              setDrafts((items) => [
-                ...items,
-                { column: columns[0] ?? "", op: "eq", value: "" },
-              ])
-            }
-            disabled={columns.length === 0}
-            className="flex items-center gap-0.5 rounded px-1.5 py-1 text-xs text-neutral-500 hover:bg-neutral-100 disabled:opacity-50 dark:hover:bg-neutral-800"
-          >
-            <PlusIcon className="h-3 w-3" />
-            筛选
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void (async () => {
-                if (!(await confirmIfDirty())) return;
-                if (pendingCount > 0) browseDiscardEdits(tab.id);
-                applyDrafts();
-              })();
-            }}
-            disabled={running}
-            className="rounded bg-blue-600 px-2 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            应用
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void (async () => {
-                if (!(await confirmIfDirty())) return;
-                if (pendingCount > 0) browseDiscardEdits(tab.id);
-                await browseRefresh(tab.id);
-              })();
-            }}
-            disabled={running}
-            aria-label="刷新"
-            title="按当前筛选 / 排序 / 分页重新查询"
-            className="rounded p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-600 disabled:opacity-50 dark:hover:bg-neutral-800"
-          >
-            <RefreshCwIcon className="h-3.5 w-3.5" />
-          </button>
-          {browse.filters.length > 0 && (
-            <span className="text-xs text-neutral-400">
-              已生效 {browse.filters.length} 个筛选
-            </span>
-          )}
-          {/* 编辑模式开关（FR-250）：仅显式主键表可进入 */}
-          {browse.editable && !readOnly && (
-            <button
-              type="button"
-              onClick={() => void handleToggleEditMode()}
-              className={cn(
-                "ml-1 flex items-center gap-1 rounded px-2 py-1 text-xs font-medium",
-                editMode
-                  ? "bg-amber-500 text-white hover:bg-amber-600"
-                  : "border border-neutral-300 text-neutral-600 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800",
-              )}
-            >
-              <PencilIcon className="h-3 w-3" />
-              {editMode ? "编辑中" : "编辑"}
-            </button>
-          )}
-          {readOnly && (
-            <span className="text-xs text-neutral-400" title="应用只读连接不可编辑">
-              应用只读
-            </span>
-          )}
-          {!browse.editable && !readOnly && (
-            <span className="text-xs text-neutral-400" title="仅带主键的表可编辑">
-              无主键，不可编辑
-            </span>
-          )}
-          {/* 数据 / 结构子视图切换（FR-251） */}
-          <div className="ml-1 flex overflow-hidden rounded border border-neutral-300 dark:border-neutral-700">
-            {(["data", "structure"] as const).map((view) => (
-              <button
-                key={view}
-                type="button"
-                onClick={() => setSubView(view)}
+                onClick={() => setSubView(value)}
+                aria-pressed={subView === value}
                 className={cn(
-                  "px-2 py-1 text-xs",
-                  subView === view
-                    ? "bg-neutral-700 text-white dark:bg-neutral-600"
-                    : "text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800",
+                  "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium transition-all",
+                  subView === value
+                    ? "bg-background text-foreground shadow-xs dark:bg-card"
+                    : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                {view === "data" ? "数据" : "结构"}
+                <Icon className="size-3" strokeWidth={1.75} />
+                {label}
               </button>
             ))}
           </div>
-          {/* CSV 导入（FR-252） */}
-          <button
-            type="button"
-            onClick={() => {
-              void (async () => {
-                if (!selectedDb) return;
-                try {
-                  const columns = await dbApi.listColumns(
-                    connectionId,
-                    selectedDb,
-                    driver === "postgresql" ? selectedSchema : null,
-                    browse.table,
-                  );
-                  setImportColumns(columns);
-                  setImportOpen(true);
-                } catch {
-                  // 列元数据拉取失败不打开对话框（错误由全局错误条兜底）
-                }
-              })();
-            }}
-            disabled={!selectedDb || editMode || readOnly}
-            className="rounded border border-neutral-300 px-2 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
-          >
-            导入 CSV
-          </button>
-          {/* 导出 SQL dump（FR-252）：当前表 DDL + 数据 */}
-          <button
-            type="button"
-            onClick={() => {
-              void (async () => {
-                if (!selectedDb) return;
-                const { save } = await import("@tauri-apps/plugin-dialog");
-                const path = await save({
-                  title: "导出 SQL dump",
-                  defaultPath: `${browse.table}.sql`,
-                  filters: [{ name: "SQL", extensions: ["sql"] }],
-                });
-                if (typeof path !== "string") return;
-                setDumpMsg(null);
-                setDumping(true);
-                try {
-                  const result = await dbApi.exportDump(connectionId, {
-                    database: selectedDb,
-                    schema: driver === "postgresql" ? selectedSchema : null,
-                    table: browse.table,
-                    path,
-                  });
-                  setDumpMsg(`已导出 ${result.rows} 行`);
-                } catch (e) {
-                  setDumpMsg(translateError(e));
-                } finally {
-                  setDumping(false);
-                }
-              })();
-            }}
-            disabled={!selectedDb || editMode || dumping}
-            title="导出当前表的建表 DDL 与数据为 SQL 文件"
-            className="rounded border border-neutral-300 px-2 py-1 text-xs text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
-          >
-            {dumping ? "导出中…" : "导出 SQL"}
-          </button>
-          {dumpMsg && (
-            <span className="text-xs text-neutral-400">{dumpMsg}</span>
-          )}
+
+          <ConnectionIdentityBadge
+            target={operationTarget}
+            variant="compact"
+            className="hidden min-w-0 sm:inline-flex"
+          />
         </div>
+
+        {subView === "data" && (
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              size="xs"
+              variant={
+                showFilterBar || browse.filters.length > 0 ? "secondary" : "ghost"
+              }
+              onClick={() => {
+                if (
+                  showFilterBar &&
+                  drafts.length === 0 &&
+                  browse.filters.length === 0
+                ) {
+                  setFilterBarOpen(false);
+                } else if (drafts.length === 0) {
+                  handleAddDraft();
+                } else {
+                  setFilterBarOpen((open) => !open);
+                }
+              }}
+              disabled={columns.length === 0 && drafts.length === 0}
+              className="gap-1"
+            >
+              <FilterIcon className="size-3" strokeWidth={1.75} />
+              筛选
+              {browse.filters.length > 0 && (
+                <Badge
+                  variant="default"
+                  size="xs"
+                  className="ml-0.5 tabular-nums"
+                >
+                  {browse.filters.length}
+                </Badge>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() =>
+                void runGuardedAction("刷新数据", () => browseRefresh(tab.id))
+              }
+              disabled={running}
+              aria-label="刷新"
+              title="按当前筛选 / 排序 / 分页重新查询"
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <RefreshCwIcon
+                className={cn("size-3.5", running && "animate-spin")}
+                strokeWidth={1.75}
+              />
+            </Button>
+          </div>
+        )}
+
+        {subView === "data" && (
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {dumpMsg && (
+              <span className="inline-flex max-w-44 items-center gap-1 truncate rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                <span className="truncate">{dumpMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setDumpMsg(null)}
+                  aria-label="关闭导出提示"
+                  className="shrink-0 hover:text-foreground"
+                >
+                  <XIcon className="size-3" strokeWidth={1.75} />
+                </button>
+              </span>
+            )}
+
+            {browse.editable && !readOnly && (
+              <button
+                type="button"
+                onClick={() => void handleToggleEditMode()}
+                aria-pressed={editMode}
+                className={cn(
+                  "inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium transition-all",
+                  editMode
+                    ? "bg-warning-subtle text-warning-foreground ring-1 ring-warning/35 hover:bg-warning/20"
+                    : "border border-input bg-background text-foreground shadow-2xs hover:bg-accent dark:bg-card/80",
+                )}
+              >
+                <PencilIcon className="size-3" strokeWidth={1.75} />
+                {editMode ? "编辑中" : "编辑"}
+              </button>
+            )}
+
+            {!browse.editable && !readOnly && (
+              <Badge
+                variant="muted"
+                size="xs"
+                title="仅带显式主键的表支持原位编辑"
+              >
+                无主键，不可编辑
+              </Badge>
+            )}
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!targetDb || dumping}
+                  className="gap-1"
+                >
+                  <DownloadIcon className="size-3" strokeWidth={1.75} />
+                  {dumping ? "导出中…" : "导入/导出"}
+                  <ChevronDownIcon
+                    className="size-3 opacity-70"
+                    strokeWidth={1.75}
+                  />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-44">
+                <DropdownMenuItem
+                  disabled={
+                    !targetDb || editMode || readOnly || pendingCount > 0
+                  }
+                  onSelect={() => void handleOpenImportCsv()}
+                >
+                  <UploadIcon className="size-3.5" strokeWidth={1.75} />
+                  导入 CSV…
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={!targetDb || editMode || dumping}
+                  onSelect={() => void handleExportSqlDump()}
+                >
+                  <FileCode2Icon className="size-3.5" strokeWidth={1.75} />
+                  导出 SQL dump…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        )}
       </div>
 
-      {/* 编辑模式操作条（FR-250）：dirty 计数 + 提交 / 放弃 */}
-      {editMode && (
-        <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-3 py-1.5 text-xs dark:border-amber-900/50 dark:bg-amber-950/30">
-          <span className="text-amber-700 dark:text-amber-300">
-            {pendingCount > 0
-              ? `未提交变更：新增 ${insertCount} / 修改 ${updateCount} / 删除 ${deleteCount}`
-              : "双击单元格编辑（Enter 保存 · Shift+Enter 置 NULL），或点“+ 新增行”"}
+      {/* 流式筛选条件条（仅数据视图展示） */}
+      {showFilterBar && (
+        <BrowseFilterBar
+          columns={columns}
+          drafts={drafts}
+          appliedFilters={browse.filters}
+          running={running}
+          onPatchDraft={patchDraft}
+          onRemoveDraft={(idx) =>
+            setDrafts((items) => items.filter((_, i) => i !== idx))
+          }
+          onAddDraft={handleAddDraft}
+          onClearAll={() =>
+            void runGuardedAction("清空筛选", async () => {
+              setDrafts([]);
+              setFilterBarOpen(false);
+              await browseSetFilters(tab.id, []);
+            })
+          }
+          onApply={() =>
+            void runGuardedAction("应用筛选", () =>
+              browseSetFilters(tab.id, normalizeFilters(drafts)),
+            )
+          }
+        />
+      )}
+
+      {/* 退出编辑态但仍有未提交草稿提醒条 */}
+      {subView === "data" && !editMode && pendingCount > 0 && (
+        <RetainedDraftBanner
+          pendingCount={pendingCount}
+          insertCount={insertCount}
+          updateCount={updateCount}
+          deleteCount={deleteCount}
+          submitting={browse.submitting}
+          onResumeEdit={() => browseSetEditMode(tab.id, true)}
+          onDiscard={() => void handleDiscard()}
+        />
+      )}
+
+      {/* 编辑态轻提示条 */}
+      {subView === "data" && editMode && pendingCount === 0 && (
+        <div className="flex items-center gap-2 border-b border-warning/25 bg-warning-subtle/45 px-3 py-1 text-[11px] text-warning-foreground">
+          <span>
+            双击单元格或按 F2 编辑 · Enter 保存 · Shift+Enter 置 NULL · Esc 取消 · 底部可「+ 新增行」
           </span>
-          <button
-            type="button"
-            onClick={() => void handleCommit()}
-            disabled={pendingCount === 0 || browse.submitting}
-            className="ml-auto flex items-center gap-1 rounded bg-emerald-600 px-2 py-1 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-          >
-            <CheckIcon className="h-3 w-3" />
-            {browse.submitting ? "提交中…" : "提交"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleDiscard()}
-            disabled={pendingCount === 0 || browse.submitting}
-            className="rounded border border-neutral-300 px-2 py-1 text-neutral-600 hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-800"
-          >
-            放弃
-          </button>
         </div>
       )}
 
-      {/* 结果表格（列头点击排序；编辑模式下用可编辑表格；结构子视图展示结构） */}
-      <div className="min-h-0 flex-1">
-        {subView === "structure" && selectedDb ? (
+      {/* 主内容区 */}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        {subView === "structure" && targetDb ? (
           <TableStructureView
-            connectionId={connectionId}
+            connectionId={targetConnId}
             driver={driver}
-            database={selectedDb}
-            schema={driver === "postgresql" ? selectedSchema : null}
+            database={targetDb}
+            schema={targetSchema}
             table={browse.table}
             tableType={tableType}
           />
@@ -463,7 +570,7 @@ export function BrowseView({
           editMode ? (
             <EditableTable
               rowSet={tab.rowSet}
-              connectionId={connectionId}
+              connectionId={targetConnId}
               pkColumns={browse.pkColumns}
               pendingEdits={browse.pendingEdits}
               onCellEdit={(rowKey, column, value) =>
@@ -475,7 +582,7 @@ export function BrowseView({
           ) : (
             <ResultTable
               rowSet={tab.rowSet}
-              connectionId={connectionId}
+              connectionId={targetConnId}
               sort={browse.order}
               onSort={toggleSort}
               constraints={constraintsByTable[browse.table] ?? []}
@@ -487,97 +594,80 @@ export function BrowseView({
                     op: "eq",
                     value: filter.value,
                   })),
+                  { database: targetDb, schema: targetSchema },
                 );
               }}
             />
           )
         ) : (
-          <p className="p-4 text-sm text-neutral-500">
-            {running ? "加载中…" : "暂无数据"}
-          </p>
+          <div className="flex h-full items-center justify-center p-6 text-xs text-muted-foreground">
+            {running ? "正在加载表数据…" : "暂无数据"}
+          </div>
         )}
-      </div>      {tab.queryErrorMsg && (
-        <p className="border-t border-neutral-200 px-3 py-1.5 text-xs text-red-600 dark:border-neutral-800 dark:text-red-300">
-          {tab.queryErrorMsg}
-        </p>
-      )}
 
-      {/* 分页器 */}
-      <div className="flex items-center gap-2 border-t border-neutral-200 px-3 py-1.5 text-xs dark:border-neutral-800">
-        <button
-          type="button"
-          onClick={() => {
-            void (async () => {
-              if (!(await confirmIfDirty())) return;
-              if (pendingCount > 0) browseDiscardEdits(tab.id);
-              await browseSetPage(tab.id, browse.page - 1);
-            })();
-          }}
-          disabled={browse.page === 0 || running}
-          className={cn(
-            "rounded border border-neutral-300 px-2 py-0.5 hover:bg-neutral-100 disabled:opacity-50",
-            "dark:border-neutral-700 dark:hover:bg-neutral-800",
-          )}
-        >
-          上一页
-        </button>
-        <span className="text-neutral-500 dark:text-neutral-400">
-          第 {browse.page + 1}
-          {totalPages !== null && ` / ${totalPages}`} 页
-          {browse.total !== null && `（共 ${browse.total} 行）`}
-          {browse.total === null && "（总行数未知）"}
-        </span>
-        <button
-          type="button"
-          onClick={() => {
-            void (async () => {
-              if (!(await confirmIfDirty())) return;
-              if (pendingCount > 0) browseDiscardEdits(tab.id);
-              await browseSetPage(tab.id, browse.page + 1);
-            })();
-          }}
-          disabled={!browse.hasNextPage || running}
-          className={cn(
-            "rounded border border-neutral-300 px-2 py-0.5 hover:bg-neutral-100 disabled:opacity-50",
-            "dark:border-neutral-700 dark:hover:bg-neutral-800",
-          )}
-        >
-          下一页
-        </button>
-        <select
-          value={browse.pageSize}
-          onChange={(e) => {
-            void (async () => {
-              if (!(await confirmIfDirty())) return;
-              if (pendingCount > 0) browseDiscardEdits(tab.id);
-              await browseSetPageSize(tab.id, Number(e.target.value));
-            })();
-          }}
-          disabled={running}
-          aria-label="每页行数"
-          className="ml-auto rounded border border-neutral-300 bg-white px-1.5 py-0.5 dark:border-neutral-700 dark:bg-neutral-900"
-        >
-          {PAGE_SIZE_OPTIONS.map((size) => (
-            <option key={size} value={size}>
-              {size} 行 / 页
-            </option>
-          ))}
-        </select>
+        {subView === "data" && editMode && pendingCount > 0 && (
+          <DirtyActionPill
+            insertCount={insertCount}
+            updateCount={updateCount}
+            deleteCount={deleteCount}
+            submitting={browse.submitting}
+            onDiscard={() => void handleDiscard()}
+            onCommit={() => void handleCommit()}
+          />
+        )}
       </div>
 
-      {/* CSV 导入对话框（FR-252） */}
-      {selectedDb && (
+      {/* 错误提示条 */}
+      {tab.queryErrorMsg && (
+        <div
+          role="alert"
+          className="flex items-center gap-1.5 border-t border-danger/25 bg-danger-subtle/50 px-3 py-1.5 text-xs text-danger-foreground"
+        >
+          <AlertCircleIcon className="size-3.5 shrink-0" strokeWidth={1.75} />
+          <span className="min-w-0 truncate">{tab.queryErrorMsg}</span>
+        </div>
+      )}
+
+      {/* 分页器（结构子视图隐藏） */}
+      {subView === "data" && (
+        <BrowsePaginationBar
+          page={browse.page}
+          total={browse.total}
+          totalPages={totalPages}
+          pageSize={browse.pageSize}
+          hasNextPage={browse.hasNextPage}
+          running={running}
+          onPrevPage={() =>
+            void runGuardedAction("翻到上一页", () =>
+              browseSetPage(tab.id, browse.page - 1),
+            )
+          }
+          onNextPage={() =>
+            void runGuardedAction("翻到下一页", () =>
+              browseSetPage(tab.id, browse.page + 1),
+            )
+          }
+          onChangePageSize={(size) =>
+            void runGuardedAction("切换每页行数", () =>
+              browseSetPageSize(tab.id, size),
+            )
+          }
+        />
+      )}
+
+      {/* CSV 导入对话框（FR-252）：刷新已在 ImportCsvDialog 内部调用 browseRefresh，此处严禁重复触发 */}
+      {targetDb && (
         <ImportCsvDialog
           open={importOpen}
-          connectionId={connectionId}
+          connectionId={targetConnId}
           driver={driver}
-          database={selectedDb}
-          schema={driver === "postgresql" ? selectedSchema : null}
+          database={targetDb}
+          schema={targetSchema}
           table={browse.table}
           tableColumns={importColumns}
           onOpenChange={setImportOpen}
           onImported={() => {
-            // 导入成功后刷新当前页（可能回到已有 dirty 时需先确认——导入按钮在编辑模式下已禁用）
+            // ImportCsvDialog 内部已负责调用 browseRefresh，避免重复请求
           }}
         />
       )}

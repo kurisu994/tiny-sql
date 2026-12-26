@@ -20,17 +20,25 @@ export const QUICK_CHART_SAMPLE_LIMIT = 500;
 /** 默认最多绘制的数据点数 */
 export const QUICK_CHART_MAX_POINTS = 200;
 
-/** 显式配色表（纯 Hex，禁止 var(--...)） */
+/** Apple Charts 显式配色表（纯小写 Hex，严禁使用 var(--...)） */
 export const QUICK_CHART_PALETTE = [
-  "#2563eb", // blue-600
-  "#16a34a", // green-600
-  "#ea580c", // orange-600
-  "#9333ea", // purple-600
-  "#0891b2", // cyan-600
-  "#dc2626", // red-600
-  "#ca8a04", // yellow-600
-  "#db2777", // pink-600
+  "#007aff", // Apple Blue
+  "#34c759", // Apple Green
+  "#ff9500", // Apple Orange
+  "#af52de", // Apple Purple
+  "#5ac8fa", // Apple Cyan
+  "#ff3b30", // Apple Red
+  "#ffcc00", // Apple Yellow
+  "#ff2d55", // Apple Pink
 ] as const;
+
+/** 直角坐标系绘图内边距常量（供 SVG 渲染与交互 Hover 提示对齐） */
+export const QUICK_CHART_CARTESIAN_PADDING = {
+  left: 64,
+  right: 24,
+  top: 40,
+  bottom: 52,
+} as const;
 
 /** 基于列索引的唯一列信息（防止 JOIN 同名列冲突） */
 export interface ChartColumnInfo {
@@ -522,14 +530,27 @@ function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
+/**
+ * 格式化坐标轴与图表合计数值：
+ * - 大数缩写为 k / M；
+ * - 极小非零数（|v| < 0.01）保留 3 位有效数字，避免如 0.001 + 0.002 被舍入显示成 0。
+ */
 function formatAxisNumber(value: number): string {
-  if (Math.abs(value) >= 1_000_000) {
+  const abs = Math.abs(value);
+  if (abs === 0) return "0";
+  if (abs >= 1_000_000) {
     return `${(value / 1_000_000).toFixed(1)}M`;
   }
-  if (Math.abs(value) >= 10_000) {
+  if (abs >= 10_000) {
     return `${(value / 1_000).toFixed(1)}k`;
   }
   if (Number.isInteger(value)) return String(value);
+  if (abs < 0.01) {
+    if (abs >= 1e-4) {
+      return Number(value.toPrecision(3)).toString();
+    }
+    return value.toExponential(2).replace(/\.?0+e/, "e");
+  }
   return Number(value.toFixed(2)).toString();
 }
 
@@ -553,14 +574,16 @@ export function serializeQuickChartSvg(
   const height = options.height ?? 360;
   const dark = options.dark ?? false;
 
-  const bg = dark ? "#0f172a" : "#ffffff";
-  const fg = dark ? "#e2e8f0" : "#1e293b";
-  const muted = dark ? "#94a3b8" : "#64748b";
-  const gridColor = dark ? "#1e293b" : "#e2e8f0";
-  const axisColor = dark ? "#475569" : "#94a3b8";
+  // 浅色背景严格保持小写 #ffffff（单测与自包含 SVG 导出契约）；暗色对齐 Apple 深色卡片 #1c1c1e
+  const bg = dark ? "#1c1c1e" : "#ffffff";
+  const fg = dark ? "#f5f5f7" : "#1d1d1f";
+  const muted = dark ? "#98989f" : "#6e6e73";
+  const gridColor = dark ? "#2c2c30" : "#ebebf0";
+  const axisColor = dark ? "#48484a" : "#c7c7cc";
   const fontFamily =
-    "-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica Neue, Arial, sans-serif";
+    "-apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Segoe UI, Helvetica Neue, Arial, sans-serif";
 
+  const defs: string[] = [];
   const elements: string[] = [];
   elements.push(
     `<rect x="0" y="0" width="${width}" height="${height}" fill="${bg}" />`,
@@ -584,9 +607,10 @@ export function serializeQuickChartSvg(
       fontFamily,
     });
   } else {
-    renderCartesianSvg(elements, result, {
+    renderCartesianSvg(defs, elements, result, {
       width,
       height,
+      bg,
       fg,
       muted,
       gridColor,
@@ -595,15 +619,18 @@ export function serializeQuickChartSvg(
     });
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${elements.join("")}</svg>`;
+  const defsMarkup = defs.length > 0 ? `<defs>${defs.join("")}</defs>` : "";
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${defsMarkup}${elements.join("")}</svg>`;
 }
 
 function renderCartesianSvg(
+  defs: string[],
   elements: string[],
   result: ChartSeriesResult,
   theme: {
     width: number;
     height: number;
+    bg: string;
     fg: string;
     muted: string;
     gridColor: string;
@@ -611,27 +638,27 @@ function renderCartesianSvg(
     fontFamily: string;
   },
 ) {
-  const { width, height, fg, muted, gridColor, axisColor, fontFamily } = theme;
-  const padLeft = 64;
-  const padRight = 24;
-  const padTop = 36;
-  const padBottom = 54;
+  const { width, height, bg, fg, muted, gridColor, axisColor, fontFamily } = theme;
+  const padLeft = QUICK_CHART_CARTESIAN_PADDING.left;
+  const padRight = QUICK_CHART_CARTESIAN_PADDING.right;
+  const padTop = QUICK_CHART_CARTESIAN_PADDING.top;
+  const padBottom = QUICK_CHART_CARTESIAN_PADDING.bottom;
   const plotW = Math.max(40, width - padLeft - padRight);
   const plotH = Math.max(40, height - padTop - padBottom);
 
-  // 图例（顶部一行）
+  // 图例（顶部一行，圆点标识）
   let legendX = padLeft;
   for (let sIdx = 0; sIdx < result.series.length; sIdx += 1) {
     const item = result.series[sIdx];
     const color = QUICK_CHART_PALETTE[sIdx % QUICK_CHART_PALETTE.length];
     const label = truncateText(item.name, 18);
     elements.push(
-      `<rect x="${legendX}" y="11" width="10" height="10" rx="2" fill="${color}" />`,
+      `<rect x="${legendX}" y="13" width="10" height="10" rx="3" fill="${color}" />`,
     );
     elements.push(
-      `<text x="${legendX + 15}" y="20" font-family="${fontFamily}" font-size="11" fill="${fg}">${escapeXml(label)}</text>`,
+      `<text x="${legendX + 15}" y="22" font-family="${fontFamily}" font-size="11" font-weight="500" fill="${fg}">${escapeXml(label)}</text>`,
     );
-    legendX += 28 + label.length * 7;
+    legendX += 30 + label.length * 7;
     if (legendX > width - 80) break;
   }
 
@@ -658,25 +685,22 @@ function renderCartesianSvg(
   const yOf = (val: number) =>
     padTop + plotH - ((val - minVal) / (maxVal - minVal)) * plotH;
 
-  // 水平网格线 + Y 轴刻度
+  // 水平极细网格线 + Y 轴刻度
   const tickCount = 4;
   for (let t = 0; t <= tickCount; t += 1) {
     const ratio = t / tickCount;
     const val = minVal + (maxVal - minVal) * ratio;
     const y = yOf(val);
     elements.push(
-      `<line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${padLeft + plotW}" y2="${y.toFixed(1)}" stroke="${gridColor}" stroke-width="1" />`,
+      `<line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${padLeft + plotW}" y2="${y.toFixed(1)}" stroke="${gridColor}" stroke-width="1" stroke-dasharray="${t === 0 ? "none" : "3,3"}" />`,
     );
     elements.push(
-      `<text x="${padLeft - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-family="${fontFamily}" font-size="10" fill="${muted}">${escapeXml(formatAxisNumber(val))}</text>`,
+      `<text x="${padLeft - 10}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-family="${fontFamily}" font-size="10" fill="${muted}">${escapeXml(formatAxisNumber(val))}</text>`,
     );
   }
 
-  // 坐标轴线
+  // 基线（克制隐藏左纵轴重实线，仅保留柔和基线，贴近 Apple Charts）
   const baselineY = yOf(Math.min(Math.max(0, minVal), maxVal));
-  elements.push(
-    `<line x1="${padLeft}" y1="${padTop}" x2="${padLeft}" y2="${padTop + plotH}" stroke="${axisColor}" stroke-width="1" />`,
-  );
   elements.push(
     `<line x1="${padLeft}" y1="${baselineY.toFixed(1)}" x2="${padLeft + plotW}" y2="${baselineY.toFixed(1)}" stroke="${axisColor}" stroke-width="1" />`,
   );
@@ -686,7 +710,7 @@ function renderCartesianSvg(
 
   if (result.type === "bar") {
     const seriesCount = result.series.length;
-    const groupWidth = Math.max(4, stepX * 0.72);
+    const groupWidth = Math.max(4, stepX * 0.68);
     const barWidth = Math.max(2, groupWidth / Math.max(1, seriesCount));
     for (let i = 0; i < count; i += 1) {
       const groupLeft = padLeft + i * stepX + (stepX - groupWidth) / 2;
@@ -698,13 +722,15 @@ function renderCartesianSvg(
         const top = Math.min(valY, baselineY);
         const barH = Math.max(1, Math.abs(baselineY - valY));
         const x = groupLeft + sIdx * barWidth;
+        const w = Math.max(1.5, barWidth - 1.5);
+        const rx = Math.min(3.5, w / 2, barH / 2);
         elements.push(
-          `<rect x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${Math.max(1.5, barWidth - 1).toFixed(1)}" height="${barH.toFixed(1)}" rx="1" fill="${color}" />`,
+          `<rect x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${w.toFixed(1)}" height="${barH.toFixed(1)}" rx="${rx.toFixed(1)}" fill="${color}" />`,
         );
       }
     }
   } else {
-    // 折线图
+    // 折线图：带内联线性渐变微透明面积填充（纯内联 SVG，零 CSS 变量）
     const xOf = (i: number) =>
       count === 1
         ? padLeft + plotW / 2
@@ -713,34 +739,49 @@ function renderCartesianSvg(
     for (let sIdx = 0; sIdx < result.series.length; sIdx += 1) {
       const item = result.series[sIdx];
       const color = QUICK_CHART_PALETTE[sIdx % QUICK_CHART_PALETTE.length];
-      let segment: string[] = [];
+      const gradId = `qc-area-${sIdx}`;
+      defs.push(
+        `<linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${color}" stop-opacity="0.16" /><stop offset="100%" stop-color="${color}" stop-opacity="0.01" /></linearGradient>`,
+      );
+
+      let segment: { x: number; y: number }[] = [];
+      const flushSegment = () => {
+        if (segment.length < 2) {
+          segment = [];
+          return;
+        }
+        const first = segment[0];
+        const last = segment[segment.length - 1];
+        const pointsAttr = segment
+          .map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+          .join(" ");
+        const areaPoints = `${first.x.toFixed(1)},${baselineY.toFixed(1)} ${pointsAttr} ${last.x.toFixed(1)},${baselineY.toFixed(1)}`;
+        elements.push(
+          `<polygon fill="url(#${gradId})" points="${areaPoints}" />`,
+        );
+        elements.push(
+          `<polyline fill="none" stroke="${color}" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round" points="${pointsAttr}" />`,
+        );
+        segment = [];
+      };
+
       for (let i = 0; i < count; i += 1) {
         const val = item.values[i];
         if (val === null || val === undefined) {
-          if (segment.length >= 2) {
-            elements.push(
-              `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${segment.join(" ")}" />`,
-            );
-          }
-          segment = [];
+          flushSegment();
           continue;
         }
-        const x = xOf(i);
-        const y = yOf(val);
-        segment.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+        segment.push({ x: xOf(i), y: yOf(val) });
       }
-      if (segment.length >= 2) {
-        elements.push(
-          `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${segment.join(" ")}" />`,
-        );
-      }
-      // 点较少时标出圆点
+      flushSegment();
+
+      // 点较少时标出带背景描边的精致圆点
       if (count <= 40) {
         for (let i = 0; i < count; i += 1) {
           const val = item.values[i];
           if (val === null || val === undefined) continue;
           elements.push(
-            `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(val).toFixed(1)}" r="3" fill="${color}" />`,
+            `<circle cx="${xOf(i).toFixed(1)}" cy="${yOf(val).toFixed(1)}" r="3.2" fill="${color}" stroke="${bg}" stroke-width="1.5" />`,
           );
         }
       }
@@ -759,7 +800,7 @@ function renderCartesianSvg(
           : padLeft + (i / (count - 1)) * plotW;
     const text = truncateText(result.labels[i] ?? "", 12);
     elements.push(
-      `<text x="${x.toFixed(1)}" y="${padTop + plotH + 18}" text-anchor="middle" font-family="${fontFamily}" font-size="10" fill="${muted}">${escapeXml(text)}</text>`,
+      `<text x="${x.toFixed(1)}" y="${padTop + plotH + 20}" text-anchor="middle" font-family="${fontFamily}" font-size="10" fill="${muted}">${escapeXml(text)}</text>`,
     );
   }
 }
@@ -807,8 +848,9 @@ function renderPieSvg(
       : sorted;
 
   const cx = Math.min(width * 0.34, 230);
-  const cy = height / 2 + 6;
-  const r = Math.min(cx - 28, height / 2 - 28);
+  const cy = height / 2 + 8;
+  const r = Math.min(cx - 26, height / 2 - 30);
+  const innerR = Math.max(24, Math.round(r * 0.56));
 
   elements.push(
     `<text x="${cx}" y="22" text-anchor="middle" font-family="${fontFamily}" font-size="12" font-weight="600" fill="${fg}">${escapeXml(series.name)}</text>`,
@@ -821,7 +863,7 @@ function renderPieSvg(
     const angle = (slice.value / total) * Math.PI * 2;
     if (slices.length === 1 || angle >= Math.PI * 2 - 0.0001) {
       elements.push(
-        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="${bg}" stroke-width="1.5" />`,
+        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="${bg}" stroke-width="2" />`,
       );
     } else {
       const endAngle = currentAngle + angle;
@@ -832,22 +874,33 @@ function renderPieSvg(
       const largeArc = angle > Math.PI ? 1 : 0;
       const d = `M ${cx.toFixed(2)} ${cy.toFixed(2)} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
       elements.push(
-        `<path d="${d}" fill="${color}" stroke="${bg}" stroke-width="1.5" />`,
+        `<path d="${d}" fill="${color}" stroke="${bg}" stroke-width="2" />`,
       );
     }
     currentAngle += angle;
   }
 
+  // Apple Donut 环形内切圆 + 当前展示数据合计标注（避免误导为全库汇总）
+  elements.push(
+    `<circle cx="${cx}" cy="${cy}" r="${innerR}" fill="${bg}" />`,
+  );
+  elements.push(
+    `<text x="${cx}" y="${(cy - 3).toFixed(1)}" text-anchor="middle" font-family="${fontFamily}" font-size="16" font-weight="600" fill="${fg}">${escapeXml(formatAxisNumber(total))}</text>`,
+  );
+  elements.push(
+    `<text x="${cx}" y="${(cy + 14).toFixed(1)}" text-anchor="middle" font-family="${fontFamily}" font-size="10" fill="${muted}">当前展示合计</text>`,
+  );
+
   // 右侧图例
   const legendX = cx + r + 36;
-  let legendY = 44;
+  let legendY = 46;
   for (let i = 0; i < slices.length && legendY < height - 16; i += 1) {
     const slice = slices[i];
     const color = QUICK_CHART_PALETTE[i % QUICK_CHART_PALETTE.length];
     const pct = ((slice.value / total) * 100).toFixed(1);
     const label = `${truncateText(slice.label, 18)} (${pct}%)`;
     elements.push(
-      `<rect x="${legendX}" y="${legendY - 9}" width="10" height="10" rx="2" fill="${color}" />`,
+      `<rect x="${legendX}" y="${legendY - 9}" width="10" height="10" rx="3" fill="${color}" />`,
     );
     elements.push(
       `<text x="${legendX + 16}" y="${legendY}" font-family="${fontFamily}" font-size="11" fill="${fg}">${escapeXml(label)}</text>`,

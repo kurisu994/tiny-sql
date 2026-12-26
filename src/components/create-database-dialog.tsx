@@ -1,7 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  DatabaseIcon,
+} from "lucide-react";
 
+import { SqlPreviewTray } from "@/components/ddl/sql-preview-tray";
+import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
+import { createOperationTarget } from "@/components/shared/operation-target";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,13 +18,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-} from "@/components/ui/tabs";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/select";
+import { connectionEnv } from "@/lib/connection-meta";
 import { translateError, type StoredConnection } from "@/lib/tauri-api";
+import { useConfirmStore } from "@/stores/confirm-store";
 import { useSessionStore } from "@/stores/session-store";
 
 const CHARSET_OPTIONS = [
@@ -42,18 +48,25 @@ const CHARSET_OPTIONS = [
   },
 ] as const;
 
-interface CreateDatabaseDialogProps {
+/** CreateDatabaseDialog 公开属性契约 */
+export interface CreateDatabaseDialogProps {
   open: boolean;
   connection: StoredConnection | null;
   onOpenChange: (open: boolean) => void;
 }
 
+/**
+ * 新建数据库对话框（Apple macOS 紧凑 Sheet 风格，sm:max-w-md / 448px）：
+ * - 统一垂直标签排版（无英文冒号），同屏内联 3 行实时 CREATE DATABASE 预览；
+ * - 生产环境连接下显式标示并在创建前走全局确认队列保护。
+ */
 export function CreateDatabaseDialog({
   open,
   connection,
   onOpenChange,
 }: CreateDatabaseDialogProps) {
   const createDatabase = useSessionStore((s) => s.createDatabase);
+  const confirm = useConfirmStore((s) => s.confirm);
   const [name, setName] = useState("");
   const [charset, setCharset] = useState("");
   const [collation, setCollation] = useState("");
@@ -79,6 +92,17 @@ export function CreateDatabaseDialog({
     () => buildCreateDatabaseSqlPreview(name, charset, collation),
     [name, charset, collation],
   );
+  const operationTarget = useMemo(
+    () =>
+      connection
+        ? createOperationTarget(connection, {
+            database: name.trim() || null,
+          })
+        : null,
+    [connection, name],
+  );
+
+  const isProd = connectionEnv(connection) === "prod";
   const canSubmit = name.trim().length > 0 && !saving && connection !== null;
 
   function updateCharset(next: string) {
@@ -95,6 +119,19 @@ export function CreateDatabaseDialog({
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!connection || !canSubmit) return;
+
+    if (isProd) {
+      const ok = await confirm({
+        title: "在生产连接新建数据库",
+        message: `即将在生产环境连接「${connection.name}」下新建数据库「${name.trim()}」，确定继续吗？`,
+        sql: sqlPreview,
+        target: operationTarget,
+        confirmText: "创建数据库",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+
     setSaving(true);
     setError(null);
     try {
@@ -113,60 +150,107 @@ export function CreateDatabaseDialog({
 
   return (
     <Dialog open={open && connection !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl" showCloseButton={false}>
+      <DialogContent size="md" showCloseButton={false}>
         <form onSubmit={onSubmit} className="flex flex-col gap-4">
           <DialogHeader>
-            <DialogTitle>新建数据库</DialogTitle>
+            <div className="flex items-center gap-2">
+              <DatabaseIcon
+                className="size-4 text-primary-accent"
+                strokeWidth={1.75}
+              />
+              <DialogTitle>新建数据库</DialogTitle>
+            </div>
+            {operationTarget && (
+              <ConnectionIdentityBadge
+                target={operationTarget}
+                variant="sheet"
+                className="mt-1"
+              />
+            )}
           </DialogHeader>
 
-          <Tabs defaultValue="general">
-            <TabsList className="grid w-48 grid-cols-2">
-              <TabsTrigger value="general">常规</TabsTrigger>
-              <TabsTrigger value="sql">SQL 预览</TabsTrigger>
-            </TabsList>
+          <div className="flex flex-col gap-3 text-xs">
+            <label className="flex flex-col gap-1.5">
+              <span className="font-medium text-foreground">数据库名称</span>
+              <Input
+                autoFocus
+                sizeVariant="sm"
+                value={name}
+                disabled={saving}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如 app_analytics"
+                spellCheck={false}
+                className="font-mono"
+              />
+            </label>
 
-            <TabsContent value="general">
-              <div className="mx-auto flex w-full max-w-xl flex-col gap-3 py-2">
-                <LabeledInput
-                  label="数据库名称"
-                  value={name}
-                  onChange={setName}
-                  autoFocus
-                />
-                <LabeledSelect
-                  label="字符集"
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1.5">
+                <span className="font-medium text-foreground">字符集</span>
+                <NativeSelect
+                  sizeVariant="sm"
+                  wrapperClassName="w-full"
                   value={charset}
-                  onChange={updateCharset}
-                  options={CHARSET_OPTIONS.map((option) => ({
-                    value: option.value,
-                    label: option.label,
-                  }))}
-                />
-                <LabeledSelect
-                  label="排序规则"
+                  disabled={saving}
+                  onChange={(e) => updateCharset(e.target.value)}
+                >
+                  <option value="">服务器默认</option>
+                  {CHARSET_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </label>
+
+              <label className="flex flex-col gap-1.5">
+                <span className="font-medium text-foreground">排序规则</span>
+                <NativeSelect
+                  sizeVariant="sm"
+                  wrapperClassName="w-full"
                   value={collation}
-                  onChange={setCollation}
-                  options={collationOptions.map((value) => ({
-                    value,
-                    label: value,
-                  }))}
-                  disabled={charset === ""}
+                  disabled={saving || charset === ""}
+                  onChange={(e) => setCollation(e.target.value)}
+                >
+                  <option value="">服务器默认</option>
+                  {collationOptions.map((value) => (
+                    <option key={value} value={value}>
+                      {value}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </label>
+            </div>
+
+            {isProd && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-danger/25 bg-danger-subtle/50 px-2.5 py-1.5 text-[11px] text-danger-foreground">
+                <AlertTriangleIcon
+                  className="size-3.5 shrink-0"
+                  strokeWidth={1.75}
                 />
+                <span>当前目标为生产环境连接，提交前会要求二次确认。</span>
               </div>
-            </TabsContent>
+            )}
 
-            <TabsContent value="sql">
-              <pre className="min-h-36 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-3 font-mono text-xs leading-5 text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-200">
-                {sqlPreview}
-              </pre>
-            </TabsContent>
-          </Tabs>
+            {/* 同屏可折叠实时 SQL 预览 */}
+            <SqlPreviewTray
+              sql={sqlPreview}
+              maxHeightClassName="max-h-24"
+            />
 
-          {error && (
-            <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">
-              {error}
-            </p>
-          )}
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
+              >
+                <AlertCircleIcon
+                  className="mt-0.5 size-3.5 shrink-0"
+                  strokeWidth={1.75}
+                />
+                <span>{error}</span>
+              </div>
+            )}
+          </div>
 
           <DialogFooter>
             <Button
@@ -178,70 +262,12 @@ export function CreateDatabaseDialog({
               取消
             </Button>
             <Button type="submit" disabled={!canSubmit}>
-              {saving ? "创建中…" : "好"}
+              {saving ? "创建中…" : "创建数据库"}
             </Button>
           </DialogFooter>
         </form>
       </DialogContent>
     </Dialog>
-  );
-}
-
-function LabeledInput({
-  label,
-  value,
-  onChange,
-  autoFocus,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  autoFocus?: boolean;
-}) {
-  return (
-    <label className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 text-sm">
-      <span className="text-right font-medium">{label}:</span>
-      <input
-        autoFocus={autoFocus}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        spellCheck={false}
-        className="h-9 rounded-md border border-neutral-300 bg-white px-2 outline-none focus:border-blue-500 focus:ring-3 focus:ring-blue-500/20 dark:border-neutral-700 dark:bg-neutral-950"
-      />
-    </label>
-  );
-}
-
-function LabeledSelect({
-  label,
-  value,
-  onChange,
-  options,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  options: Array<{ value: string; label: string }>;
-  disabled?: boolean;
-}) {
-  return (
-    <label className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 text-sm">
-      <span className="text-right font-medium">{label}:</span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        disabled={disabled}
-        className="h-9 rounded-md border border-neutral-300 bg-white px-2 outline-none focus:border-blue-500 focus:ring-3 focus:ring-blue-500/20 disabled:bg-neutral-100 disabled:text-neutral-400 dark:border-neutral-700 dark:bg-neutral-950 dark:disabled:bg-neutral-900"
-      >
-        <option value="">服务器默认</option>
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-    </label>
   );
 }
 

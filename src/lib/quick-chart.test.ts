@@ -336,6 +336,59 @@ describe("serializeQuickChartSvg", () => {
     expect(parsed.querySelector("parsererror")).toBeNull();
     expect(parsed.documentElement.tagName.toLowerCase()).toBe("svg");
   });
+
+  it("暗色模式使用 Apple #1c1c1e 背景且不含 CSS 变量，饼图采用环形合计标注", () => {
+    const series = buildChartSeries(
+      {
+        columns: ["cat", "amount"],
+        rows: [
+          ["A", "40"],
+          ["B", "60"],
+        ],
+        truncated: false,
+      },
+      {
+        type: "pie",
+        dimensionColumn: "cat",
+        valueColumns: ["amount"],
+      },
+    );
+
+    const darkSvg = serializeQuickChartSvg(series, {
+      width: 720,
+      height: 320,
+      dark: true,
+    });
+    expect(darkSvg).toContain(
+      '<rect x="0" y="0" width="720" height="320" fill="#1c1c1e"',
+    );
+    expect(darkSvg).toContain("当前展示合计");
+    expect(darkSvg).not.toContain("#0f172a");
+    expect(darkSvg).not.toContain("var(--");
+    expect(darkSvg).not.toContain("class=");
+  });
+
+  it("极小非零合计（如 0.001 + 0.002）保留有效数字，不舍入为 0", () => {
+    const series = buildChartSeries(
+      {
+        columns: ["cat", "ratio"],
+        rows: [
+          ["A", "0.001"],
+          ["B", "0.002"],
+        ],
+        truncated: false,
+      },
+      {
+        type: "pie",
+        dimensionColumn: "cat",
+        valueColumns: ["ratio"],
+      },
+    );
+
+    const svg = serializeQuickChartSvg(series, { width: 720, height: 320 });
+    expect(svg).toContain(">0.003<");
+    expect(svg).not.toContain(">0<");
+  });
 });
 
 describe("ResultTable Quick Chart toggle", () => {
@@ -368,5 +421,31 @@ describe("ResultTable Quick Chart toggle", () => {
     expect(chartBtn).toBeInTheDocument();
     fireEvent.click(chartBtn);
     expect(screen.getByRole("button", { name: "复制 PNG" })).toBeInTheDocument();
+  });
+
+  it("方向键移动 activeCell 后按 Enter 打开新游标单元格检查器，而非旧焦点单元格", () => {
+    render(
+      createElement(ResultTable, {
+        rowSet,
+        connectionId: "c1",
+      }),
+    );
+
+    const firstCell = screen.getByTitle("2026-01-01");
+    firstCell.focus();
+    fireEvent.click(firstCell);
+    // 右移到 count 列 "10"，再下移到第 2 行 "20"
+    fireEvent.keyDown(firstCell, { key: "ArrowRight" });
+    const cell01 = screen.getByTitle("10");
+    expect(document.activeElement).toBe(cell01);
+    fireEvent.keyDown(cell01, { key: "ArrowDown" });
+    const cell11 = screen.getByTitle("20");
+    expect(document.activeElement).toBe(cell11);
+    fireEvent.keyDown(cell11, { key: "Enter" });
+
+    const inspector = screen.getByRole("complementary", {
+      name: "单元格检查器：count",
+    });
+    expect(inspector).toHaveTextContent("20");
   });
 });

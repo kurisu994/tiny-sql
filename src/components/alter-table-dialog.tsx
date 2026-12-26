@@ -1,22 +1,31 @@
 "use client";
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { PlusIcon, Trash2Icon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  InfoIcon,
+  KeyRoundIcon,
+  PencilIcon,
+  PlusIcon,
+  Trash2Icon,
+  Undo2Icon,
+} from "lucide-react";
 
+import { typeOptionsForDriver } from "@/components/ddl/column-types";
+import { SqlPreviewTray } from "@/components/ddl/sql-preview-tray";
+import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
+import { createOperationTarget } from "@/components/shared/operation-target";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-} from "@/components/ui/tabs";
+import { Input } from "@/components/ui/input";
 import {
   buildAlterTableSql,
   buildAlterTableStatements,
@@ -31,68 +40,49 @@ import {
   type ColumnMeta,
   type DriverKind,
 } from "@/lib/tauri-api";
+import { cn } from "@/lib/utils";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useSessionStore } from "@/stores/session-store";
 
-const MYSQL_TYPES = [
-  "int",
-  "bigint",
-  "varchar(255)",
-  "text",
-  "decimal(10, 2)",
-  "datetime",
-  "timestamp",
-  "date",
-  "json",
-  "tinyint(1)",
-];
+/** 改表表单行状态：支持对已有非主键列做软删除并一键恢复 */
+interface AlterRowState extends AlterColumnInput {
+  rowId: string;
+  markedDeleted: boolean;
+}
 
-const PG_TYPES = [
-  "integer",
-  "bigint",
-  "character varying(255)",
-  "text",
-  "numeric(10, 2)",
-  "timestamp without time zone",
-  "timestamp with time zone",
-  "date",
-  "boolean",
-  "jsonb",
-];
+let alterRowSeq = 0;
 
-/** SQLite 只有 5 种存储类别，这里给常用的声明类型（亲和性由声明名推导） */
-const SQLITE_TYPES = [
-  "INTEGER",
-  "TEXT",
-  "REAL",
-  "NUMERIC",
-  "BLOB",
-  "BOOLEAN",
-  "DATETIME",
-  "DATE",
-];
-
-function emptyColumn(): AlterColumnInput {
+function emptyRow(): AlterRowState {
+  alterRowSeq += 1;
   return {
+    rowId: `new_${alterRowSeq}`,
     originName: null,
     name: "",
     dataType: "",
     nullable: true,
     defaultValue: "",
+    markedDeleted: false,
   };
 }
 
-function fromMeta(column: ColumnMeta): AlterColumnInput {
+function fromMeta(column: ColumnMeta): AlterRowState {
   return {
+    rowId: `orig_${column.name}`,
     originName: column.name,
     name: column.name,
     dataType: column.dataType,
     nullable: column.nullable,
     defaultValue: column.defaultValue ?? "",
+    markedDeleted: false,
   };
 }
 
-interface AlterTableDialogProps {
+function normalizeText(value: string | null | undefined): string {
+  return (value ?? "").trim();
+}
+
+/** AlterTableDialog 公开属性契约 */
+export interface AlterTableDialogProps {
   open: boolean;
   driver: DriverKind;
   database: string;
@@ -105,8 +95,10 @@ interface AlterTableDialogProps {
 }
 
 /**
- * 修改表对话框（FR-253）：回填现有列 → 按 driver 生成 ALTER 预览 → 二次确认后逐条执行。
- * 不改主键。非主键改名：MySQL 8+ 预览 RENAME COLUMN，5.7 或版本未知时预览 CHANGE COLUMN。失败保留表单。
+ * 修改表对话框（Apple macOS Sheet 风格，FR-253）：
+ * - 修复非主键列改名锁定缺陷：列名输入严格使用 `disabled={saving || (existing && primary)}`；
+ * - 新增行标翠绿 `+`、修改行标琥珀 `~`、待删除行标删除线并支持一键恢复；
+ * - 同屏实时可折叠 SQL 预览托盘（危险变更红线高亮），多条执行部分失败时明示已生效序号并保留表单。
  */
 export function AlterTableDialog({
   open,
@@ -118,13 +110,17 @@ export function AlterTableDialog({
   onOpenChange,
   onApplied,
 }: AlterTableDialogProps) {
+  const activeConnection = useSessionStore((s) => s.activeConnection);
   const confirm = useConfirmStore((s) => s.confirm);
   const mysqlMajor = useSessionStore((s) => {
     if (driver !== "mysql") return undefined;
-    const version = s.openSessions.find((item) => item.id === s.openId)?.serverVersion;
+    const version = s.openSessions.find(
+      (item) => item.id === s.openId,
+    )?.serverVersion;
     return mysqlMajorFromVersion(version);
   });
-  const [columns, setColumns] = useState<AlterColumnInput[]>(() =>
+
+  const [rows, setRows] = useState<AlterRowState[]>(() =>
     original.map(fromMeta),
   );
   const [saving, setSaving] = useState(false);
@@ -132,21 +128,52 @@ export function AlterTableDialog({
 
   useEffect(() => {
     if (!open) return;
-    setColumns(original.map(fromMeta));
+    setRows(original.map(fromMeta));
     setError(null);
     setSaving(false);
   }, [open, original]);
 
-  const typeOptions =
-    driver === "mysql" ? MYSQL_TYPES : driver === "sqlite" ? SQLITE_TYPES : PG_TYPES;
-  const pkNames = useMemo(
+  const typeOptions = typeOptionsForDriver(driver);
+
+  // 按精确原列名建索引（不做 trim/小写折叠，避免含首尾空格的列如 " id" 误匹配）
+  const originalByName = useMemo(
+    () => new Map(original.map((col) => [col.name, col] as const)),
+    [original],
+  );
+
+  const pkExactNames = useMemo(
     () =>
       new Set(
         original
           .filter((column) => column.columnKey === "PRI")
-          .map((column) => column.name.toLowerCase()),
+          .map((column) => column.name),
       ),
     [original],
+  );
+
+  const operationTarget = useMemo(
+    () =>
+      createOperationTarget(activeConnection, {
+        database,
+        schema: driver === "postgresql" ? schema : null,
+        table,
+      }),
+    [activeConnection, database, driver, schema, table],
+  );
+
+  /** 过滤掉待删除行后的目标列集合，交由 ddl.ts 生成精确 ALTER 语句 */
+  const activeColumns = useMemo<AlterColumnInput[]>(
+    () =>
+      rows
+        .filter((row) => !row.markedDeleted)
+        .map(({ originName, name, dataType, nullable, defaultValue }) => ({
+          originName,
+          name,
+          dataType,
+          nullable,
+          defaultValue,
+        })),
+    [rows],
   );
 
   const input = useMemo(
@@ -157,9 +184,9 @@ export function AlterTableDialog({
       schema,
       table,
       original,
-      columns,
+      columns: activeColumns,
     }),
-    [driver, mysqlMajor, database, schema, table, original, columns],
+    [driver, mysqlMajor, database, schema, table, original, activeColumns],
   );
 
   const validation = validateAlterTable(input);
@@ -167,23 +194,38 @@ export function AlterTableDialog({
     () => (validation ? [] : buildAlterTableStatements(input)),
     [input, validation],
   );
-  const sqlPreview = validation
-    ? `-- ${validation}`
-    : statements.length === 0
-      ? "-- 没有结构变更"
-      : statements
-          .map((item) => (item.dangerous ? `${item.sql}  -- 危险` : item.sql))
-          .join("\n");
 
-  function patchColumn(index: number, patch: Partial<AlterColumnInput>) {
-    setColumns((items) =>
-      items.map((item, i) => (i === index ? { ...item, ...patch } : item)),
+  function patchRow(rowId: string, patch: Partial<AlterRowState>) {
+    setRows((items) =>
+      items.map((item) => (item.rowId === rowId ? { ...item, ...patch } : item)),
     );
   }
 
+  function removeOrMarkDelete(row: AlterRowState) {
+    if (row.originName === null) {
+      setRows((items) => items.filter((item) => item.rowId !== row.rowId));
+      return;
+    }
+    patchRow(row.rowId, { markedDeleted: true });
+  }
+
+  /** 仅按精确 originName 判断已有列是否为主键（不做 trim，新增行始终返回 false） */
   function isPrimary(column: AlterColumnInput): boolean {
-    const key = (column.originName ?? column.name).trim().toLowerCase();
-    return pkNames.has(key);
+    if (column.originName === null) return false;
+    return pkExactNames.has(column.originName);
+  }
+
+  function isModifiedExisting(row: AlterRowState): boolean {
+    if (row.originName === null || row.markedDeleted) return false;
+    const orig = originalByName.get(row.originName);
+    if (!orig) return false;
+    return (
+      row.name !== orig.name ||
+      normalizeText(row.dataType).toLowerCase() !==
+        normalizeText(orig.dataType).toLowerCase() ||
+      row.nullable !== orig.nullable ||
+      normalizeText(row.defaultValue) !== normalizeText(orig.defaultValue)
+    );
   }
 
   async function onSubmit(e: FormEvent<HTMLFormElement>) {
@@ -197,13 +239,19 @@ export function AlterTableDialog({
       return;
     }
     const sql = buildAlterTableSql(input);
+    const hasDanger = statements.some((item) => item.dangerous);
     const ok = await confirm({
       title: "执行改表 DDL",
-      message: `将修改表「${table}」：\n\n${sql}\n\n确定执行吗？`,
-      confirmText: "执行",
-      danger: statements.some((item) => item.dangerous),
+      message: hasDanger
+        ? `即将对表「${table}」执行 ${statements.length} 条结构变更（包含危险语句，可能锁表或丢失数据）。确定执行吗？`
+        : `即将对表「${table}」执行 ${statements.length} 条结构变更，确定执行吗？`,
+      sql,
+      target: operationTarget,
+      confirmText: "执行变更",
+      danger: hasDanger,
     });
     if (!ok) return;
+
     const openId = useSessionStore.getState().openId;
     if (!openId) {
       setError("当前没有打开的连接");
@@ -211,174 +259,321 @@ export function AlterTableDialog({
     }
     setSaving(true);
     setError(null);
+    let appliedCount = 0;
     try {
-      for (const statement of statements) {
-        await dbApi.query(openId, statement.sql, {
-          allowWrite: true,
-          schema,
-        });
+      for (let i = 0; i < statements.length; i += 1) {
+        const statement = statements[i];
+        try {
+          await dbApi.query(openId, statement.sql, {
+            allowWrite: true,
+            schema,
+          });
+          appliedCount += 1;
+        } catch (err) {
+          const reason = translateError(err);
+          if (appliedCount > 0) {
+            setError(
+              `第 ${i + 1}/${statements.length} 条语句执行失败（前 ${appliedCount} 条已生效，请刷新确认当前结构）：${reason}`,
+            );
+          } else {
+            setError(reason);
+          }
+          return;
+        }
       }
       await onApplied();
       onOpenChange(false);
-    } catch (err) {
-      setError(translateError(err));
     } finally {
       setSaving(false);
     }
   }
 
+  const activeRowCount = activeColumns.length;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" showCloseButton={false}>
-        <form onSubmit={onSubmit} className="flex flex-col gap-4">
-          <DialogHeader>
-            <DialogTitle>
-              修改表 {table}（
-              {driver === "postgresql" ? (schema ?? "public") : database}）
-            </DialogTitle>
+      <DialogContent
+        size="sheet"
+        className="sm:max-w-3xl max-h-[88vh]"
+        showCloseButton={false}
+      >
+        <form onSubmit={onSubmit} className="flex min-h-0 flex-1 flex-col">
+          {/* 固定 Sheet 头部 */}
+          <DialogHeader className="shrink-0 border-b border-border bg-sidebar/55 px-5 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <PencilIcon
+                  className="size-4 text-primary-accent"
+                  strokeWidth={1.75}
+                />
+                <DialogTitle>修改表结构</DialogTitle>
+              </div>
+              <ConnectionIdentityBadge
+                target={operationTarget}
+                variant="sheet"
+              />
+            </div>
           </DialogHeader>
 
-          <Tabs defaultValue="general">
-            <TabsList className="grid w-48 grid-cols-2">
-              <TabsTrigger value="general">列定义</TabsTrigger>
-              <TabsTrigger value="sql">SQL 预览</TabsTrigger>
-            </TabsList>
-
-            <TabsContent value="general">
-              <div className="flex flex-col gap-3 py-2">
-                <p className="text-xs text-neutral-500">
-                  不能重命名或删除主键列；危险变更会在预览里单独成条。
-                </p>
-                <div className="overflow-auto rounded-md border border-neutral-200 dark:border-neutral-800">
-                  <table className="w-full border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-neutral-200 bg-neutral-50 text-left text-neutral-500 dark:border-neutral-700 dark:bg-neutral-900">
-                        <th className="px-2 py-1.5 font-medium">列名</th>
-                        <th className="px-2 py-1.5 font-medium">类型</th>
-                        <th className="px-2 py-1.5 font-medium">可空</th>
-                        <th className="px-2 py-1.5 font-medium">默认值</th>
-                        <th className="w-8" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {columns.map((column, index) => {
-                        const primary = isPrimary(column);
-                        const existing = column.originName !== null;
-                        return (
-                          <tr
-                            key={column.originName ?? `new-${index}`}
-                            className="border-b border-neutral-100 dark:border-neutral-800"
-                          >
-                            <td className="px-1.5 py-1">
-                              <input
-                                value={column.name}
-                                disabled={existing || saving}
-                                onChange={(e) =>
-                                  patchColumn(index, { name: e.target.value })
-                                }
-                                spellCheck={false}
-                                className="h-7 w-full rounded border border-neutral-300 bg-white px-1.5 outline-none focus:border-blue-500 disabled:bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-950 dark:disabled:bg-neutral-900"
-                              />
-                            </td>
-                            <td className="px-1.5 py-1">
-                              <input
-                                value={column.dataType}
-                                disabled={saving}
-                                onChange={(e) =>
-                                  patchColumn(index, {
-                                    dataType: e.target.value,
-                                  })
-                                }
-                                list={`alter-type-options-${driver}`}
-                                spellCheck={false}
-                                className={`h-7 w-full rounded border bg-white px-1.5 font-mono outline-none focus:border-blue-500 dark:bg-neutral-950 ${
-                                  column.dataType &&
-                                  !isValidDataType(column.dataType)
-                                    ? "border-red-400 dark:border-red-600"
-                                    : "border-neutral-300 dark:border-neutral-700"
-                                }`}
-                              />
-                            </td>
-                            <td className="px-1.5 py-1 text-center">
-                              <input
-                                type="checkbox"
-                                checked={column.nullable}
-                                disabled={primary || saving}
-                                onChange={(e) =>
-                                  patchColumn(index, {
-                                    nullable: e.target.checked,
-                                  })
-                                }
-                              />
-                            </td>
-                            <td className="px-1.5 py-1">
-                              <input
-                                value={column.defaultValue}
-                                disabled={saving}
-                                onChange={(e) =>
-                                  patchColumn(index, {
-                                    defaultValue: e.target.value,
-                                  })
-                                }
-                                placeholder="表达式原样使用"
-                                spellCheck={false}
-                                className="h-7 w-full rounded border border-neutral-300 bg-white px-1.5 font-mono outline-none focus:border-blue-500 dark:border-neutral-700 dark:bg-neutral-950"
-                              />
-                            </td>
-                            <td className="px-1.5 py-1 text-center">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setColumns((items) =>
-                                    items.filter((_, i) => i !== index),
-                                  )
-                                }
-                                disabled={primary || saving || columns.length <= 1}
-                                aria-label="删除列"
-                                className="rounded p-1 text-neutral-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-30 dark:hover:bg-red-950"
-                              >
-                                <Trash2Icon className="h-3.5 w-3.5" />
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                  <datalist id={`alter-type-options-${driver}`}>
-                    {typeOptions.map((type) => (
-                      <option key={type} value={type} />
-                    ))}
-                  </datalist>
-                </div>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() =>
-                    setColumns((items) => [...items, emptyColumn()])
-                  }
-                  className="flex w-fit items-center gap-1 rounded px-2 py-1 text-xs text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                >
-                  <PlusIcon className="h-3.5 w-3.5" />
-                  添加列
-                </button>
+          {/* 独立可滚动正文区 */}
+          <DialogBody className="flex flex-col gap-3">
+            {/* 方言与主键保护提示 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-sidebar/50 px-3 py-2 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-1.5">
+                <InfoIcon
+                  className="size-3.5 shrink-0 text-primary-accent"
+                  strokeWidth={1.75}
+                />
+                <span>
+                  {driver === "sqlite"
+                    ? "SQLite 仅支持新增列、删除列与非主键列重命名；修改类型、空性或默认值需重建表。"
+                    : "主键列不可重命名或删除；非主键列支持改名，危险变更将在下方独立成条高亮。"}
+                </span>
               </div>
-            </TabsContent>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={saving}
+                onClick={() => setRows((items) => [...items, emptyRow()])}
+              >
+                <PlusIcon className="size-3.5" strokeWidth={1.75} />
+                添加列
+              </Button>
+            </div>
 
-            <TabsContent value="sql">
-              <pre className="min-h-36 overflow-auto rounded-md border border-neutral-200 bg-neutral-50 p-3 font-mono text-xs leading-5 text-neutral-700 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-200">
-                {sqlPreview}
-              </pre>
-            </TabsContent>
-          </Tabs>
+            {/* 列定义 Diff 网格 */}
+            <div className="max-h-64 overflow-auto rounded-xl border border-border bg-card">
+              <table className="w-full border-collapse text-xs">
+                <thead className="sticky top-0 z-10 bg-sidebar/95 backdrop-blur-sm">
+                  <tr className="border-b border-border text-left text-[11px] font-medium text-muted-foreground">
+                    <th className="w-8 px-2 py-2 text-center font-medium">
+                      态
+                    </th>
+                    <th className="px-2 py-2 font-medium">列名</th>
+                    <th className="px-2 py-2 font-medium">类型</th>
+                    <th className="w-12 px-2 py-2 text-center font-medium">
+                      可空
+                    </th>
+                    <th className="px-2 py-2 font-medium">默认值</th>
+                    <th className="w-14 px-2 py-2 text-center font-medium">
+                      操作
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => {
+                    const existing = row.originName !== null;
+                    const primary = isPrimary(row);
+                    const isExistingPrimary = existing && primary;
+                    const modified = isModifiedExisting(row);
+                    const typeInvalid = Boolean(
+                      !row.markedDeleted &&
+                        row.dataType &&
+                        !isValidDataType(row.dataType),
+                    );
 
-          {error && (
-            <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">
-              {error}
-            </p>
-          )}
+                    if (row.markedDeleted) {
+                      return (
+                        <tr
+                          key={row.rowId}
+                          data-alter-state="deleted"
+                          className="border-b border-grid-border bg-danger-subtle/40 text-muted-foreground last:border-b-0"
+                        >
+                          <td className="px-2 py-1.5 text-center">
+                            <Badge variant="danger" size="xs">
+                              -
+                            </Badge>
+                          </td>
+                          <td className="px-2 py-1.5 font-mono line-through">
+                            {row.originName}
+                          </td>
+                          <td className="px-2 py-1.5 font-mono line-through">
+                            {row.dataType}
+                          </td>
+                          <td className="px-2 py-1.5 text-center line-through">
+                            {row.nullable ? "是" : "否"}
+                          </td>
+                          <td className="px-2 py-1.5 font-mono line-through">
+                            {row.defaultValue || "—"}
+                          </td>
+                          <td className="px-2 py-1.5 text-center">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              disabled={saving}
+                              onClick={() =>
+                                patchRow(row.rowId, { markedDeleted: false })
+                              }
+                              aria-label={`恢复列 ${row.originName}`}
+                              className="h-6 px-1.5 text-primary-accent hover:bg-primary-subtle"
+                            >
+                              <Undo2Icon className="size-3" strokeWidth={2} />
+                              恢复
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    }
 
-          <DialogFooter>
+                    return (
+                      <tr
+                        key={row.rowId}
+                        data-alter-state={
+                          !existing
+                            ? "added"
+                            : modified
+                              ? "modified"
+                              : "unchanged"
+                        }
+                        className={cn(
+                          "border-b border-grid-border last:border-b-0",
+                          !existing && "bg-success-subtle/35",
+                          modified && "bg-warning-subtle/35",
+                        )}
+                      >
+                        <td className="px-2 py-1.5 text-center">
+                          {!existing ? (
+                            <Badge variant="success" size="xs">
+                              +
+                            </Badge>
+                          ) : modified ? (
+                            <Badge variant="warning" size="xs">
+                              ~
+                            </Badge>
+                          ) : isExistingPrimary ? (
+                            <KeyRoundIcon
+                              className="mx-auto size-3.5 text-warning"
+                              strokeWidth={2}
+                              aria-label="主键列"
+                            />
+                          ) : (
+                            <span className="text-muted-foreground/40">·</span>
+                          )}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <Input
+                            sizeVariant="sm"
+                            value={row.name}
+                            disabled={saving || (existing && primary)}
+                            onChange={(e) =>
+                              patchRow(row.rowId, { name: e.target.value })
+                            }
+                            placeholder="列名"
+                            spellCheck={false}
+                            className="h-7 font-mono"
+                          />
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <Input
+                            sizeVariant="sm"
+                            value={row.dataType}
+                            disabled={saving}
+                            aria-invalid={typeInvalid || undefined}
+                            onChange={(e) =>
+                              patchRow(row.rowId, { dataType: e.target.value })
+                            }
+                            list={`alter-type-options-${driver}`}
+                            placeholder="类型"
+                            spellCheck={false}
+                            className="h-7 font-mono"
+                          />
+                        </td>
+                        <td className="px-2 py-1.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={row.nullable}
+                            disabled={saving || (existing && primary)}
+                            aria-label={`列 ${row.name || row.rowId} 可空`}
+                            onChange={(e) =>
+                              patchRow(row.rowId, {
+                                nullable: e.target.checked,
+                              })
+                            }
+                            className="size-3.5 accent-primary"
+                          />
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <Input
+                            sizeVariant="sm"
+                            value={row.defaultValue}
+                            disabled={saving}
+                            onChange={(e) =>
+                              patchRow(row.rowId, {
+                                defaultValue: e.target.value,
+                              })
+                            }
+                            placeholder="表达式原样使用"
+                            spellCheck={false}
+                            className="h-7 font-mono"
+                          />
+                        </td>
+                        <td className="px-2 py-1.5 text-center">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() => removeOrMarkDelete(row)}
+                            disabled={
+                              saving ||
+                              isExistingPrimary ||
+                              activeRowCount <= 1
+                            }
+                            aria-label="删除列"
+                            title={
+                              isExistingPrimary
+                                ? "主键列不可删除"
+                                : existing
+                                  ? "标记删除该列（可撤销）"
+                                  : "移除新增列"
+                            }
+                            className="text-muted-foreground hover:bg-danger-subtle hover:text-danger-foreground"
+                          >
+                            <Trash2Icon
+                              className="size-3.5"
+                              strokeWidth={1.75}
+                            />
+                          </Button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <datalist id={`alter-type-options-${driver}`}>
+                {typeOptions.map((type) => (
+                  <option key={type} value={type} />
+                ))}
+              </datalist>
+            </div>
+
+            {/* 同屏可折叠实时 SQL 预览托盘 */}
+            <SqlPreviewTray
+              statements={statements}
+              hint={
+                validation ??
+                (statements.length === 0 ? "尚未产生结构变更" : null)
+              }
+              invalid={Boolean(validation)}
+            />
+
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
+              >
+                <AlertCircleIcon
+                  className="mt-0.5 size-3.5 shrink-0"
+                  strokeWidth={1.75}
+                />
+                <span>{error}</span>
+              </div>
+            )}
+          </DialogBody>
+
+          {/* 固定底栏 */}
+          <DialogFooter className="mx-0 mb-0 shrink-0">
             <Button
               type="button"
               variant="outline"
@@ -389,9 +584,11 @@ export function AlterTableDialog({
             </Button>
             <Button
               type="submit"
-              disabled={saving || validation !== null || statements.length === 0}
+              disabled={
+                saving || validation !== null || statements.length === 0
+              }
             >
-              {saving ? "执行中…" : "执行变更"}
+              {saving ? "执行中…" : `执行变更（${statements.length}）`}
             </Button>
           </DialogFooter>
         </form>
