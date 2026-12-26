@@ -23,7 +23,7 @@ jobs:
   # 主分支质量检查保持单 macOS arm64 job；跨平台安装包由 release.yml 的 tag workflow 构建。
   check:
     name: check (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 

@@ -22,8 +22,8 @@ paths:
 |---|---|---|
 | next | 16.1.6 | App Router + 静态导出（`output: export` → `out/`） |
 | react / react-dom | 19.2.3 | UI |
-| @tauri-apps/api | ^2.11.1 | IPC + event |
-| @tauri-apps/cli | ^2.11.4 (dev) | tauri 命令 |
+| @tauri-apps/api | ~2.12.4 | IPC + event（与 `tauri ~2.12` 对齐） |
+| @tauri-apps/cli | ~2.12.4 (dev) | tauri 命令 |
 | tailwindcss + @tailwindcss/postcss | ^4.3.3 (dev) | 样式 |
 | typescript | ^5.9.3 (dev) | 类型 |
 | radix-ui | ^1.6.7 | shadcn 组件底层 primitives（统一包） |
@@ -31,7 +31,9 @@ paths:
 | class-variance-authority / clsx / tailwind-merge | ^0.7 / ^2.1 / ^3.6 | shadcn 组件 variant + `cn()` className 合并 |
 | tw-animate-css | ^1.4.0 | shadcn 弹窗 / 菜单动画 |
 | react-virtuoso | ^4.18.12 | 结果表格虚拟滚动 |
-| @tauri-apps/plugin-dialog | ^2.7.2 | 导出路径选择与证书文件浏览系统对话框 |
+| @tauri-apps/plugin-dialog | ~2.8.4 | 导出路径选择与证书文件浏览系统对话框（与 `tauri-plugin-dialog ~2.8` 对齐） |
+| @tauri-apps/plugin-process | ~2.4.0 | 重启应用（与 `tauri-plugin-process ~2.4` 对齐） |
+| @tauri-apps/plugin-updater | 2.11.0 | 应用内更新（与 `tauri-plugin-updater =2.11.0` 对齐） |
 | codemirror / @codemirror/* | codemirror ^6.0.2；lang-sql ^6.10.0；lint ^6.9.7；state ^6.7.1；view ^6.43.9 | SQL 编辑器、MySQL 高亮、基础 schema/table 补全和错误 gutter |
 
 > **已装**：`zustand` 5（状态）、`vitest` + `@testing-library/react`（前端单测）、CodeMirror 6、shadcn/ui 体系。
@@ -61,7 +63,7 @@ paths:
 | MSRV | 1.77.2 | `rust-version` |
 | Node | 见 `.nvmrc` | CI 用 Node 24 |
 | pnpm | 11+ | `pnpm-workspace.yaml` |
-| 应用版本 | 0.8.0 | `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json`（`v0.8.0` 已发布，tag `v0.8.0` / 发布提交 `12d3aae`） |
+| 应用版本 | 0.9.0-rc2 | `package.json` / `src-tauri/Cargo.toml` / `src-tauri/tauri.conf.json`（预发布阶段，上一正式版 `v0.8.0`） |
 
 ## 构建命令（justfile，`set dotenv-load`）
 
@@ -87,7 +89,7 @@ paths:
 
 ## CI（.github/workflows/ci.yml）
 
-- 单 job，**macOS arm64**，Node 24 + pnpm + Rust stable（含 clippy）。
+- 单 job，**macOS arm64（`macos-15`）**，Node 24 + pnpm + Rust stable（含 clippy）。
 - 步骤：`pnpm install --frozen-lockfile` → `pnpm build` → `pnpm test` → `cargo fmt --all --check` → `cargo clippy --workspace -- -D warnings` → `cargo test --workspace`。
 - **CI 不跑 integration**（无外部数据库服务器）；MySQL 5.7 已在 dogfooding 期完成验证，正式版前保留人工双 driver 回归。
 - warning 即失败。

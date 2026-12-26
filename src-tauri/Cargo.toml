@@ -13,12 +13,13 @@ name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "~2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# Tauri 核心与含前端包的插件须与 package.json 中 @tauri-apps/* 保持相同 major.minor
+tauri = { version = "~2.12", features = [] }
 tauri-plugin-log = "2"
-tauri-plugin-process = "2"
+tauri-plugin-process = "~2.4"
 # 与 package.json 里的 @tauri-apps/plugin-updater@2.11.0 对齐。只升一边的话，tauri dev 会报主次版本不一致。
 tauri-plugin-updater = "=2.11.0"
 # 本 crate 不直接调 reqwest：这条依赖只为给 tauri-plugin-updater 内部的 reqwest
@@ -46,5 +47,5 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 # 结果集导出 Excel（FR-107）；constant_memory 支持大结果集恒定内存流式写出
 rust_xlsxwriter = { version = "0.83", features = ["constant_memory"] }
-tauri-plugin-dialog = "2.7.2"
+tauri-plugin-dialog = "~2.8"
 

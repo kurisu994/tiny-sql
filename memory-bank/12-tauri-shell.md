@@ -74,7 +74,7 @@ paths:
 
 ## 依赖事实
 
-`tauri` 2、`tauri-plugin-log` 2、`tauri-plugin-updater` 2、`tauri-plugin-process` 2、`tauri-plugin-dialog` 2.7、`serde_json` 1、`aes-gcm` 0.10 + `base64` 0.22、`argon2` 0.5.3、`zeroize` =1.8.1（精确约束保持 MSRV 1.77.2）、`rust_xlsxwriter` 0.83（constant_memory 流式 Excel 导出）、`uuid` 1、`chrono` 0.4、`tauri-build` 2（build-dep）。
+`tauri` ~2.12、`tauri-plugin-log` 2、`tauri-plugin-updater` =2.11.0、`tauri-plugin-process` ~2.4、`tauri-plugin-dialog` ~2.8、`serde_json` 1、`aes-gcm` 0.10 + `base64` 0.22、`argon2` 0.5.3、`zeroize` =1.8.1（精确约束保持 MSRV 1.77.2）、`rust_xlsxwriter` 0.83（constant_memory 流式 Excel 导出）、`uuid` 1、`chrono` 0.4、`tauri-build` ~2.7（build-dep）。
 
 `AppState` 注册表实际用 `std` / `tokio` 的 `Mutex<HashMap>` 而非 `dashmap`（够用、少依赖）。
 

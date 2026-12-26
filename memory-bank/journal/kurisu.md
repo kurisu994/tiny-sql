@@ -45,3 +45,10 @@
 - **Phase 2**：落地小表主键级单向 Data Diff（限同方言、显式主键、非二进制列且 ≤ 1 万行，补齐 PG 类型感知编辑绑定）、SQL 结果集 Quick Chart（折线/柱状/饼图与 PNG 导出）及默认关闭的 BYOK 内联 SQL 副驾驶（API Key 存 `secrets.enc`，后端 `ai.rs` 零引用 `db-driver` 硬隔离业务行数据）。
 - **防膨胀拆分与门禁**：拆出 `connection-form-*`、`connection-sidebar`、`result-table`、`src/lib/api/*`、`postgres_ssl`、`postgres_edits`、`data_diff` 等独立模块；`just check` 与 `just test-integration` 全绿（总计 554 项自动化测试通过）。
 
+## 2026-12-26 — 修复 CI 与 Release 流水线失败
+
+排查 `v0.9.0-rc1` 发布与 `main` CI 失败定位出两个独立问题并按方案 A（升级 Rust 侧对齐前端 2.12 生态）完成修复：
+
+- **CI 流水线 1 秒取消**：`.github/workflows/ci.yml` 仍使用已下线的 `macos-14` runner，已升级为 `macos-15` 与 `release.yml` 对齐。
+- **Release 四平台 `tauri build` 版本不匹配**：11 月更新前端依赖时 `@tauri-apps/{api,cli,plugin-dialog,plugin-process}` 因 `^` 跨 minor 升级，Rust 侧 `Cargo.lock` 停在旧次版本（`tauri 2.11.5` / `dialog 2.7.2` / `process 2.3.1`）。已将 `src-tauri/Cargo.toml` 与 `package.json` 双端统一改用 `~` 锁定 `major.minor`（`tauri ~2.12` / `tauri-build ~2.7` / `dialog ~2.8` / `process ~2.4`，`updater` 维持 `2.11.0`），最小范围更新 `Cargo.lock` 与 `pnpm-lock.yaml` 并验证全仓门禁通过。
+
