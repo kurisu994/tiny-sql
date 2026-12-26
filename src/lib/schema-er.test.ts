@@ -3,9 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   buildErColumns,
   buildErGraph,
+  computeErPortY,
   layoutErGraph,
+  nodeHeight,
   parseForeignKey,
   ER_HEADER_HEIGHT,
+  ER_NODE_PADDING,
+  ER_ROW_HEIGHT,
 } from "@/lib/schema-er";
 import type { SchemaSnapshot, TableSnapshot } from "@/lib/schema-diff";
 
@@ -184,5 +188,20 @@ describe("layoutErGraph", () => {
     const collapsed = layoutErGraph(base.nodes, base.edges, { collapsed: true });
     for (const node of collapsed.nodes) expect(node.height).toBe(ER_HEADER_HEIGHT);
     expect(collapsed.height).toBeLessThan(base.height);
+  });
+
+  it("展开高度与连线端口纵坐标和布局常量严格同步", () => {
+    const graph = buildErGraph(snapshot.tables);
+    const orders = graph.nodes.find((n) => n.id === "orders")!;
+    expect(nodeHeight(orders, false)).toBe(
+      ER_HEADER_HEIGHT + orders.columns.length * ER_ROW_HEIGHT + ER_NODE_PADDING,
+    );
+    // orders 主键置顶后顺序为 [id, user_id]，因此 user_id 位于第 2 行（index = 1）
+    expect(computeErPortY(orders, "user_id", false)).toBe(
+      orders.y + ER_HEADER_HEIGHT + ER_ROW_HEIGHT + ER_ROW_HEIGHT / 2,
+    );
+    expect(computeErPortY(orders, "user_id", true)).toBe(
+      orders.y + ER_HEADER_HEIGHT / 2,
+    );
   });
 });

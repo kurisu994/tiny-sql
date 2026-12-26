@@ -129,4 +129,22 @@ describe("ErView", () => {
     await waitFor(() => expect(content.style.transform).not.toBe(before));
     expect(content.style.transform).toMatch(/scale\(/);
   });
+
+  it("选中卡片后可通过显式按钮跳转表数据，且支持关系清单抽屉", async () => {
+    const selectTable = vi.fn();
+    const setWorkspace = vi.fn();
+    useSessionStore.setState({ selectTable, setWorkspace });
+
+    render(<ErView />);
+    const orders = await screen.findByTestId("er-entity-orders");
+    fireEvent.click(orders);
+
+    const openBtn = await screen.findByLabelText("查看 orders 表数据");
+    fireEvent.click(openBtn);
+    expect(selectTable).toHaveBeenCalledWith("orders", { database: "app", schema: null });
+    expect(setWorkspace).toHaveBeenCalledWith("browse");
+
+    fireEvent.click(screen.getByLabelText("切换关系清单"));
+    expect(screen.getByLabelText("表与外键关系清单")).toBeInTheDocument();
+  });
 });

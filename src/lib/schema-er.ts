@@ -169,10 +169,24 @@ function nodeWidth(node: ErNode): number {
   );
 }
 
-/** 折叠时只留表头 */
+/** 折叠时只留表头；展开时与实体卡片的表头、列行、底留白像素严格一致 */
 export function nodeHeight(node: ErNode, collapsed: boolean): number {
   if (collapsed || node.columns.length === 0) return ER_HEADER_HEIGHT;
   return ER_HEADER_HEIGHT + node.columns.length * ER_ROW_HEIGHT + ER_NODE_PADDING;
+}
+
+/** 计算外键连线端口纵坐标：展开时精准对准对应列行中点，折叠时落在表头中点 */
+export function computeErPortY(
+  node: ErNode,
+  column: string | undefined,
+  collapsed: boolean,
+): number {
+  if (collapsed || !column) return node.y + ER_HEADER_HEIGHT / 2;
+  const index = node.columns.findIndex(
+    (item) => item.name.toLowerCase() === column.toLowerCase(),
+  );
+  if (index < 0) return node.y + ER_HEADER_HEIGHT / 2;
+  return node.y + ER_HEADER_HEIGHT + index * ER_ROW_HEIGHT + ER_ROW_HEIGHT / 2;
 }
 
 /** 无向连通分量：把互相有外键的表分到一组 */

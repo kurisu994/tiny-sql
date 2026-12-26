@@ -1,14 +1,29 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useMemo, useRef, useState } from "react";
+import {
+  AlertTriangleIcon,
+  CopyIcon,
+  Loader2Icon,
+  LockIcon,
+  PlayIcon,
+  SquareIcon,
+} from "lucide-react";
 
+import { validateWriteTargetAfterConfirm } from "@/components/compare/compare-types";
+import { DataDiffDmlDrawer } from "@/components/compare/data-diff-dml-drawer";
+import {
+  DataDiffTargetPicker,
+  useDataDiffSideMetadata,
+} from "@/components/compare/data-diff-picker";
+import { DataDiffTable } from "@/components/compare/data-diff-table";
+import { createOperationTarget } from "@/components/shared/operation-target";
 import { Button } from "@/components/ui/button";
 import {
   dataDiffApi,
   translateDataDiffError,
   type DataDiffKind,
   type DataDiffResult,
-  type DataDiffRow,
 } from "@/lib/api/data-diff";
 import { isReadOnly } from "@/lib/connection-meta";
 import {
@@ -17,18 +32,15 @@ import {
   filterDiffRows,
   summarizeDiffCounts,
 } from "@/lib/data-diff";
-import { preferredDatabase } from "@/lib/databases";
-import { baseTablesOnly } from "@/lib/schema-diff";
-import {
-  dbApi,
-  type DatabaseMeta,
-  type SchemaMeta,
-  type TableMeta,
+import type {
+  DatabaseMeta,
+  SchemaMeta,
+  StoredConnection,
+  TableMeta,
 } from "@/lib/tauri-api";
-import { cn } from "@/lib/utils";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useConnectionStore } from "@/stores/connection-store";
-import { useSessionStore, type OpenSessionInfo } from "@/stores/session-store";
+import { useSessionStore } from "@/stores/session-store";
 
 export interface DataDiffSide {
   connectionId: string;
@@ -41,6 +53,8 @@ export interface DataDiffViewProps {
   /** 可选：从外部对比台带入的源/目标连接与库作用域 */
   initialLeft?: Partial<DataDiffSide>;
   initialRight?: Partial<DataDiffSide>;
+  /** 可选：在超行数 / 无主键边界时提供非自动降级的「表数据拷贝」跳转入口 */
+  onSwitchToCopy?: (left: DataDiffSide, right: DataDiffSide) => void;
 }
 
 const emptySide: DataDiffSide = {
@@ -50,97 +64,26 @@ const emptySide: DataDiffSide = {
   table: "",
 };
 
-function useSideMetadata(
-  side: DataDiffSide,
-  session: OpenSessionInfo | null,
-  setSide: Dispatch<SetStateAction<DataDiffSide>>,
-  setDatabases: Dispatch<SetStateAction<DatabaseMeta[]>>,
-  setSchemas: Dispatch<SetStateAction<SchemaMeta[]>>,
-  setTables: Dispatch<SetStateAction<TableMeta[]>>,
-) {
-  useEffect(() => {
-    if (!side.connectionId) {
-      setDatabases([]);
-      return;
-    }
-    let cancelled = false;
-    void dbApi
-      .listDatabases(side.connectionId)
-      .then((dbs) => {
-        if (cancelled) return;
-        setDatabases(dbs);
-        setSide((cur) => {
-          if (cur.connectionId !== side.connectionId || cur.database) return cur;
-          const db = preferredDatabase(dbs);
-          return db ? { ...cur, database: db } : cur;
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setDatabases([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [side.connectionId, setDatabases, setSide]);
-
-  useEffect(() => {
-    if (!session || session.connection.driver !== "postgresql" || !side.database) {
-      setSchemas([]);
-      return;
-    }
-    let cancelled = false;
-    void dbApi
-      .listSchemas(side.connectionId, side.database)
-      .then((list) => {
-        if (cancelled) return;
-        setSchemas(list);
-        setSide((cur) => {
-          if (cur.connectionId !== side.connectionId || cur.database !== side.database || cur.schema) {
-            return cur;
-          }
-          const def = list.find((s) => s.isDefault)?.name ?? list[0]?.name ?? "public";
-          return { ...cur, schema: def };
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setSchemas([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [session, side.connectionId, side.database, setSchemas, setSide]);
-
-  useEffect(() => {
-    if (!session || !side.database) {
-      setTables([]);
-      return;
-    }
-    const isPg = session.connection.driver === "postgresql";
-    if (isPg && !side.schema) {
-      setTables([]);
-      return;
-    }
-    let cancelled = false;
-    void dbApi
-      .listTables(side.connectionId, side.database, isPg ? side.schema : null)
-      .then((list) => {
-        if (cancelled) return;
-        setTables(baseTablesOnly(list));
-      })
-      .catch(() => {
-        if (!cancelled) setTables([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [session, side.connectionId, side.database, side.schema, setTables]);
+/** 已完成对比对应的冻结目标快照，确保 DML 预览与同步回写与当前 diff 100% 绑定（P0-02） */
+interface ComparedSnapshot {
+  left: DataDiffSide;
+  right: DataDiffSide;
+  rightConnection: StoredConnection;
+  rightSessionId: string;
+  gen: number;
 }
 
 /**
- * 小表主键级单向数据对比与勾选同步视图（FR-261c）。
- * 仅对比已打开且同方言的表（≤ 1 万行、显式主键），单事务参数化回写目标表。
+ * 小表主键级单向数据对比与勾选同步视图（FR-261c / P0-02 / Apple HIG §5.3）：
+ * - 任意连接/库/Schema/表变更或一键互换都会立刻递增请求代次作废在途请求；
+ * - 合并统计与筛选胶囊，表头提供三态复选框并透明告知隐藏已选行与删除条数；
+ * - 遇到超 1 万行、主键缺失/不一致或二进制列边界时提供显式「前往表数据拷贝」引导（绝不自动降级）。
  */
-export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
+export function DataDiffView({
+  initialLeft,
+  initialRight,
+  onSwitchToCopy,
+}: DataDiffViewProps) {
   const openSessions = useSessionStore((s) => s.openSessions);
   const confirm = useConfirmStore((s) => s.confirm);
 
@@ -162,30 +105,104 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
   const [comparing, setComparing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [suggestCopyGuide, setSuggestCopyGuide] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [diff, setDiff] = useState<DataDiffResult | null>(null);
+  const [snapshot, setSnapshot] = useState<ComparedSnapshot | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [filterKind, setFilterKind] = useState<DataDiffKind | "all">("all");
   const [search, setSearch] = useState("");
+
   const compareGen = useRef(0);
 
   const leftSession = openSessions.find((s) => s.id === left.connectionId) ?? null;
   const rightSession = openSessions.find((s) => s.id === right.connectionId) ?? null;
-  const destConn = useConnectionStore((s) =>
+  const storedDestConn = useConnectionStore((s) =>
     s.connections.find((c) => c.id === right.connectionId),
   );
-  const destReadOnly = isReadOnly(destConn);
+  const activeDestConn = storedDestConn ?? rightSession?.connection ?? null;
+  const destReadOnly = isReadOnly(activeDestConn);
   const crossDriver =
     Boolean(leftSession && rightSession) &&
     leftSession?.connection.driver !== rightSession?.connection.driver;
 
-  useSideMetadata(left, leftSession, setLeft, setLeftDbs, setLeftSchemas, setLeftTables);
-  useSideMetadata(right, rightSession, setRight, setRightDbs, setRightSchemas, setRightTables);
+  const sameTable = useMemo(() => {
+    if (!left.connectionId || !left.database || !left.table) return false;
+    const leftSchema =
+      leftSession?.connection.driver === "postgresql" ? left.schema || "public" : "";
+    const rightSchema =
+      rightSession?.connection.driver === "postgresql" ? right.schema || "public" : "";
+    return (
+      left.connectionId === right.connectionId &&
+      left.database === right.database &&
+      leftSchema === rightSchema &&
+      left.table === right.table
+    );
+  }, [left, leftSession, right, rightSession]);
+
+  useDataDiffSideMetadata(
+    left,
+    leftSession,
+    setLeft,
+    setLeftDbs,
+    setLeftSchemas,
+    setLeftTables,
+  );
+  useDataDiffSideMetadata(
+    right,
+    rightSession,
+    setRight,
+    setRightDbs,
+    setRightSchemas,
+    setRightTables,
+  );
+
+  /** P0-02：任意目标变化立即递增代次作废在途请求并清空旧差异与选择集 */
+  function invalidateComparison() {
+    compareGen.current += 1;
+    setComparing(false);
+    setDiff(null);
+    setSnapshot(null);
+    setSelectedKeys(new Set());
+    setError(null);
+    setSuggestCopyGuide(false);
+    setNotice(null);
+  }
+
+  function updateLeft(next: DataDiffSide) {
+    invalidateComparison();
+    setLeft(next);
+  }
+
+  function updateRight(next: DataDiffSide) {
+    invalidateComparison();
+    setRight(next);
+  }
+
+  function swapSides() {
+    if (comparing || applying) return;
+    invalidateComparison();
+    setLeft(right);
+    setRight(left);
+  }
 
   const counts = useMemo(() => (diff ? summarizeDiffCounts(diff) : null), [diff]);
   const visibleRows = useMemo(
     () => (diff ? filterDiffRows(diff.rows, { kind: filterKind, search }) : []),
     [diff, filterKind, search],
+  );
+  const visibleSelectedCount = useMemo(
+    () => visibleRows.filter((row) => selectedKeys.has(row.key)).length,
+    [selectedKeys, visibleRows],
+  );
+  const hiddenSelectedCount = selectedKeys.size - visibleSelectedCount;
+  const selectedDeleteCount = useMemo(
+    () =>
+      diff
+        ? diff.rows.filter((row) => selectedKeys.has(row.key) && row.kind === "deleted")
+            .length
+        : 0,
+    [diff, selectedKeys],
   );
 
   const edits = useMemo(
@@ -194,15 +211,17 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
   );
 
   const dmlPreview = useMemo(() => {
-    if (!diff || !rightSession) return "";
+    if (!diff || !snapshot) return "";
+    const conn = snapshot.rightConnection;
     return buildDmlPreview(diff, selectedKeys, {
-      driver: rightSession.connection.driver,
-      database: right.database,
-      schema: rightSession.connection.driver === "postgresql" ? right.schema || "public" : null,
-      table: right.table,
+      driver: conn.driver,
+      database: snapshot.right.database,
+      schema: conn.driver === "postgresql" ? snapshot.right.schema || "public" : null,
+      table: snapshot.right.table,
     });
-  }, [diff, right.database, right.schema, right.table, rightSession, selectedKeys]);
+  }, [diff, selectedKeys, snapshot]);
 
+  const locked = comparing || applying;
   const canCompare = Boolean(
     leftSession &&
       rightSession &&
@@ -210,52 +229,90 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
       right.database &&
       left.table &&
       right.table &&
+      !sameTable &&
+      !crossDriver &&
       (leftSession.connection.driver !== "postgresql" || left.schema) &&
       (rightSession.connection.driver !== "postgresql" || right.schema),
   );
 
-  async function runCompare() {
+  async function runCompare(afterSuccessNotice?: string) {
     if (!leftSession || !rightSession || !canCompare) {
-      setError("请完整选择源表与目标表的已打开连接、库和表");
+      setError(
+        sameTable
+          ? "源表与目标表不能为同一张表"
+          : "请完整选择源表与目标表的已打开连接、库和表",
+      );
       return;
     }
     const token = ++compareGen.current;
+    const frozenLeft = { ...left };
+    const frozenRight = { ...right };
+    const frozenRightConn = rightSession.connection;
+    const frozenRightSessionId = rightSession.sessionId;
+
     setComparing(true);
     setError(null);
+    setSuggestCopyGuide(false);
     setNotice(null);
     try {
       const result = await dataDiffApi.compare({
         source: {
-          id: left.connectionId,
-          database: left.database,
+          id: frozenLeft.connectionId,
+          database: frozenLeft.database,
           schema:
             leftSession.connection.driver === "postgresql"
-              ? left.schema || "public"
+              ? frozenLeft.schema || "public"
               : null,
-          table: left.table,
+          table: frozenLeft.table,
         },
         dest: {
-          id: right.connectionId,
-          database: right.database,
+          id: frozenRight.connectionId,
+          database: frozenRight.database,
           schema:
-            rightSession.connection.driver === "postgresql"
-              ? right.schema || "public"
+            frozenRightConn.driver === "postgresql"
+              ? frozenRight.schema || "public"
               : null,
-          table: right.table,
+          table: frozenRight.table,
         },
       });
       if (token !== compareGen.current) return;
       setDiff(result);
+      setSnapshot({
+        left: frozenLeft,
+        right: frozenRight,
+        rightConnection: frozenRightConn,
+        rightSessionId: frozenRightSessionId,
+        gen: token,
+      });
       setSelectedKeys(new Set());
       setFilterKind("all");
+      if (afterSuccessNotice) setNotice(afterSuccessNotice);
     } catch (e) {
       if (token !== compareGen.current) return;
       setDiff(null);
+      setSnapshot(null);
       setSelectedKeys(new Set());
-      setError(translateDataDiffError(e));
+      const translated = translateDataDiffError(e);
+      setError(translated);
+      if (afterSuccessNotice) {
+        setNotice(`${afterSuccessNotice}（自动重新对比失败，请稍后手动重新对比）`);
+      }
+      if (
+        translated.includes("1 万行") ||
+        translated.includes("主键") ||
+        translated.includes("二进制")
+      ) {
+        setSuggestCopyGuide(true);
+      }
     } finally {
       if (token === compareGen.current) setComparing(false);
     }
+  }
+
+  function cancelCompare() {
+    compareGen.current += 1;
+    setComparing(false);
+    setNotice("已取消前端等待（不会中断数据库服务端查询）");
   }
 
   function toggleRow(key: string) {
@@ -267,30 +324,80 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
     });
   }
 
-  function selectAllVisible() {
+  function toggleAllVisible() {
     setSelectedKeys((prev) => {
       const next = new Set(prev);
-      for (const row of visibleRows) next.add(row.key);
+      const allSelected =
+        visibleRows.length > 0 && visibleRows.every((row) => prev.has(row.key));
+      if (allSelected) {
+        for (const row of visibleRows) next.delete(row.key);
+      } else {
+        for (const row of visibleRows) next.add(row.key);
+      }
       return next;
     });
   }
 
-  function clearSelection() {
-    setSelectedKeys(new Set());
-  }
+  const targetSessionOpen = Boolean(
+    snapshot &&
+      openSessions.some(
+        (s) =>
+          s.id === snapshot.right.connectionId &&
+          s.sessionId === snapshot.rightSessionId,
+      ),
+  );
 
   async function applySelected() {
-    if (!diff || !rightSession || destReadOnly || edits.length === 0) return;
-    const hasDelete = diff.rows.some(
-      (row) => selectedKeys.has(row.key) && row.kind === "deleted",
-    );
+    if (
+      !diff ||
+      !snapshot ||
+      !targetSessionOpen ||
+      destReadOnly ||
+      comparing ||
+      applying ||
+      edits.length === 0
+    ) {
+      return;
+    }
+    const destConn = snapshot.rightConnection;
+    const destSchema =
+      destConn.driver === "postgresql" ? snapshot.right.schema || "public" : null;
+    const targetIdentity = createOperationTarget(destConn, {
+      database: snapshot.right.database,
+      schema: destSchema,
+      table: snapshot.right.table,
+    });
+
+    const hiddenTip =
+      hiddenSelectedCount > 0
+        ? `（其中 ${hiddenSelectedCount} 行正被当前筛选隐藏）`
+        : "";
+    const deleteTip =
+      selectedDeleteCount > 0 ? `，包含 ${selectedDeleteCount} 条删除操作` : "";
+
     const ok = await confirm({
       title: "单事务同步数据差异到目标表",
-      message: `目标：${rightSession.connection.name} / ${right.database}.${right.table}\n将同步 ${edits.length} 行变更（单事务原子提交，任一失败自动回滚）。\n\n${dmlPreview}`,
-      confirmText: "执行同步",
-      danger: hasDelete,
+      message: `将按完整选择集同步 ${edits.length} 行变更${hiddenTip}${deleteTip}。\n单事务原子提交，任一语句失败自动整体回滚。`,
+      sql: dmlPreview,
+      target: targetIdentity,
+      confirmText: `同步 ${edits.length} 行`,
+      danger: selectedDeleteCount > 0,
     });
     if (!ok) return;
+
+    // P0-02：确认返回后重读最新会话、sessionId、只读态与对比代次
+    const abortReason = validateWriteTargetAfterConfirm({
+      targetConnectionId: snapshot.right.connectionId,
+      expectedSessionId: snapshot.rightSessionId,
+      expectedGen: snapshot.gen,
+      currentGen: compareGen.current,
+      openSessions: useSessionStore.getState().openSessions,
+      storedConnections: useConnectionStore.getState().connections,
+    });
+    if (abortReason) {
+      setError(abortReason);
+      return;
+    }
 
     setApplying(true);
     setError(null);
@@ -298,19 +405,21 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
     try {
       const res = await dataDiffApi.apply({
         dest: {
-          id: right.connectionId,
-          database: right.database,
-          schema:
-            rightSession.connection.driver === "postgresql"
-              ? right.schema || "public"
-              : null,
-          table: right.table,
+          id: snapshot.right.connectionId,
+          database: snapshot.right.database,
+          schema: destSchema,
+          table: snapshot.right.table,
         },
         pkColumns: diff.pkColumns,
         edits,
       });
-      setNotice(`已在一个事务内成功同步 ${res.applied} 条变更`);
-      await runCompare();
+      // 同步成功后立刻失效并清空旧快照与勾选集，防止后续刷新被取消或失败导致重复提交
+      const successMsg = `已在一个事务内成功同步 ${res.applied} 条变更`;
+      setDiff(null);
+      setSnapshot(null);
+      setSelectedKeys(new Set());
+      setNotice(successMsg);
+      await runCompare(successMsg);
     } catch (e) {
       setError(translateDataDiffError(e));
     } finally {
@@ -319,355 +428,131 @@ export function DataDiffView({ initialLeft, initialRight }: DataDiffViewProps) {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden text-xs">
-      <div className="grid shrink-0 grid-cols-2 gap-3">
-        <DataSidePicker
-          label="源表（参考）"
-          side={left}
-          sessions={openSessions}
-          databases={leftDbs}
-          schemas={leftSchemas}
-          tables={leftTables}
-          onChange={(next) => {
-            setLeft(next);
-            setDiff(null);
-            setSelectedKeys(new Set());
-          }}
-        />
-        <DataSidePicker
-          label="目标表（将被同步）"
-          side={right}
-          sessions={openSessions}
-          databases={rightDbs}
-          schemas={rightSchemas}
-          tables={rightTables}
-          onChange={(next) => {
-            setRight(next);
-            setDiff(null);
-            setSelectedKeys(new Set());
-          }}
-        />
-      </div>
+    <div className="flex h-full min-h-0 flex-col gap-2.5 overflow-hidden text-xs">
+      <DataDiffTargetPicker
+        left={left}
+        right={right}
+        leftSession={leftSession}
+        rightSession={rightSession}
+        sessions={openSessions}
+        leftDbs={leftDbs}
+        rightDbs={rightDbs}
+        leftSchemas={leftSchemas}
+        rightSchemas={rightSchemas}
+        leftTables={leftTables}
+        rightTables={rightTables}
+        disabled={locked}
+        onChangeLeft={updateLeft}
+        onChangeRight={updateRight}
+        onSwap={swapSides}
+      />
 
       <div className="flex shrink-0 flex-wrap items-center gap-2">
         <Button
           type="button"
           size="sm"
-          disabled={!canCompare || comparing || crossDriver}
+          disabled={!canCompare || locked}
           onClick={() => void runCompare()}
         >
-          {comparing ? "对比中…" : "开始数据对比"}
+          {comparing ? (
+            <>
+              <Loader2Icon className="size-3.5 animate-spin" />
+              对比中…
+            </>
+          ) : (
+            <>
+              <PlayIcon className="size-3.5" strokeWidth={1.75} />
+              开始数据对比
+            </>
+          )}
         </Button>
-        <span className="text-neutral-400">
-          仅支持含显式主键、行数 ≤ 10,000 行的同方言表
-        </span>
-        {counts && diff && (
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-              新增 {counts.added}
-            </span>
-            <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:bg-amber-950 dark:text-amber-300">
-              修改 {counts.modified}
-            </span>
-            <span className="rounded bg-red-50 px-1.5 py-0.5 text-red-700 dark:bg-red-950 dark:text-red-300">
-              删除 {counts.deleted}
-            </span>
-            <span className="text-neutral-500">
-              一致 {counts.unchanged} · 源 {diff.sourceTotal} / 目标 {diff.destTotal}
-            </span>
-          </div>
+        {comparing && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={cancelCompare}
+          >
+            <SquareIcon className="size-3" strokeWidth={2} />
+            取消
+          </Button>
         )}
+        <span className="text-[11px] text-muted-foreground">
+          仅支持含显式主键、单侧 ≤ 10,000 行的同方言基表
+        </span>
       </div>
 
+      {sameTable && (
+        <div className="flex shrink-0 items-center gap-2 rounded-xl border border-destructive/30 bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+          <AlertTriangleIcon className="size-4 shrink-0" strokeWidth={1.75} />
+          源表与目标表相同，请选择两张不同的表进行对比。
+        </div>
+      )}
       {crossDriver && (
-        <p className="shrink-0 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+        <div className="flex shrink-0 items-center gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+          <AlertTriangleIcon className="size-4 shrink-0" strokeWidth={1.75} />
           不能跨数据库类型对比表数据。
-        </p>
+        </div>
       )}
       {destReadOnly && (
-        <p className="shrink-0 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
+        <div className="flex shrink-0 items-center gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+          <LockIcon className="size-4 shrink-0" strokeWidth={1.75} />
           目标连接已设为应用只读：可查看差异，禁止同步写回。
+        </div>
+      )}
+      {error && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+          <span className="flex items-center gap-1.5">
+            <AlertTriangleIcon className="size-4 shrink-0" strokeWidth={1.75} />
+            {error}
+          </span>
+          {suggestCopyGuide && onSwitchToCopy && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => onSwitchToCopy(left, right)}
+            >
+              <CopyIcon className="size-3" strokeWidth={1.75} />
+              前往表数据拷贝
+            </Button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <p className="shrink-0 rounded-xl bg-success-subtle px-3 py-1.5 text-xs text-success-foreground">
+          {notice}
         </p>
       )}
-      {error && <p className="shrink-0 text-red-600">{error}</p>}
-      {notice && <p className="shrink-0 text-emerald-600 dark:text-emerald-400">{notice}</p>}
 
-      {diff && (
+      {diff && counts && (
         <>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {(["all", "added", "modified", "deleted"] as const).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                onClick={() => setFilterKind(kind)}
-                className={cn(
-                  "rounded border px-2 py-0.5",
-                  filterKind === kind
-                    ? "border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-200"
-                    : "border-neutral-200 text-neutral-600 dark:border-neutral-800 dark:text-neutral-300",
-                )}
-              >
-                {kind === "all"
-                  ? "全部"
-                  : kind === "added"
-                    ? "新增"
-                    : kind === "modified"
-                      ? "修改"
-                      : "删除"}
-              </button>
-            ))}
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="按主键值或列值筛选…"
-              className="h-7 w-48 rounded border border-neutral-300 bg-white px-2 dark:border-neutral-700 dark:bg-neutral-950"
-            />
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={visibleRows.length === 0}
-              onClick={selectAllVisible}
-            >
-              全选当前
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={selectedKeys.size === 0}
-              onClick={clearSelection}
-            >
-              取消选择 ({selectedKeys.size})
-            </Button>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-auto rounded border border-neutral-200 dark:border-neutral-800">
-            <table className="w-full border-collapse text-left">
-              <thead className="sticky top-0 bg-neutral-100 dark:bg-neutral-900">
-                <tr className="border-b border-neutral-200 dark:border-neutral-800">
-                  <th className="w-8 px-2 py-1">选</th>
-                  <th className="w-16 px-2 py-1">类型</th>
-                  <th className="px-2 py-1">主键 ({diff.pkColumns.join(", ")})</th>
-                  <th className="px-2 py-1">共享列差异详情</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleRows.map((row) => (
-                  <DiffTableRow
-                    key={row.key}
-                    row={row}
-                    diff={diff}
-                    checked={selectedKeys.has(row.key)}
-                    onToggle={() => toggleRow(row.key)}
-                  />
-                ))}
-                {visibleRows.length === 0 && (
-                  <tr>
-                    <td colSpan={4} className="px-3 py-4 text-center text-neutral-400">
-                      {diff.rows.length === 0 ? "两侧数据完全一致" : "当前筛选下无差异行"}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="shrink-0 rounded border border-neutral-200 p-2 dark:border-neutral-800">
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="font-medium">
-                参数化 DML 预览（已选 {selectedKeys.size} 行 · 单事务执行）
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                disabled={destReadOnly || applying || edits.length === 0}
-                onClick={() => void applySelected()}
-              >
-                {applying ? "同步中…" : "预览并同步到目标"}
-              </Button>
-            </div>
-            <pre className="max-h-36 overflow-auto bg-neutral-50 p-2 font-mono text-[11px] dark:bg-neutral-950">
-              {dmlPreview}
-            </pre>
-          </div>
+          <DataDiffTable
+            diff={diff}
+            counts={counts}
+            visibleRows={visibleRows}
+            selectedKeys={selectedKeys}
+            visibleSelectedCount={visibleSelectedCount}
+            filterKind={filterKind}
+            search={search}
+            onFilterKindChange={setFilterKind}
+            onSearchChange={setSearch}
+            onClearSelection={() => setSelectedKeys(new Set())}
+            onToggleAllVisible={toggleAllVisible}
+            onToggleRow={toggleRow}
+          />
+          <DataDiffDmlDrawer
+            selectedCount={selectedKeys.size}
+            hiddenSelectedCount={hiddenSelectedCount}
+            selectedDeleteCount={selectedDeleteCount}
+            editsCount={edits.length}
+            dmlPreview={dmlPreview}
+            destReadOnly={destReadOnly || !targetSessionOpen}
+            applying={comparing || applying}
+            onApply={() => void applySelected()}
+          />
         </>
       )}
     </div>
-  );
-}
-
-function DataSidePicker({
-  label,
-  side,
-  sessions,
-  databases,
-  schemas,
-  tables,
-  onChange,
-}: {
-  label: string;
-  side: DataDiffSide;
-  sessions: OpenSessionInfo[];
-  databases: DatabaseMeta[];
-  schemas: SchemaMeta[];
-  tables: TableMeta[];
-  onChange: (next: DataDiffSide) => void;
-}) {
-  const session = sessions.find((s) => s.id === side.connectionId);
-  const pg = session?.connection.driver === "postgresql";
-
-  return (
-    <fieldset className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
-      <legend className="px-1 font-medium">{label}</legend>
-      <div className="grid grid-cols-2 gap-1.5">
-        <select
-          value={side.connectionId}
-          onChange={(e) =>
-            onChange({
-              connectionId: e.target.value,
-              database: "",
-              schema: "",
-              table: "",
-            })
-          }
-          className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-        >
-          <option value="">选择已打开连接</option>
-          {sessions.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.connection.name}（{item.connection.driver}）
-            </option>
-          ))}
-        </select>
-        <select
-          value={side.database}
-          onChange={(e) =>
-            onChange({
-              ...side,
-              database: e.target.value,
-              schema: "",
-              table: "",
-            })
-          }
-          className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-        >
-          <option value="">database</option>
-          {databases.map((item) => (
-            <option key={item.name} value={item.name}>
-              {item.name}
-            </option>
-          ))}
-        </select>
-        {pg && (
-          <select
-            value={side.schema}
-            onChange={(e) => onChange({ ...side, schema: e.target.value, table: "" })}
-            className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-          >
-            <option value="">schema</option>
-            {schemas.map((item) => (
-              <option key={item.name} value={item.name}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        )}
-        <select
-          value={side.table}
-          onChange={(e) => onChange({ ...side, table: e.target.value })}
-          className={cn(
-            "h-7 rounded border border-neutral-300 bg-white px-1 font-mono dark:border-neutral-700 dark:bg-neutral-950",
-            !pg && "col-span-2",
-          )}
-        >
-          <option value="">选择表</option>
-          {tables.map((item) => (
-            <option key={item.name} value={item.name}>
-              {item.name}
-            </option>
-          ))}
-        </select>
-      </div>
-    </fieldset>
-  );
-}
-
-function renderCellValue(value: string | null) {
-  if (value === null) {
-    return <span className="italic text-neutral-400">NULL</span>;
-  }
-  if (value === "") {
-    return <span className="italic text-neutral-400">""</span>;
-  }
-  return <span className="font-mono">{value}</span>;
-}
-
-function DiffTableRow({
-  row,
-  diff,
-  checked,
-  onToggle,
-}: {
-  row: DataDiffRow;
-  diff: DataDiffResult;
-  checked: boolean;
-  onToggle: () => void;
-}) {
-  const badgeClass =
-    row.kind === "added"
-      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
-      : row.kind === "modified"
-        ? "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
-        : "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300";
-  const badgeText =
-    row.kind === "added" ? "+ 新增" : row.kind === "modified" ? "~ 修改" : "- 删除";
-
-  const changedSet = new Set(row.changedColumns);
-
-  return (
-    <tr
-      className={cn(
-        "border-b border-neutral-100 align-top hover:bg-neutral-50 dark:border-neutral-900 dark:hover:bg-neutral-900/60",
-        checked && "bg-blue-50/40 dark:bg-blue-950/20",
-      )}
-    >
-      <td className="px-2 py-1.5">
-        <input type="checkbox" checked={checked} onChange={onToggle} />
-      </td>
-      <td className="px-2 py-1.5">
-        <span className={cn("inline-block rounded px-1.5 py-0.5 text-[11px]", badgeClass)}>
-          {badgeText}
-        </span>
-      </td>
-      <td className="px-2 py-1.5 font-mono">{row.pkValues.map((v) => v ?? "NULL").join(", ")}</td>
-      <td className="px-2 py-1.5">
-        <div className="flex flex-wrap gap-x-3 gap-y-1">
-          {diff.sharedColumns.map((col, idx) => {
-            const srcVal = row.sourceValues?.[idx] ?? null;
-            const dstVal = row.destValues?.[idx] ?? null;
-            if (row.kind === "modified" && !changedSet.has(idx)) {
-              return null;
-            }
-            return (
-              <span key={col} className="inline-flex items-center gap-1">
-                <span className="text-neutral-500">{col}:</span>
-                {row.kind === "added" && renderCellValue(srcVal)}
-                {row.kind === "deleted" && renderCellValue(dstVal)}
-                {row.kind === "modified" && (
-                  <>
-                    <span className="line-through opacity-60">{renderCellValue(dstVal)}</span>
-                    <span>→</span>
-                    <span className="font-medium text-amber-700 dark:text-amber-300">
-                      {renderCellValue(srcVal)}
-                    </span>
-                  </>
-                )}
-              </span>
-            );
-          })}
-        </div>
-      </td>
-    </tr>
   );
 }

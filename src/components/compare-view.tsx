@@ -1,137 +1,265 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangleIcon,
+  Columns3Icon,
+  CopyIcon,
+  DownloadIcon,
+  InfoIcon,
+  Loader2Icon,
+  PlayIcon,
+  Rows3Icon,
+  SquareIcon,
+} from "lucide-react";
 
+import { CompareTargetPicker } from "@/components/compare/compare-target-picker";
+import {
+  EMPTY_SIDE_PICK,
+  isSameSchemaScope,
+  useSideDatabases,
+  useSideSchemas,
+  type CompareMode,
+  type SidePick,
+} from "@/components/compare/compare-types";
+import { SchemaDiffView } from "@/components/compare/schema-diff-view";
+import { SchemaSyncPreview } from "@/components/compare/schema-sync-preview";
+import { TableCopyPanel } from "@/components/compare/table-copy-panel";
+import { DataDiffView, type DataDiffSide } from "@/components/data-diff-view";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { DataDiffView } from "@/components/data-diff-view";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   diffSchemas,
   formatDiffReport,
   tableCounts,
   type SchemaDiffResult,
-  type SchemaSnapshot,
-  type TableDiff,
 } from "@/lib/schema-diff";
 import { loadSchemaSnapshot } from "@/lib/schema-snapshot";
-import { buildSyncStatements, joinSyncSql, type SyncDirection } from "@/lib/schema-sync";
-import { isReadOnly } from "@/lib/connection-meta";
-import { preferredDatabase } from "@/lib/databases";
-import { copyTargetToken } from "@/lib/table-copy";
+import type { SyncDirection } from "@/lib/schema-sync";
 import {
-  dbApi,
   sqlFileApi,
   translateError,
-  type CopyPreviewResult,
   type DatabaseMeta,
   type SchemaMeta,
 } from "@/lib/tauri-api";
-import { cn } from "@/lib/utils";
-import { useConfirmStore } from "@/stores/confirm-store";
 import { useConnectionStore } from "@/stores/connection-store";
-import { useSessionStore, type OpenSessionInfo } from "@/stores/session-store";
-
-interface SidePick {
-  connectionId: string;
-  database: string;
-  schema: string;
-}
-
-const emptyPick: SidePick = { connectionId: "", database: "", schema: "" };
-
-/** 拉一侧的库列表；还没选库时落到当前库，不选 SQLite temp。 */
-function useSideDatabases(
-  connectionId: string,
-  setDatabases: Dispatch<SetStateAction<DatabaseMeta[]>>,
-  setPick: Dispatch<SetStateAction<SidePick>>,
-) {
-  useEffect(() => {
-    if (!connectionId) {
-      setDatabases([]);
-      return;
-    }
-    let cancelled = false;
-    void dbApi
-      .listDatabases(connectionId)
-      .then((databases) => {
-        if (cancelled) return;
-        setDatabases(databases);
-        setPick((current) => {
-          if (current.connectionId !== connectionId || current.database) return current;
-          const database = preferredDatabase(databases);
-          return database ? { ...current, database } : current;
-        });
-      })
-      .catch(() => {
-        if (!cancelled) setDatabases([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [connectionId, setDatabases, setPick]);
-}
+import { useSessionStore } from "@/stores/session-store";
 
 /**
- * 双连接结构对比工作台（FR-220 / FR-261）。
- * 只使用已经打开的连接，不会偷偷 connection_open。
+ * 双连接三模式对比工作台（FR-220 / FR-261 / FR-266 / Apple HIG §5.2）：
+ * - 顶层 Apple 分段切换：结构对比 | 数据对比 | 表数据拷贝；
+ * - 仅操作已打开连接，绝不隐式 connection_open；
+ * - 任意目标切换或一键 A ⇄ B 互换均递增请求代次并作废旧快照/旧预览（P0-02）。
  */
 export function CompareView() {
   const openSessions = useSessionStore((s) => s.openSessions);
-  const confirm = useConfirmStore((s) => s.confirm);
-  const [left, setLeft] = useState<SidePick>(emptyPick);
-  const [right, setRight] = useState<SidePick>(emptyPick);
+  const connections = useConnectionStore((s) => s.connections);
+
+  const [compareMode, setCompareMode] = useState<CompareMode>("schema");
+  const [left, setLeft] = useState<SidePick>(EMPTY_SIDE_PICK);
+  const [right, setRight] = useState<SidePick>(EMPTY_SIDE_PICK);
   const [leftDbs, setLeftDbs] = useState<DatabaseMeta[]>([]);
   const [rightDbs, setRightDbs] = useState<DatabaseMeta[]>([]);
   const [leftSchemas, setLeftSchemas] = useState<SchemaMeta[]>([]);
   const [rightSchemas, setRightSchemas] = useState<SchemaMeta[]>([]);
+
   const [loading, setLoading] = useState(false);
+  const [syncExecuting, setSyncExecuting] = useState(false);
+  const [copyRunning, setCopyRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [diff, setDiff] = useState<SchemaDiffResult | null>(null);
+  const [diffMeta, setDiffMeta] = useState<{
+    leftSessionId: string;
+    rightSessionId: string;
+    gen: number;
+  } | null>(null);
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
-  const [hideEqual, setHideEqual] = useState(true);
   const [direction, setDirection] = useState<SyncDirection>("toRight");
-  const [compareMode, setCompareMode] = useState<"schema" | "data">("schema");
+  const [copyTableSeed, setCopyTableSeed] = useState<{
+    key: number;
+    source: string;
+    dest: string;
+  }>({ key: 0, source: "", dest: "" });
+
   const compareGen = useRef(0);
 
   const leftSession = openSessions.find((item) => item.id === left.connectionId) ?? null;
   const rightSession = openSessions.find((item) => item.id === right.connectionId) ?? null;
+  const leftIsPg = leftSession?.connection.driver === "postgresql";
+  const rightIsPg = rightSession?.connection.driver === "postgresql";
 
-  useSideDatabases(left.connectionId, setLeftDbs, setLeft);
-  useSideDatabases(right.connectionId, setRightDbs, setRight);
+  const leftConnection = useMemo(
+    () =>
+      connections.find((c) => c.id === left.connectionId) ??
+      leftSession?.connection ??
+      null,
+    [connections, left.connectionId, leftSession],
+  );
+  const rightConnection = useMemo(
+    () =>
+      connections.find((c) => c.id === right.connectionId) ??
+      rightSession?.connection ??
+      null,
+    [connections, right.connectionId, rightSession],
+  );
 
-  useEffect(() => {
-    const session = leftSession;
-    if (!session || session.connection.driver !== "postgresql" || !left.database) {
-      setLeftSchemas([]);
-      return;
-    }
-    void dbApi
-      .listSchemas(left.connectionId, left.database)
-      .then(setLeftSchemas)
-      .catch(() => setLeftSchemas([]));
-  }, [left.connectionId, left.database, leftSession]);
+  /** P0-02：目标/方向上下文或自动选中库/Schema 变动时立刻作废在途对比与旧结果 */
+  const invalidateSchemaCompare = useCallback(() => {
+    compareGen.current += 1;
+    setLoading(false);
+    setDiff(null);
+    setDiffMeta(null);
+    setSelectedTable(null);
+    setError(null);
+    setNotice(null);
+  }, []);
 
-  useEffect(() => {
-    const session = rightSession;
-    if (!session || session.connection.driver !== "postgresql" || !right.database) {
-      setRightSchemas([]);
-      return;
-    }
-    void dbApi
-      .listSchemas(right.connectionId, right.database)
-      .then(setRightSchemas)
-      .catch(() => setRightSchemas([]));
-  }, [right.connectionId, right.database, rightSession]);
+  const handleAutoPickLeftDb = useCallback(
+    (connectionId: string, database: string) => {
+      invalidateSchemaCompare();
+      setLeft((cur) =>
+        cur.connectionId === connectionId && !cur.database
+          ? { ...cur, database }
+          : cur,
+      );
+    },
+    [invalidateSchemaCompare],
+  );
+
+  const handleAutoPickRightDb = useCallback(
+    (connectionId: string, database: string) => {
+      invalidateSchemaCompare();
+      setRight((cur) =>
+        cur.connectionId === connectionId && !cur.database
+          ? { ...cur, database }
+          : cur,
+      );
+    },
+    [invalidateSchemaCompare],
+  );
+
+  const handleAutoPickLeftSchema = useCallback(
+    (connectionId: string, database: string, schema: string) => {
+      invalidateSchemaCompare();
+      setLeft((cur) =>
+        cur.connectionId === connectionId &&
+        cur.database === database &&
+        !cur.schema
+          ? { ...cur, schema }
+          : cur,
+      );
+    },
+    [invalidateSchemaCompare],
+  );
+
+  const handleAutoPickRightSchema = useCallback(
+    (connectionId: string, database: string, schema: string) => {
+      invalidateSchemaCompare();
+      setRight((cur) =>
+        cur.connectionId === connectionId &&
+        cur.database === database &&
+        !cur.schema
+          ? { ...cur, schema }
+          : cur,
+      );
+    },
+    [invalidateSchemaCompare],
+  );
+
+  useSideDatabases(left, setLeftDbs, handleAutoPickLeftDb);
+  useSideDatabases(right, setRightDbs, handleAutoPickRightDb);
+  const { loading: leftSchemasLoading } = useSideSchemas(
+    left,
+    leftIsPg,
+    setLeftSchemas,
+    handleAutoPickLeftSchema,
+  );
+  const { loading: rightSchemasLoading } = useSideSchemas(
+    right,
+    rightIsPg,
+    setRightSchemas,
+    handleAutoPickRightSchema,
+  );
+
+  const pgSchemasLoading = leftSchemasLoading || rightSchemasLoading;
+  const pgSchemasReady =
+    (!leftIsPg || (!leftSchemasLoading && Boolean(left.schema))) &&
+    (!rightIsPg || (!rightSchemasLoading && Boolean(right.schema)));
+
+  const sameSchemaScope = useMemo(
+    () => isSameSchemaScope(left, right, leftIsPg, rightIsPg),
+    [left, leftIsPg, right, rightIsPg],
+  );
+
+  const handleChangeLeft = useCallback(
+    (next: SidePick) => {
+      invalidateSchemaCompare();
+      setLeft(next);
+    },
+    [invalidateSchemaCompare],
+  );
+
+  const handleChangeRight = useCallback(
+    (next: SidePick) => {
+      invalidateSchemaCompare();
+      setRight(next);
+    },
+    [invalidateSchemaCompare],
+  );
+
+  const handleSwapSides = useCallback(() => {
+    if (loading || syncExecuting || copyRunning) return;
+    invalidateSchemaCompare();
+    setLeft(right);
+    setRight(left);
+  }, [copyRunning, invalidateSchemaCompare, left, loading, right, syncExecuting]);
+
+  const handleSwitchToCopyFromDataDiff = useCallback(
+    (dataLeft: DataDiffSide, dataRight: DataDiffSide) => {
+      invalidateSchemaCompare();
+      setLeft({
+        connectionId: dataLeft.connectionId,
+        database: dataLeft.database,
+        schema: dataLeft.schema,
+      });
+      setRight({
+        connectionId: dataRight.connectionId,
+        database: dataRight.database,
+        schema: dataRight.schema,
+      });
+      setCopyTableSeed((prev) => ({
+        key: prev.key + 1,
+        source: dataLeft.table,
+        dest: dataRight.table,
+      }));
+      setCompareMode("copy");
+    },
+    [invalidateSchemaCompare],
+  );
 
   async function runCompare() {
     if (!leftSession || !rightSession || !left.database || !right.database) {
       setError("请选择两条已打开连接及其 database");
       return;
     }
+    if (!pgSchemasReady) {
+      setError("正在等待 PostgreSQL Schema 加载完成，请稍候再试");
+      return;
+    }
+    if (sameSchemaScope) {
+      setError("左侧与右侧指向同一连接下的同一库/Schema，请选择不同的对比目标");
+      return;
+    }
     const token = ++compareGen.current;
+    const capturedLeftSessionId = leftSession.sessionId;
+    const capturedRightSessionId = rightSession.sessionId;
     setLoading(true);
     setError(null);
+    setNotice(null);
     setDiff(null);
+    setDiffMeta(null);
     setSelectedTable(null);
     try {
       const [leftSnap, rightSnap] = await Promise.all([
@@ -140,10 +268,7 @@ export function CompareView() {
           connectionName: leftSession.connection.name,
           driver: leftSession.connection.driver,
           database: left.database,
-          schema:
-            leftSession.connection.driver === "postgresql"
-              ? left.schema || "public"
-              : null,
+          schema: leftIsPg ? left.schema : null,
         }).catch((e) => {
           throw new Error(`左侧：${translateError(e)}`);
         }),
@@ -152,16 +277,21 @@ export function CompareView() {
           connectionName: rightSession.connection.name,
           driver: rightSession.connection.driver,
           database: right.database,
-          schema:
-            rightSession.connection.driver === "postgresql"
-              ? right.schema || "public"
-              : null,
+          schema: rightIsPg ? right.schema : null,
         }).catch((e) => {
           throw new Error(`右侧：${translateError(e)}`);
         }),
       ]);
       if (token !== compareGen.current) return;
-      setDiff(diffSchemas(leftSnap, rightSnap));
+      const result = diffSchemas(leftSnap, rightSnap);
+      setDiff(result);
+      setDiffMeta({
+        leftSessionId: capturedLeftSessionId,
+        rightSessionId: capturedRightSessionId,
+        gen: token,
+      });
+      const firstChanged = result.tables.find((t) => t.status !== "equal") ?? result.tables[0];
+      if (firstChanged) setSelectedTable(firstChanged.name);
     } catch (e) {
       if (token !== compareGen.current) return;
       setError(e instanceof Error ? e.message : translateError(e));
@@ -170,20 +300,11 @@ export function CompareView() {
     }
   }
 
-  function cancel() {
+  function cancelCompare() {
     compareGen.current += 1;
     setLoading(false);
+    setNotice("已取消前端等待（不会中断数据库服务端查询）");
   }
-
-  const counts = diff ? tableCounts(diff) : null;
-  const visibleTables = useMemo(() => {
-    if (!diff) return [];
-    return hideEqual ? diff.tables.filter((table) => table.status !== "equal") : diff.tables;
-  }, [diff, hideEqual]);
-  const selected: TableDiff | undefined = diff?.tables.find((table) => table.name === selectedTable);
-
-  const sync = diff ? buildSyncStatements(diff, direction) : null;
-  const target = direction === "toRight" ? diff?.right : diff?.left;
 
   async function exportReport() {
     if (!diff) return;
@@ -197,547 +318,252 @@ export function CompareView() {
     await sqlFileApi.write(path, formatDiffReport(diff));
   }
 
-  async function saveScript() {
-    if (!sync || sync.error || sync.statements.length === 0) return;
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const path = await save({
-      title: "保存同步 SQL",
-      defaultPath: "schema-sync.sql",
-      filters: [{ name: "SQL", extensions: ["sql"] }],
-    });
-    if (typeof path !== "string") return;
-    await sqlFileApi.write(path, joinSyncSql(sync.statements));
-  }
-
-  async function executeScript() {
-    if (!sync || sync.error || !target || sync.statements.length === 0) return;
-    const sql = joinSyncSql(sync.statements);
-    const ok = await confirm({
-      title: "在目标连接执行同步脚本",
-      message: `目标：${target.connectionName} / ${target.database}\nDDL 失败通常无法整体回滚。\n\n${sql}`,
-      confirmText: "执行",
-      danger: sync.statements.some((item) => item.dangerous),
-    });
-    if (!ok) return;
-    try {
-      const result = await dbApi.queryMany(target.connectionId, sql, {
-        allowWrite: true,
-        schema: target.schema,
-      });
-      const failed = result.statements.findIndex((item) => item.outcome.status === "error");
-      if (failed >= 0) {
-        const item = result.statements[failed];
-        const key =
-          item.outcome.status === "error" ? item.outcome.key : "error.driver.query_failed";
-        setError(`第 ${failed + 1} 条已失败：${translateError(key)}（此前语句可能已生效）`);
-      } else {
-        setError(null);
-      }
-      await runCompare();
-    } catch (e) {
-      setError(translateError(e));
-    }
-  }
+  const counts = diff ? tableCounts(diff) : null;
+  const pickersLocked = loading || syncExecuting || copyRunning;
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden p-3 text-xs">
-      <div className="flex shrink-0 items-center gap-2">
-        <div className="inline-flex rounded border border-neutral-200 p-0.5 dark:border-neutral-800">
-          <button
-            type="button"
-            onClick={() => setCompareMode("schema")}
-            className={cn(
-              "rounded px-2.5 py-1",
-              compareMode === "schema"
-                ? "bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900"
-                : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100",
-            )}
-          >
-            结构对比
-          </button>
-          <button
-            type="button"
-            onClick={() => setCompareMode("data")}
-            className={cn(
-              "rounded px-2.5 py-1",
-              compareMode === "data"
-                ? "bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-900"
-                : "text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100",
-            )}
-          >
-            数据对比
-          </button>
-        </div>
-      </div>
+    <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-background p-3.5 text-xs">
+      {/* 顶栏：三模式 Apple Segmented Control */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        <Tabs
+          value={compareMode}
+          onValueChange={(value) => {
+            if (pickersLocked) return;
+            setCompareMode(value as CompareMode);
+          }}
+          className="gap-0"
+        >
+          <TabsList variant="segmented">
+            <TabsTrigger value="schema" disabled={pickersLocked}>
+              <Columns3Icon className="size-3.5" strokeWidth={1.75} />
+              结构对比
+            </TabsTrigger>
+            <TabsTrigger value="data" disabled={pickersLocked}>
+              <Rows3Icon className="size-3.5" strokeWidth={1.75} />
+              数据对比
+            </TabsTrigger>
+            <TabsTrigger value="copy" disabled={pickersLocked}>
+              <CopyIcon className="size-3.5" strokeWidth={1.75} />
+              表数据拷贝
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
 
-      {openSessions.length < 2 && (
-        <p className="rounded border border-amber-200 bg-amber-50 px-3 py-2 text-amber-800 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200">
-          请先在左侧列表双击打开两条连接（切换焦点不会断开旧连接），再来对比。
-        </p>
-      )}
-
-      {compareMode === "data" ? (
-        <DataDiffView initialLeft={left} initialRight={right} />
-      ) : (
-        <>
-          <div className="grid shrink-0 grid-cols-2 gap-3">
-        <SidePicker
-          label="左侧（参考）"
-          pick={left}
-          sessions={openSessions}
-          databases={leftDbs}
-          schemas={leftSchemas}
-          onChange={setLeft}
-        />
-        <SidePicker
-          label="右侧（对照）"
-          pick={right}
-          sessions={openSessions}
-          databases={rightDbs}
-          schemas={rightSchemas}
-          onChange={setRight}
-        />
-      </div>
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <Button type="button" size="sm" disabled={loading} onClick={() => void runCompare()}>
-          {loading ? "对比中…" : "开始对比"}
-        </Button>
-        {loading && (
-          <Button type="button" size="sm" variant="outline" onClick={cancel}>
-            取消
-          </Button>
-        )}
-        {diff && (
-          <>
-            <Button type="button" size="sm" variant="outline" onClick={() => void exportReport()}>
-              导出报告
-            </Button>
-            <label className="flex items-center gap-1">
-              <input
-                type="checkbox"
-                checked={hideEqual}
-                onChange={(e) => setHideEqual(e.target.checked)}
-              />
-              隐藏一致表
-            </label>
-            {counts && (
-              <span className="text-neutral-500">
-                仅左 {counts.leftOnly} · 仅右 {counts.rightOnly} · 变更 {counts.changed} · 一致{" "}
-                {counts.equal}
-              </span>
-            )}
-            <span className="text-neutral-400">
+        {compareMode === "schema" && diff && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+            <span>
               快照 {diff.left.capturedAt} / {diff.right.capturedAt}
             </span>
-          </>
-        )}
-      </div>
-      {diff?.crossDriver && (
-        <p className="rounded border border-amber-200 px-3 py-1.5 text-amber-700 dark:border-amber-900 dark:text-amber-300">
-          方言不同，仅供人工阅读，不能一键同步。
-        </p>
-      )}
-      {error && <p className="text-red-600">{error}</p>}
-
-      {diff && (
-        <div className="grid min-h-0 flex-1 grid-cols-[16rem_1fr] gap-3">
-          <ul className="min-h-0 overflow-auto rounded border border-neutral-200 dark:border-neutral-800">
-            {visibleTables.map((table) => (
-              <li key={table.name}>
-                <button
-                  type="button"
-                  onClick={() => setSelectedTable(table.name)}
-                  className={cn(
-                    "flex w-full items-center justify-between px-2 py-1 text-left hover:bg-neutral-50 dark:hover:bg-neutral-900",
-                    selectedTable === table.name && "bg-blue-50 dark:bg-blue-950",
-                  )}
-                >
-                  <span className="truncate">{table.name}</span>
-                  <span className="text-neutral-400">{statusLabel(table.status)}</span>
-                </button>
-              </li>
-            ))}
-            {visibleTables.length === 0 && (
-              <li className="px-2 py-3 text-neutral-400">没有可见差异</li>
-            )}
-          </ul>
-          <div className="min-h-0 overflow-auto rounded border border-neutral-200 p-2 dark:border-neutral-800">
-            {selected ? (
-              <TableDetail table={selected} />
-            ) : (
-              <p className="text-neutral-400">选择一张表查看列 / 索引 / 约束对照</p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {diff && (
-        <div className="shrink-0 rounded border border-neutral-200 p-2 dark:border-neutral-800">
-          <div className="mb-1 flex flex-wrap items-center gap-2">
-            <span className="font-medium">结构同步脚本</span>
-            <select
-              value={direction}
-              onChange={(e) => setDirection(e.target.value as SyncDirection)}
-              className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-            >
-              <option value="toRight">把右侧改成与左侧一致</option>
-              <option value="toLeft">把左侧改成与右侧一致</option>
-            </select>
             <Button
               type="button"
               size="sm"
               variant="outline"
-              disabled={!sync || !!sync.error || sync.statements.length === 0}
-              onClick={() => void saveScript()}
+              onClick={() => void exportReport()}
             >
-              保存 SQL
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={!sync || !!sync.error || sync.statements.length === 0 || !!diff.crossDriver}
-              onClick={() => void executeScript()}
-            >
-              预览并执行
+              <DownloadIcon className="size-3.5" strokeWidth={1.75} />
+              导出报告
             </Button>
           </div>
-          <pre className="max-h-40 overflow-auto bg-neutral-50 p-2 font-mono text-[11px] dark:bg-neutral-950">
-            {sync?.error ??
-              (sync && sync.statements.length > 0
-                ? joinSyncSql(sync.statements)
-                : "-- 没有可同步的结构变更")}
-          </pre>
+        )}
+      </div>
+
+      {openSessions.length < 2 && (
+        <div className="flex shrink-0 items-center gap-2 rounded-xl border border-info/25 bg-info-subtle px-3 py-2 text-xs text-info-foreground">
+          <InfoIcon className="size-4 shrink-0" strokeWidth={1.75} />
+          <span>
+            在左侧列表双击可同时保持多条连接打开（切换焦点不会断开旧连接）；单条连接也可跨库对比。
+          </span>
         </div>
       )}
 
-      {leftSession && rightSession && left.database && right.database && (
-        <CopyPanel
-          left={left}
-          right={right}
-          leftName={leftSession.connection.name}
-          rightName={rightSession.connection.name}
-          tables={diff?.tables.map((table) => table.name) ?? []}
+      {compareMode === "data" ? (
+        <DataDiffView
+          initialLeft={left}
+          initialRight={right}
+          onSwitchToCopy={handleSwitchToCopyFromDataDiff}
         />
-      )}
+      ) : (
+        <>
+          <CompareTargetPicker
+            leftLabel={compareMode === "copy" ? "源连接（读取）" : "左侧（参考）"}
+            rightLabel={compareMode === "copy" ? "目标连接（写入）" : "右侧（对照）"}
+            left={left}
+            right={right}
+            sessions={openSessions}
+            leftDbs={leftDbs}
+            rightDbs={rightDbs}
+            leftSchemas={leftSchemas}
+            rightSchemas={rightSchemas}
+            writeTargetSide={
+              compareMode === "copy"
+                ? "right"
+                : direction === "toLeft"
+                  ? "left"
+                  : "right"
+            }
+            disabled={pickersLocked}
+            onChangeLeft={handleChangeLeft}
+            onChangeRight={handleChangeRight}
+            onSwap={handleSwapSides}
+          />
+
+          {compareMode === "copy" ? (
+            <TableCopyPanel
+              key={copyTableSeed.key}
+              left={left}
+              right={right}
+              leftSession={leftSession}
+              rightSession={rightSession}
+              initialSourceTable={copyTableSeed.source}
+              initialDestTable={copyTableSeed.dest}
+              onRunningChange={setCopyRunning}
+            />
+          ) : (
+            <>
+              {/* 结构对比动作栏 */}
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={
+                    loading ||
+                    syncExecuting ||
+                    !leftSession ||
+                    !rightSession ||
+                    !left.database ||
+                    !right.database ||
+                    !pgSchemasReady ||
+                    sameSchemaScope
+                  }
+                  onClick={() => void runCompare()}
+                >
+                  {loading ? (
+                    <>
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      对比中…
+                    </>
+                  ) : (
+                    <>
+                      <PlayIcon className="size-3.5" strokeWidth={1.75} />
+                      开始对比
+                    </>
+                  )}
+                </Button>
+
+                {pgSchemasLoading && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Loader2Icon className="size-3 animate-spin" />
+                    正在加载 Schema…
+                  </span>
+                )}
+
+                {loading && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={cancelCompare}
+                  >
+                    <SquareIcon className="size-3" strokeWidth={2} />
+                    取消
+                  </Button>
+                )}
+
+                {counts && (
+                  <div className="ml-auto flex flex-wrap items-center gap-1.5 tabular-nums">
+                    <Badge variant="info" size="xs">
+                      仅左 {counts.leftOnly}
+                    </Badge>
+                    <Badge variant="success" size="xs">
+                      仅右 {counts.rightOnly}
+                    </Badge>
+                    <Badge variant="warning" size="xs">
+                      变更 {counts.changed}
+                    </Badge>
+                    <Badge variant="muted" size="xs">
+                      一致 {counts.equal}
+                    </Badge>
+                  </div>
+                )}
+              </div>
+
+              {sameSchemaScope && (
+                <div className="flex shrink-0 items-center gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+                  <AlertTriangleIcon className="size-4 shrink-0" strokeWidth={1.75} />
+                  两侧指向同一连接下的同一库/Schema，请选择不同的库或连接。
+                </div>
+              )}
+              {diff?.crossDriver && (
+                <div className="flex shrink-0 items-center gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+                  <AlertTriangleIcon className="size-4 shrink-0" strokeWidth={1.75} />
+                  方言不同，仅供人工阅读，不能一键生成或执行同步脚本。
+                </div>
+              )}
+              {error && (
+                <p className="shrink-0 rounded-xl bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+                  {error}
+                </p>
+              )}
+              {notice && (
+                <p className="shrink-0 rounded-xl bg-muted px-3 py-1.5 text-xs text-muted-foreground">
+                  {notice}
+                </p>
+              )}
+
+              {diff && diffMeta ? (
+                <>
+                  <SchemaDiffView
+                    diff={diff}
+                    selectedTable={selectedTable}
+                    onSelectTable={setSelectedTable}
+                  />
+                  <SchemaSyncPreview
+                    diff={diff}
+                    direction={direction}
+                    leftConnection={leftConnection}
+                    rightConnection={rightConnection}
+                    expectedTargetSessionId={
+                      direction === "toRight"
+                        ? diffMeta.rightSessionId
+                        : diffMeta.leftSessionId
+                    }
+                    expectedGen={diffMeta.gen}
+                    getCurrentGen={() => compareGen.current}
+                    targetSessionOpen={Boolean(
+                      direction === "toRight"
+                        ? rightSession &&
+                            rightSession.sessionId === diffMeta.rightSessionId
+                        : leftSession &&
+                            leftSession.sessionId === diffMeta.leftSessionId,
+                    )}
+                    executing={syncExecuting}
+                    onDirectionChange={setDirection}
+                    onExecutingChange={setSyncExecuting}
+                    onError={setError}
+                    onSuccessAfterExecute={runCompare}
+                  />
+                </>
+              ) : (
+                !loading && (
+                  <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-border bg-card/60 p-8 text-center">
+                    <div className="flex max-w-sm flex-col items-center gap-2">
+                      <div className="flex size-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+                        <Columns3Icon className="size-5" strokeWidth={1.75} />
+                      </div>
+                      <p className="text-sm font-medium text-foreground">
+                        双连接结构对比
+                      </p>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        选择左右两侧已打开连接与库后点击「开始对比」，即可按表检视列、索引与约束差异并审阅同步 DDL。
+                      </p>
+                    </div>
+                  </div>
+                )
+              )}
+            </>
+          )}
         </>
       )}
-    </div>
-  );
-}
-
-function statusLabel(status: TableDiff["status"]): string {
-  if (status === "leftOnly") return "仅左";
-  if (status === "rightOnly") return "仅右";
-  if (status === "changed") return "变更";
-  return "一致";
-}
-
-function SidePicker({
-  label,
-  pick,
-  sessions,
-  databases,
-  schemas,
-  onChange,
-}: {
-  label: string;
-  pick: SidePick;
-  sessions: OpenSessionInfo[];
-  databases: DatabaseMeta[];
-  schemas: SchemaMeta[];
-  onChange: (next: SidePick) => void;
-}) {
-  const session = sessions.find((item) => item.id === pick.connectionId);
-  const pg = session?.connection.driver === "postgresql";
-  return (
-    <fieldset className="rounded border border-neutral-200 p-2 dark:border-neutral-800">
-      <legend className="px-1 font-medium">{label}</legend>
-      <div className="flex flex-col gap-1">
-        <select
-          value={pick.connectionId}
-          onChange={(e) =>
-            onChange({ connectionId: e.target.value, database: "", schema: "" })
-          }
-          className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-        >
-          <option value="">选择已打开连接</option>
-          {sessions.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.connection.name}（{item.connection.driver}）
-            </option>
-          ))}
-        </select>
-        <select
-          value={pick.database}
-          onChange={(e) => onChange({ ...pick, database: e.target.value, schema: "" })}
-          className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-        >
-          <option value="">database</option>
-          {databases.map((item) => (
-            <option key={item.name} value={item.name}>
-              {item.name}
-            </option>
-          ))}
-        </select>
-        {pg && (
-          <select
-            value={pick.schema}
-            onChange={(e) => onChange({ ...pick, schema: e.target.value })}
-            className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-          >
-            <option value="">schema</option>
-            {schemas.map((item) => (
-              <option key={item.name} value={item.name}>
-                {item.name}
-              </option>
-            ))}
-          </select>
-        )}
-      </div>
-    </fieldset>
-  );
-}
-
-function TableDetail({ table }: { table: TableDiff }) {
-  return (
-    <div className="flex flex-col gap-3">
-      <h3 className="text-sm font-medium">
-        {table.name} · {statusLabel(table.status)}
-        {table.commentChanged ? " · 注释不同（可忽略）" : ""}
-      </h3>
-      <section>
-        <h4 className="mb-1 font-medium text-neutral-500">列</h4>
-        <table className="w-full border-collapse">
-          <thead>
-            <tr className="text-left text-neutral-400">
-              <th className="py-0.5">名称</th>
-              <th>左</th>
-              <th>右</th>
-              <th>变化</th>
-            </tr>
-          </thead>
-          <tbody>
-            {table.columns.map((column) => (
-              <tr
-                key={column.name}
-                className={cn(
-                  column.left === null ||
-                    column.right === null ||
-                    column.changes.some((c) => c !== "comment")
-                    ? "bg-amber-50 dark:bg-amber-950/40"
-                    : undefined,
-                )}
-              >
-                <td className="py-0.5 font-mono">{column.name}</td>
-                <td className="font-mono">{column.left?.dataType ?? "—"}</td>
-                <td className="font-mono">{column.right?.dataType ?? "—"}</td>
-                <td>{column.changes.filter((c) => c !== "comment").join(", ") || "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
-      <section>
-        <h4 className="mb-1 font-medium text-neutral-500">索引</h4>
-        {table.indexes.map((index) => (
-          <p key={index.name} className="font-mono">
-            {index.name}
-            {!index.left ? " +仅右" : !index.right ? " -仅左" : index.changed ? " ~变更" : ""}
-          </p>
-        ))}
-      </section>
-      <section>
-        <h4 className="mb-1 font-medium text-neutral-500">约束</h4>
-        {table.constraints.map((constraint) => (
-          <p key={constraint.name} className="font-mono">
-            {constraint.name} {constraint.left?.constraintType ?? constraint.right?.constraintType}
-            {!constraint.left ? " +仅右" : !constraint.right ? " -仅左" : constraint.changed ? " ~变更" : ""}
-          </p>
-        ))}
-      </section>
-    </div>
-  );
-}
-
-function CopyPanel({
-  left,
-  right,
-  leftName,
-  rightName,
-  tables,
-}: {
-  left: SidePick;
-  right: SidePick;
-  leftName: string;
-  rightName: string;
-  tables: string[];
-}) {
-  const confirm = useConfirmStore((s) => s.confirm);
-  const destConn = useConnectionStore((s) =>
-    s.connections.find((c) => c.id === right.connectionId),
-  );
-  const destReadOnly = isReadOnly(destConn);
-  const [sourceTable, setSourceTable] = useState(tables[0] ?? "");
-  const [destTable, setDestTable] = useState(tables[0] ?? "");
-  const [mode, setMode] = useState<"append" | "replace">("append");
-  const [confirmTarget, setConfirmTarget] = useState("");
-  const [preview, setPreview] = useState<CopyPreviewResult | null>(null);
-  const [copied, setCopied] = useState(0);
-  const [running, setRunning] = useState(false);
-  const [queryId, setQueryId] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
-  const expected = copyTargetToken(right.database, destTable);
-
-  useEffect(() => {
-    if (!sourceTable || !destTable) return;
-    void dbApi
-      .copyPreview({
-        source: {
-          id: left.connectionId,
-          database: left.database,
-          schema: left.schema || null,
-          table: sourceTable,
-        },
-        dest: {
-          id: right.connectionId,
-          database: right.database,
-          schema: right.schema || null,
-          table: destTable,
-        },
-      })
-      .then(setPreview)
-      .catch(() => setPreview(null));
-  }, [left, right, sourceTable, destTable]);
-
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    void listen<{ queryId: string; copied: number }>("copy:progress", (event) => {
-      if (event.payload.queryId === queryId) setCopied(event.payload.copied);
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => unlisten?.();
-  }, [queryId]);
-
-  async function runCopy() {
-    if (destReadOnly) {
-      setMessage("目标连接已设为应用只读，已拒绝拷贝。");
-      return;
-    }
-    if (!preview || preview.crossDriver || preview.mappings.length === 0) return;
-    if (confirmTarget.trim() !== expected) return;
-    const ok = await confirm({
-      title: "拷贝表数据",
-      message: `从「${leftName}」.${left.database}.${sourceTable} 拷到「${rightName}」.${right.database}.${destTable}\n模式：${mode}${mode === "replace" ? `\n将先执行：${preview.replaceSql}` : "（追加）"}\n映射 ${preview.mappings.length} 列。`,
-      confirmText: "拷贝",
-      danger: mode === "replace",
-    });
-    if (!ok) return;
-    const id = crypto.randomUUID();
-    setQueryId(id);
-    setRunning(true);
-    setCopied(0);
-    setMessage(null);
-    try {
-      const result = await dbApi.copyTableRows({
-        source: {
-          id: left.connectionId,
-          database: left.database,
-          schema: left.schema || null,
-          table: sourceTable,
-        },
-        dest: {
-          id: right.connectionId,
-          database: right.database,
-          schema: right.schema || null,
-          table: destTable,
-        },
-        mode,
-        confirmTarget,
-        queryId: id,
-      });
-      setMessage(`已拷贝 ${result.copied} 行`);
-    } catch (e) {
-      setMessage(translateError(e));
-    } finally {
-      setRunning(false);
-      setQueryId(null);
-    }
-  }
-
-  return (
-    <div className="shrink-0 rounded border border-neutral-200 p-2 dark:border-neutral-800">
-      <p className="mb-1 font-medium">拷贝数据（左 → 右）</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <label>
-          源表
-          <input
-            value={sourceTable}
-            onChange={(e) => setSourceTable(e.target.value)}
-            list="copy-tables"
-            className="ml-1 h-7 rounded border border-neutral-300 bg-white px-1 font-mono dark:border-neutral-700 dark:bg-neutral-950"
-          />
-        </label>
-        <label>
-          目标表
-          <input
-            value={destTable}
-            onChange={(e) => setDestTable(e.target.value)}
-            list="copy-tables"
-            className="ml-1 h-7 rounded border border-neutral-300 bg-white px-1 font-mono dark:border-neutral-700 dark:bg-neutral-950"
-          />
-        </label>
-        <datalist id="copy-tables">
-          {tables.map((name) => (
-            <option key={name} value={name} />
-          ))}
-        </datalist>
-        <select
-          value={mode}
-          onChange={(e) => setMode(e.target.value as "append" | "replace")}
-          className="h-7 rounded border border-neutral-300 bg-white px-1 dark:border-neutral-700 dark:bg-neutral-950"
-        >
-          <option value="append">追加</option>
-          <option value="replace">先清空再插入</option>
-        </select>
-        <label>
-          手输目标 {expected}
-          <input
-            value={confirmTarget}
-            onChange={(e) => setConfirmTarget(e.target.value)}
-            className="ml-1 h-7 rounded border border-neutral-300 bg-white px-1 font-mono dark:border-neutral-700 dark:bg-neutral-950"
-          />
-        </label>
-        <Button
-          type="button"
-          size="sm"
-          disabled={
-            destReadOnly ||
-            running ||
-            !preview ||
-            preview.crossDriver ||
-            preview.mappings.length === 0 ||
-            confirmTarget.trim() !== expected
-          }
-          onClick={() => void runCopy()}
-        >
-          {running ? `拷贝中… ${copied}` : "预览并拷贝"}
-        </Button>
-        {running && queryId && (
-          <Button type="button" size="sm" variant="outline" onClick={() => void dbApi.cancelQuery(queryId)}>
-            取消
-          </Button>
-        )}
-      </div>
-      {preview && (
-        <p className="mt-1 text-neutral-500">
-          {preview.crossDriver
-            ? "方言不同，不能拷贝"
-            : `源 ${preview.sourceTotal ?? "未知"} 行 · 目标已有 ${preview.destTotal ?? "未知"} 行 · 映射 ${preview.mappings.map((m) => `${m.source}→${m.dest}`).join(", ") || "无"}`}
-          {mode === "replace" && preview.replaceSql ? ` · ${preview.replaceSql}` : ""}
-        </p>
-      )}
-      {message && <p className="mt-1">{message}</p>}
     </div>
   );
 }
