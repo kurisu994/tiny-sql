@@ -1,5 +1,11 @@
 "use client";
 
+import { useId } from "react";
+import { FolderOpenIcon, ShieldCheckIcon } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/select";
 import type { SslConfig, SslMode } from "@/lib/tauri-api";
 
 /** 连接表单「SSL」标签页属性 */
@@ -19,7 +25,8 @@ const SSL_MODE_OPTIONS: { value: SslMode; label: string }[] = [
 ];
 
 /**
- * 连接表单「SSL」标签页组件（同时适用于 MySQL 与 PostgreSQL）。
+ * 连接表单「SSL」标签页组件（同时适用于 MySQL 与 PostgreSQL）：
+ * 采用纵向全宽单列证书选择器（§6.1），避免窄列截断长路径。
  */
 export function ConnectionFormSsl({ ssl, onChange }: ConnectionFormSslProps) {
   const enabled = ssl.mode !== "disabled";
@@ -27,37 +34,51 @@ export function ConnectionFormSsl({ ssl, onChange }: ConnectionFormSslProps) {
     onChange({ ...ssl, [key]: value });
 
   return (
-    <div className="flex flex-col gap-3 rounded-md border border-neutral-200 p-3 dark:border-neutral-800">
-      <label className="flex flex-col gap-1 text-sm">
-        <span className="text-neutral-600 dark:text-neutral-400">SSL 模式</span>
-        <select
-          value={ssl.mode}
-          onChange={(e) => set("mode", e.target.value as SslMode)}
-          className="rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-        >
-          {SSL_MODE_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-      </label>
+    <div className="space-y-4">
+      <div className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-2xs">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground">
+          <ShieldCheckIcon className="size-3.5" strokeWidth={1.75} />
+          <span>TLS / SSL 加密模式</span>
+        </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <label className="flex flex-col gap-1.5 text-xs">
+          <span className="font-medium text-foreground">SSL 模式</span>
+          <NativeSelect
+            value={ssl.mode}
+            onChange={(e) => set("mode", e.target.value as SslMode)}
+            wrapperClassName="w-full"
+          >
+            {SSL_MODE_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </NativeSelect>
+        </label>
+      </div>
+
+      <div className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-2xs">
+        <div className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+          证书与私钥路径（可选）
+        </div>
+
         <FileField
           label="CA 证书路径"
+          placeholder="/path/to/ca.pem"
           value={ssl.caPath}
           disabled={!enabled}
           onChange={(v) => set("caPath", v)}
         />
         <FileField
           label="客户端证书路径"
+          placeholder="/path/to/client-cert.pem"
           value={ssl.clientCertPath}
           disabled={!enabled}
           onChange={(v) => set("clientCertPath", v)}
         />
         <FileField
           label="客户端私钥路径"
+          placeholder="/path/to/client-key.pem"
           value={ssl.clientKeyPath}
           disabled={!enabled}
           onChange={(v) => set("clientKeyPath", v)}
@@ -67,18 +88,22 @@ export function ConnectionFormSsl({ ssl, onChange }: ConnectionFormSslProps) {
   );
 }
 
-/** 证书文件选择字段（FR-103）：文本输入 + 「浏览」系统文件选择器。 */
+/** 证书文件选择字段（FR-103）：全宽文本输入 + 「浏览」系统文件选择器。 */
 function FileField({
   label,
+  placeholder,
   value,
   onChange,
   disabled = false,
 }: {
   label: string;
+  placeholder: string;
   value: string;
   onChange: (v: string) => void;
   disabled?: boolean;
 }) {
+  const inputId = useId();
+
   async function browse() {
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
@@ -100,29 +125,39 @@ function FileField({
   }
 
   return (
-    <label className="flex flex-col gap-1 text-sm">
-      <span className="text-neutral-600 dark:text-neutral-400">{label}</span>
-      <div className="flex gap-1">
-        <input
+    <div className="flex flex-col gap-1.5 text-xs">
+      <label
+        htmlFor={inputId}
+        className={
+          disabled ? "font-medium text-muted-foreground" : "font-medium text-foreground"
+        }
+      >
+        {label}
+      </label>
+      <div className="flex gap-2">
+        <Input
+          id={inputId}
           type="text"
           value={value}
+          placeholder={placeholder}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
           autoCapitalize="none"
           autoCorrect="off"
           autoComplete="off"
           spellCheck={false}
-          className="w-full rounded-md border border-neutral-300 px-2 py-1 disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-600 dark:bg-neutral-900"
+          className="flex-1 font-mono"
         />
-        <button
+        <Button
           type="button"
-          onClick={browse}
+          variant="outline"
+          onClick={() => void browse()}
           disabled={disabled}
-          className="shrink-0 rounded-md border border-neutral-300 px-2 text-xs hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-600 dark:hover:bg-neutral-800"
         >
+          <FolderOpenIcon data-icon="inline-start" strokeWidth={1.75} />
           浏览
-        </button>
+        </Button>
       </div>
-    </label>
+    </div>
   );
 }

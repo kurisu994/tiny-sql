@@ -1,34 +1,43 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { CheckIcon, KeyRoundIcon, RotateCcwIcon, XIcon } from "lucide-react";
+import {
+  Code2Icon,
+  FingerprintIcon,
+  InfoIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+  SparklesIcon,
+} from "lucide-react";
 
 import { SettingsAiTab } from "@/components/settings-ai-tab";
 import { SettingsTrustedHosts } from "@/components/settings-trusted-hosts";
+import { SecurityPanel } from "@/components/settings/security-panel";
+import { SettingsGeneralTab } from "@/components/settings/settings-general-tab";
+import {
+  PreferenceGroup,
+  SettingRow,
+} from "@/components/settings/settings-primitives";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-} from "@/components/ui/tabs";
+import { NativeSelect } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { isTauriRuntime, updateApi } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
-import { THEME_CHOICES, THEME_LABELS } from "@/lib/appearance";
+import { useConfirmStore } from "@/stores/confirm-store";
 import {
   EDITOR_FONT_SIZE_CHOICES,
-  isValidProxyUrl,
-  PAGE_SIZE_CHOICES,
   useSettingsStore,
-  type ThemePreference,
+  type SettingsTabId,
 } from "@/stores/settings-store";
 
 interface SettingsDialogProps {
@@ -37,379 +46,323 @@ interface SettingsDialogProps {
   /** 「关于」页触发一次手动检查更新，复用应用菜单同一条链路 */
   onCheckUpdate: () => void;
   checkingUpdate: boolean;
-  /** 打开主密码设置弹窗（先关掉本弹窗，避免两层 Dialog 抢焦点） */
+  /** 打开主密码设置弹窗（保留向后兼容，安全页已内联完整主密码管理） */
   onOpenSecurity: () => void;
 }
 
-/** 一行设置：左侧标题 + 说明，右侧控件 */
-function SettingRow({
-  title,
-  description,
-  control,
-}: {
-  title: string;
-  description: string;
-  control: React.ReactNode;
-}) {
-  return (
-    <div className="flex items-start justify-between gap-6 border-b border-neutral-100 py-3 last:border-b-0 dark:border-neutral-800">
-      <div className="min-w-0">
-        <div className="text-sm font-medium">{title}</div>
-        <p className="mt-0.5 text-xs text-neutral-500">{description}</p>
-      </div>
-      <div className="shrink-0 pt-0.5">{control}</div>
-    </div>
-  );
-}
-
-const selectClass = cn(
-  "rounded border border-neutral-300 bg-white px-2 py-1 text-sm",
-  "dark:border-neutral-700 dark:bg-neutral-900",
-);
-
-/** 复选框：沿用原生 input，避免为一个开关引入新的 UI 依赖 */
-function Toggle({
-  checked,
-  onChange,
-  label,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
+const SETTINGS_NAV_ITEMS: Array<{
+  id: SettingsTabId;
   label: string;
-}) {
-  return (
-    <input
-      type="checkbox"
-      role="switch"
-      aria-label={label}
-      checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-      className="size-4 accent-blue-600"
-    />
-  );
-}
+  description: string;
+  icon: typeof SlidersHorizontalIcon;
+}> = [
+  {
+    id: "general",
+    label: "通用",
+    description: "外观、界面密度、SSH 拓扑展示与应用更新偏好。",
+    icon: SlidersHorizontalIcon,
+  },
+  {
+    id: "editor",
+    label: "编辑器",
+    description: "调整 SQL 编辑器排版与实时预览效果。",
+    icon: Code2Icon,
+  },
+  {
+    id: "security",
+    label: "安全",
+    description: "写操作二次确认护栏与本地主密码加密保护。",
+    icon: ShieldCheckIcon,
+  },
+  {
+    id: "trusted-hosts",
+    label: "信任主机",
+    description: "管理 tiny-sql 自有 known_hosts.json 中的 SSH 公钥指纹。",
+    icon: FingerprintIcon,
+  },
+  {
+    id: "ai",
+    label: "AI 助手",
+    description: "配置 BYOK 大模型服务商，严格遵循零行数据隐私隔离。",
+    icon: SparklesIcon,
+  },
+  {
+    id: "about",
+    label: "关于",
+    description: "查看版本信息、检查更新或重置本机应用偏好。",
+    icon: InfoIcon,
+  },
+];
 
-/** 应用设置弹窗：由 macOS 应用菜单「Settings...」（⌘,）唤起 */
+/**
+ * Apple macOS System Settings 风格双栏应用设置中心（§6.4）：
+ * - 左侧固定 184px 导览栏（SettingsTabId）+ 右侧分组偏好卡片；
+ * - 响应 `settings-store.requestedSettingsTab`，允许任意深层视图直达指定标签页；
+ * - 弹性固定高度 `h-[min(560px,86vh)]`，切换标签页零高度跳动且适配 900×600 最小窗口。
+ */
 export function SettingsDialog({
   open,
   onOpenChange,
   onCheckUpdate,
   checkingUpdate,
-  onOpenSecurity,
+  onOpenSecurity: _onOpenSecurity,
 }: SettingsDialogProps) {
   const {
-    autoCheckUpdate,
-    updateProxy,
     confirmWrite,
-    defaultPageSize,
     editorFontSize,
-    theme,
+    requestedSettingsTab,
+    clearSettingsRequest,
     update,
     reset,
   } = useSettingsStore();
-  const [version, setVersion] = useState("");
-  // 代理地址是需要完整输入的文本，边输边存会不断落下半截的无效地址：
-  // 这里按草稿处理，点 ✓ 才校验并写入 store，点 ✕ 丢弃回已保存值。
-  const [proxyDraft, setProxyDraft] = useState(updateProxy);
-  const [proxyError, setProxyError] = useState<string | null>(null);
-  const proxyDirty = proxyDraft !== updateProxy;
+  const confirm = useConfirmStore((s) => s.confirm);
 
-  // 打开时才拉版本号：非 Tauri 环境（pnpm dev-web）回落到构建期注入的版本
+  const [activeTab, setActiveTab] = useState<SettingsTabId>("general");
+  const [version, setVersion] = useState("");
+
+  // 消费来自深层视图（如 MITM 告警 / AI 栏）的直达分页请求
+  useEffect(() => {
+    if (!open || !requestedSettingsTab) return;
+    setActiveTab(requestedSettingsTab);
+    clearSettingsRequest();
+  }, [open, requestedSettingsTab, clearSettingsRequest]);
+
+  // 打开时拉取应用版本
   useEffect(() => {
     if (!open) return;
     void updateApi.getAppVersion().then(setVersion).catch(() => setVersion(""));
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    setProxyDraft(updateProxy);
-    setProxyError(null);
-  }, [open, updateProxy]);
-
-  function commitProxy() {
-    const value = proxyDraft.trim();
-    if (!isValidProxyUrl(value)) {
-      setProxyError(
-        "地址无效：需要带 scheme 与主机的完整地址，如 socks5://127.0.0.1:7890",
-      );
-      return;
-    }
-    setProxyError(null);
-    update({ updateProxy: value });
+  async function handleResetDefaults() {
+    const ok = await confirm({
+      title: "恢复默认设置",
+      message:
+        "将把通用、外观、界面密度与编辑器偏好恢复为默认值。\n不会影响已保存的连接配置、SQL 历史、AI API Key 与主密码。",
+      confirmText: "恢复默认",
+    });
+    if (!ok) return;
+    reset();
   }
 
-  function revertProxy() {
-    setProxyDraft(updateProxy);
-    setProxyError(null);
-  }
+  const currentMeta =
+    SETTINGS_NAV_ITEMS.find((item) => item.id === activeTab) ??
+    SETTINGS_NAV_ITEMS[0];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
-        <DialogHeader>
+      <DialogContent
+        size="xl"
+        className="flex h-[min(560px,86vh)] max-h-[86vh] flex-row gap-0 overflow-hidden p-0 sm:max-w-2xl"
+      >
+        <DialogHeader className="sr-only">
           <DialogTitle>设置</DialogTitle>
           <DialogDescription>
             修改即时生效并保存在本机，不随连接配置同步。
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs defaultValue="general">
-          <TabsList className="grid w-full grid-cols-6">
-            <TabsTrigger value="general">通用</TabsTrigger>
-            <TabsTrigger value="editor">编辑器</TabsTrigger>
-            <TabsTrigger value="security">安全</TabsTrigger>
-            <TabsTrigger value="trusted-hosts">信任主机</TabsTrigger>
-            <TabsTrigger value="ai">AI 助手</TabsTrigger>
-            <TabsTrigger value="about">关于</TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="general" className="min-h-56">
-            <SettingRow
-              title="外观"
-              description="界面浅色或深色。跟随系统时与 macOS 外观一致。"
-              control={
-                <select
-                  aria-label="外观"
-                  className={selectClass}
-                  value={theme}
-                  onChange={(e) =>
-                    update({ theme: e.target.value as ThemePreference })
-                  }
-                >
-                  {THEME_CHOICES.map((choice) => (
-                    <option key={choice} value={choice}>
-                      {THEME_LABELS[choice]}
-                    </option>
-                  ))}
-                </select>
-              }
-            />
-            <SettingRow
-              title="自动检查更新"
-              description="启动 5 秒后检查一次，之后每 24 小时一次；关闭后仍可从菜单手动检查。"
-              control={
-                <Toggle
-                  label="自动检查更新"
-                  checked={autoCheckUpdate}
-                  onChange={(v) => update({ autoCheckUpdate: v })}
-                />
-              }
-            />
-            {/* 代理地址比其他控件宽，单独占一行而不塞进 SettingRow 右侧 */}
-            <div className="border-b border-neutral-100 py-3 dark:border-neutral-800">
-              <div className="text-sm font-medium">更新代理</div>
-              <p className="mt-0.5 text-xs text-neutral-500">
-                检查与下载更新都经此代理，支持 http / https / socks5；留空为直连。
-                改完点 ✓ 生效，点 ✕ 放弃改动。
-              </p>
-              <div className="relative mt-2">
-                <input
-                  type="text"
-                  inputMode="url"
-                  spellCheck={false}
-                  aria-label="更新代理地址"
-                  aria-invalid={proxyError !== null}
-                  placeholder="socks5://127.0.0.1:7890"
-                  value={proxyDraft}
-                  onChange={(e) => {
-                    setProxyDraft(e.target.value);
-                    // 只在点 ✓ 时校验，输入过程中不打扰
-                    if (proxyError) setProxyError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitProxy();
-                    if (e.key === "Escape" && proxyDirty) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      revertProxy();
-                    }
-                  }}
+        {/* 左侧 macOS System Settings 导览栏 */}
+        <nav
+          role="tablist"
+          aria-orientation="vertical"
+          aria-label="设置分类"
+          className="flex w-[184px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar/95 p-3 select-none"
+        >
+          <div className="px-2 pb-2.5 text-xs font-semibold tracking-wide text-muted-foreground">
+            设置
+          </div>
+          <div className="flex flex-1 flex-col gap-0.5">
+            {SETTINGS_NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const selected = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    "w-full rounded border py-1 pl-2 text-sm",
-                    "dark:bg-neutral-900",
-                    // 只有按钮出现时才给右侧让位，否则文字可用满宽
-                    proxyDirty ? "pr-16" : "pr-2",
-                    proxyError
-                      ? "border-destructive"
-                      : "border-neutral-300 dark:border-neutral-700",
+                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
+                    selected
+                      ? "bg-primary text-primary-foreground shadow-2xs"
+                      : "text-sidebar-foreground hover:bg-sidebar-accent",
                   )}
-                />
-                {/* 内嵌在输入框尾部，仅在有未保存改动时出现 */}
-                {proxyDirty && (
-                  <div className="absolute inset-y-0 right-1 flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      aria-label="保存代理地址"
-                      title="保存（Enter）"
-                      onClick={commitProxy}
-                      className="rounded p-1 text-green-600 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                    >
-                      <CheckIcon className="size-4" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="放弃代理地址改动"
-                      title="放弃改动（Esc）"
-                      onClick={revertProxy}
-                      className="rounded p-1 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                    >
-                      <XIcon className="size-4" />
-                    </button>
-                  </div>
-                )}
-              </div>
-              {proxyError && (
-                <p className="mt-1 text-xs text-destructive">{proxyError}</p>
-              )}
-            </div>
-            <SettingRow
-              title="默认每页行数"
-              description="新打开的表数据浏览页的初始分页大小，单个 tab 内仍可临时调整。"
-              control={
-                <select
-                  aria-label="默认每页行数"
-                  className={selectClass}
-                  value={defaultPageSize}
-                  onChange={(e) =>
-                    update({ defaultPageSize: Number(e.target.value) })
-                  }
                 >
-                  {PAGE_SIZE_CHOICES.map((size) => (
-                    <option key={size} value={size}>
-                      {size} 行 / 页
-                    </option>
-                  ))}
-                </select>
-              }
-            />
-          </TabsContent>
+                  <Icon
+                    className={cn(
+                      "size-4 shrink-0",
+                      selected
+                        ? "text-primary-foreground"
+                        : "text-muted-foreground",
+                    )}
+                    strokeWidth={1.75}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="border-t border-sidebar-border pt-2.5 text-[11px] text-muted-foreground">
+            偏好即时保存于本机
+          </div>
+        </nav>
 
-          <TabsContent value="editor" className="min-h-56">
-            <SettingRow
-              title="SQL 编辑器字号"
-              description="即时生效，作用于所有 SQL 编辑框。"
-              control={
-                <select
-                  aria-label="SQL 编辑器字号"
-                  className={selectClass}
-                  value={editorFontSize}
-                  onChange={(e) =>
-                    update({ editorFontSize: Number(e.target.value) })
-                  }
-                >
-                  {EDITOR_FONT_SIZE_CHOICES.map((size) => (
-                    <option key={size} value={size}>
-                      {size} px
-                    </option>
-                  ))}
-                </select>
-              }
-            />
-            <div
-              className="mt-3 rounded border border-neutral-200 bg-neutral-50 px-3 py-2 font-mono text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400"
-              style={{ fontSize: `${editorFontSize}px` }}
-            >
-              SELECT id, name FROM users WHERE status = 1;
-            </div>
-          </TabsContent>
+        {/* 右侧分组偏好内容区 */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background">
+          <div className="shrink-0 border-b border-border px-6 pt-5 pb-3.5 pr-12">
+            <h2 className="text-[15px] font-semibold tracking-tight text-foreground">
+              {currentMeta.label}
+            </h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {currentMeta.description}
+            </p>
+          </div>
 
-          <TabsContent value="security" className="min-h-56">
-            <SettingRow
-              title="写操作二次确认"
-              description="执行 INSERT / UPDATE / DELETE / DDL 前弹确认框。关闭后写语句直接执行——只读连接与后端护栏不受影响。"
-              control={
-                <Toggle
-                  label="写操作二次确认"
-                  checked={confirmWrite}
-                  onChange={(v) => update({ confirmWrite: v })}
-                />
-              }
-            />
-            <SettingRow
-              title="主密码"
-              description="用主密码加密连接配置与 SQL 历史，锁定后需解锁才能读取。"
-              control={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    onOpenChange(false);
-                    onOpenSecurity();
-                  }}
-                >
-                  <KeyRoundIcon />
-                  管理
-                </Button>
-              }
-            />
-          </TabsContent>
-
-          <TabsContent value="trusted-hosts" className="min-h-56">
-            <SettingsTrustedHosts />
-          </TabsContent>
-
-          <TabsContent value="ai" className="min-h-56">
-            <SettingsAiTab />
-          </TabsContent>
-
-          <TabsContent value="about" className="min-h-56">
-            <SettingRow
-              title="当前版本"
-              description="tiny-sql — 多级跳板机友好的 MySQL / PostgreSQL / SQLite 桌面客户端。"
-              control={
-                <span className="font-mono text-sm">
-                  {version ? `v${version}` : "—"}
-                </span>
-              }
-            />
-            <SettingRow
-              title="检查更新"
-              description={
-                isTauriRuntime()
-                  ? "立即向更新服务器查询新版本。"
-                  : "仅桌面应用可用。"
-              }
-              control={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={checkingUpdate || !isTauriRuntime()}
-                  onClick={onCheckUpdate}
-                >
-                  {checkingUpdate ? "检查中…" : "立即检查"}
-                </Button>
-              }
-            />
-            <SettingRow
-              title="恢复默认设置"
-              description="仅重置本页偏好，不影响连接配置、SQL 历史与主密码。"
-              control={
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={reset}
-                >
-                  <RotateCcwIcon />
-                  恢复默认
-                </Button>
-              }
-            />
-          </TabsContent>
-        </Tabs>
-
-        <DialogFooter>
-          {/* 设置项 onChange 即写入 store 并落盘，这里只负责关闭弹窗 */}
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => onOpenChange(false)}
+          <div
+            role="tabpanel"
+            className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-4"
           >
-            关闭
-          </Button>
-        </DialogFooter>
+            {activeTab === "general" && <SettingsGeneralTab open={open} />}
+
+            {activeTab === "editor" && (
+              <PreferenceGroup title="SQL 编辑器">
+                <SettingRow
+                  title="SQL 编辑器字号"
+                  description="即时生效，作用于所有 SQL 编辑标签页，不重建编辑器实例。"
+                  control={
+                    <NativeSelect
+                      aria-label="SQL 编辑器字号"
+                      sizeVariant="sm"
+                      wrapperClassName="w-28"
+                      value={editorFontSize}
+                      onChange={(e) =>
+                        update({ editorFontSize: Number(e.target.value) })
+                      }
+                    >
+                      {EDITOR_FONT_SIZE_CHOICES.map((size) => (
+                        <option key={size} value={size}>
+                          {size} px
+                        </option>
+                      ))}
+                    </NativeSelect>
+                  }
+                />
+                <div className="px-4 py-3">
+                  <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
+                    实时字号预览
+                  </div>
+                  <pre
+                    className="overflow-x-auto rounded-lg border border-border bg-muted/50 px-3 py-2.5 font-mono leading-relaxed text-foreground"
+                    style={{ fontSize: `${editorFontSize}px` }}
+                  >
+                    {`SELECT id, name, updated_at\nFROM users\nWHERE status = 1\nORDER BY id DESC\nLIMIT 100;`}
+                  </pre>
+                </div>
+              </PreferenceGroup>
+            )}
+
+            {activeTab === "security" && (
+              <>
+                <PreferenceGroup title="执行保护">
+                  <SettingRow
+                    title="写操作二次确认"
+                    description="执行 INSERT / UPDATE / DELETE / DDL 前弹确认框。应用只读连接与后端护栏始终生效。"
+                    control={
+                      <Switch
+                        aria-label="写操作二次确认"
+                        checked={confirmWrite}
+                        onCheckedChange={(checked) =>
+                          update({ confirmWrite: checked })
+                        }
+                      />
+                    }
+                  />
+                </PreferenceGroup>
+
+                <PreferenceGroup title="本地加密与主密码">
+                  <div className="p-4">
+                    <SecurityPanel inlineFeedback />
+                  </div>
+                </PreferenceGroup>
+              </>
+            )}
+
+            {activeTab === "trusted-hosts" && <SettingsTrustedHosts />}
+
+            {activeTab === "ai" && <SettingsAiTab />}
+
+            {activeTab === "about" && (
+              <>
+                <div className="flex items-center gap-4 rounded-xl border border-border bg-card p-4 shadow-2xs">
+                  <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-border bg-sidebar">
+                    <img
+                      src="/logo.svg"
+                      alt="tiny-sql"
+                      className="h-6 w-auto"
+                      draggable={false}
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-foreground">
+                        tiny-sql
+                      </span>
+                      <Badge variant="muted" size="xs" className="font-mono">
+                        {version ? `v${version}` : "桌面客户端"}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      多级跳板机友好的 MySQL / PostgreSQL / SQLite 桌面客户端
+                    </p>
+                  </div>
+                </div>
+
+                <PreferenceGroup title="维护与重置">
+                  <SettingRow
+                    title="检查更新"
+                    description={
+                      isTauriRuntime()
+                        ? "立即向更新服务器查询新版本。"
+                        : "仅桌面应用可用。"
+                    }
+                    control={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={checkingUpdate || !isTauriRuntime()}
+                        onClick={onCheckUpdate}
+                      >
+                        <RefreshCwIcon
+                          data-icon="inline-start"
+                          className={checkingUpdate ? "animate-spin" : undefined}
+                          strokeWidth={1.75}
+                        />
+                        {checkingUpdate ? "检查中…" : "立即检查"}
+                      </Button>
+                    }
+                  />
+                  <SettingRow
+                    title="恢复默认设置"
+                    description="仅重置界面偏好，不影响连接配置、SQL 历史、AI API Key 与主密码。"
+                    control={
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void handleResetDefaults()}
+                      >
+                        <RotateCcwIcon data-icon="inline-start" strokeWidth={1.75} />
+                        恢复默认
+                      </Button>
+                    }
+                  />
+                </PreferenceGroup>
+              </>
+            )}
+          </div>
+        </div>
       </DialogContent>
     </Dialog>
   );

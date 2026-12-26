@@ -1,26 +1,47 @@
 "use client";
 
 import { useState } from "react";
+import {
+  EyeIcon,
+  EyeOffIcon,
+  LockIcon,
+  ShieldAlertIcon,
+  UnlockIcon,
+} from "lucide-react";
 
-import { Overlay } from "@/components/connection-dialogs";
+import { SecurityPanel } from "@/components/settings/security-panel";
+import { createOperationTarget } from "@/components/shared/operation-target";
+import { confirmDiscardSessionChanges } from "@/components/shared/unsaved-changes";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { translateError } from "@/lib/tauri-api";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useSecurityStore } from "@/stores/security-store";
+import { useSessionStore } from "@/stores/session-store";
 
 /**
- * 主密码解锁对话框（FR-102）：启动后处于 Locked 时强制展示。
- * 忘记主密码可走重置路径，会明确告知数据不可恢复。
+ * 沉浸式主密码锁屏对话框（FR-102 / P0-03 / P0-04）：
+ * - 固定处于 `tier="lock"`（z-[65]）不透明全屏隐私遮罩，彻底遮蔽背景工作区并阻断底层焦点与快捷键；
+ * - 忘记主密码重置路径走最高层 `ConfirmDialog`（z-[70]），精确告知将被永久删除的 5 类加密数据。
  */
 export function UnlockDialog() {
   const unlock = useSecurityStore((s) => s.unlock);
   const reset = useSecurityStore((s) => s.reset);
   const confirm = useConfirmStore((s) => s.confirm);
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function submit() {
-    if (busy) return;
+    if (busy || password.length === 0) return;
     setBusy(true);
     setError(null);
     try {
@@ -32,212 +53,171 @@ export function UnlockDialog() {
   }
 
   async function forgotPassword() {
+    if (busy) return;
+    // P0-06：若后台存在在途表格提交则阻断重置，存在未保存/未提交工作则先显式确认
+    const session = useSessionStore.getState();
+    const canDiscard = await confirmDiscardSessionChanges(session.tabs, {
+      title: "重置前确认未完成工作",
+      actionLabel: "重置主密码",
+      confirmText: "继续重置",
+      target: session.activeConnection
+        ? createOperationTarget(session.activeConnection, {
+            database: session.selectedDb,
+            schema: session.selectedSchema,
+          })
+        : null,
+    });
+    if (!canDiscard) return;
+
     const ok = await confirm({
-      title: "忘记主密码",
+      title: "忘记主密码并永久重置",
       message:
-        "重置将永久删除全部已保存连接、已保存的 SSH passphrase 与 SQL 历史，且无法恢复。确定继续？",
-      confirmText: "全部删除并重置",
+        "重置将永久删除以下全部加密数据，且无法恢复：\n" +
+        "• 已保存的数据库连接配置\n" +
+        "• 已保存的 SSH 私钥 passphrase\n" +
+        "• 已保存的 SQL 收藏片段\n" +
+        "• SQL 执行历史记录\n" +
+        "• 已保存的 AI API Key\n\n" +
+        "若当前存在已打开会话，将在重置成功后一并关闭。确定继续吗？",
+      confirmText: "永久删除并重置",
       danger: true,
     });
     if (!ok) return;
-    try {
-      await reset();
-    } catch (e) {
-      setError(translateError(e));
-    }
-  }
-
-  return (
-    <Overlay>
-      <h3 className="text-base font-semibold">解锁 tiny-sql</h3>
-      <p className="text-sm text-neutral-600 dark:text-neutral-400">
-        连接配置已用主密码加密，请输入主密码解锁。
-      </p>
-      <input
-        type="password"
-        autoFocus
-        value={password}
-        onChange={(e) => setPassword(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") submit();
-        }}
-        autoCapitalize="none"
-        autoCorrect="off"
-        autoComplete="off"
-        spellCheck={false}
-        className="w-full rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-      />
-      {error && <p className="text-xs text-red-600 dark:text-red-300">{error}</p>}
-      <div className="flex items-center justify-between">
-        <button
-          type="button"
-          onClick={forgotPassword}
-          className="text-xs text-neutral-400 underline hover:text-red-600 dark:hover:text-red-300"
-        >
-          忘记主密码？
-        </button>
-        <button
-          onClick={submit}
-          disabled={busy || password.length === 0}
-          className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-        >
-          {busy ? "解锁中…" : "解锁"}
-        </button>
-      </div>
-    </Overlay>
-  );
-}
-
-/**
- * 安全设置对话框：启用 / 锁定 / 关闭主密码。
- */
-export function SecuritySettingsDialog({ onClose }: { onClose: () => void }) {
-  const status = useSecurityStore((s) => s.status);
-  const setup = useSecurityStore((s) => s.setup);
-  const lock = useSecurityStore((s) => s.lock);
-  const disable = useSecurityStore((s) => s.disable);
-  const confirm = useConfirmStore((s) => s.confirm);
-
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function run(action: () => Promise<void>) {
-    if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      await action();
-      onClose();
+      await reset();
+      // 仅在后端重置成功后关闭活跃会话；若 reset 失败则保留原会话与状态
+      await useSessionStore.getState().close();
     } catch (e) {
       setError(translateError(e));
       setBusy(false);
     }
   }
 
-  async function submitSetup() {
-    if (password.length < 8) {
-      setError("主密码至少 8 个字符");
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError("两次输入的主密码不一致");
-      return;
-    }
-    await run(() => setup(password));
-  }
-
-  async function submitDisable() {
-    const ok = await confirm({
-      title: "关闭主密码",
-      message:
-        "关闭后连接配置将改用本机密钥加密（防明文直读，但不抗本机攻击者），已保存的 SSH passphrase 会被清除。确定继续？",
-      confirmText: "关闭主密码",
-      danger: true,
-    });
-    if (!ok) return;
-    await run(() => disable(password));
-  }
-
   return (
-    <Overlay>
-      <h3 className="text-base font-semibold">安全设置</h3>
-      {status === "disabled" ? (
-        <>
-          <p className="text-sm text-neutral-600 dark:text-neutral-400">
-            设置主密码后，连接配置将改用主密码派生密钥加密（Argon2id +
-            AES-256-GCM），并可在解锁后保存 SSH 私钥 passphrase。每次启动应用需输入主密码解锁。
-          </p>
-          <input
-            type="password"
-            placeholder="主密码（至少 8 个字符）"
-            autoFocus
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoCapitalize="none"
-            autoCorrect="off"
-            autoComplete="new-password"
-            spellCheck={false}
-            className="w-full rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-          />
-          <input
-            type="password"
-            placeholder="再次输入主密码"
-            value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") submitSetup();
-            }}
-            autoCapitalize="none"
-            autoCorrect="off"
-            autoComplete="new-password"
-            spellCheck={false}
-            className="w-full rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-          />
-          {error && (
-            <p className="text-xs text-red-600 dark:text-red-300">{error}</p>
-          )}
-          <div className="flex justify-end gap-2">
+    <Dialog open={true}>
+      <DialogContent
+        tier="lock"
+        size="sm"
+        showCloseButton={false}
+        onEscapeKeyDown={(e) => e.preventDefault()}
+        onPointerDownOutside={(e) => e.preventDefault()}
+        onInteractOutside={(e) => e.preventDefault()}
+        className="gap-5 p-6 shadow-2xl"
+      >
+        <DialogHeader className="items-center text-center">
+          <div className="mb-1 flex items-center gap-2.5">
+            <img
+              src="/logo.svg"
+              alt="tiny-sql"
+              className="h-7 w-auto"
+              draggable={false}
+            />
+            <span className="flex size-8 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+              <LockIcon className="size-4" strokeWidth={1.75} />
+            </span>
+          </div>
+          <DialogTitle className="text-base">解锁 tiny-sql</DialogTitle>
+          <DialogDescription>
+            本地连接与凭证已使用主密码加密，请输入主密码继续访问。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          <div className="relative">
+            <Input
+              type={showPassword ? "text" : "password"}
+              autoFocus
+              placeholder="输入主密码"
+              aria-label="主密码"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (error) setError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void submit();
+              }}
+              autoCapitalize="none"
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck={false}
+              className="h-9 pr-9"
+            />
             <button
-              onClick={onClose}
-              className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
+              type="button"
+              onClick={() => setShowPassword((s) => !s)}
+              tabIndex={-1}
+              aria-label={showPassword ? "隐藏主密码" : "显示主密码"}
+              title={showPassword ? "隐藏" : "显示"}
+              className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
             >
-              取消
-            </button>
-            <button
-              onClick={submitSetup}
-              disabled={busy || password.length === 0}
-              className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              {busy ? "迁移中…" : "启用主密码"}
+              {showPassword ? (
+                <EyeOffIcon className="size-4" strokeWidth={1.75} />
+              ) : (
+                <EyeIcon className="size-4" strokeWidth={1.75} />
+              )}
             </button>
           </div>
-        </>
-      ) : (
-        <>
-          <p className="text-sm text-neutral-600 dark:text-neutral-400">
-            主密码已启用。锁定后需重新输入主密码才能读取或保存连接配置；
-            关闭主密码会把数据迁回本机密钥加密。
-          </p>
-          <input
-            type="password"
-            placeholder="输入主密码以关闭保护"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            autoCapitalize="none"
-            autoCorrect="off"
-            autoComplete="off"
-            spellCheck={false}
-            className="w-full rounded-md border border-neutral-300 px-2 py-1 dark:border-neutral-600 dark:bg-neutral-900"
-          />
+
           {error && (
-            <p className="text-xs text-red-600 dark:text-red-300">{error}</p>
+            <p className="flex items-start gap-1.5 rounded-lg border border-destructive/20 bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+              <ShieldAlertIcon
+                className="mt-0.5 size-3.5 shrink-0"
+                strokeWidth={1.75}
+              />
+              <span>{error}</span>
+            </p>
           )}
-          <div className="flex justify-end gap-2">
-            <button
-              onClick={onClose}
-              className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
-            >
-              取消
-            </button>
-            <button
-              onClick={() => run(lock)}
-              disabled={busy}
-              className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
-            >
-              立即锁定
-            </button>
-            <button
-              onClick={submitDisable}
-              disabled={busy || password.length === 0}
-              className="rounded-md bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50"
-            >
-              关闭主密码
-            </button>
-          </div>
-        </>
-      )}
-    </Overlay>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => void forgotPassword()}
+            className="px-2 text-xs text-muted-foreground hover:text-destructive"
+          >
+            忘记主密码？
+          </Button>
+          <Button
+            type="button"
+            onClick={() => void submit()}
+            disabled={busy || password.length === 0}
+          >
+            <UnlockIcon data-icon="inline-start" strokeWidth={1.75} />
+            {busy ? "解锁中…" : "解锁"}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * 独立主密码安全设置弹窗（`tier="security"`，z-[60]）：
+ * 由顶栏或侧栏安全图标触发，复用与设置中心一致的 `SecurityPanel`。
+ */
+export function SecuritySettingsDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent tier="security" size="md">
+        <DialogHeader>
+          <DialogTitle>安全设置</DialogTitle>
+          <DialogDescription>
+            管理主密码保护状态与本地密钥派生策略。
+          </DialogDescription>
+        </DialogHeader>
+        <SecurityPanel onDone={onClose} onCancel={onClose} />
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 import { invoke } from "@tauri-apps/api/core";
 import type { StoredConnection } from "@/lib/tauri-api";
 import { ConnectionForm } from "@/components/connection-form";
+import { useSettingsStore } from "@/stores/settings-store";
 
 describe("ConnectionForm", () => {
   beforeEach(() => {
@@ -313,5 +314,97 @@ describe("ConnectionForm", () => {
 
     expect(await screen.findByText("✓ 连接成功 · 延迟 0.4 ms")).toBeInTheDocument();
     expect(screen.getByText("建立连接 8.3 ms · 总计 9.1 ms")).toBeInTheDocument();
+  });
+
+  it("测试连接遇 MITM 指纹不匹配时提供跳转信任主机设置，且修改字段后清除旧测试结果", async () => {
+    useSettingsStore.setState({ requestedSettingsTab: null });
+    vi.mocked(invoke).mockRejectedValueOnce("error.ssh.host_key_mismatch");
+    render(<ConnectionForm editing={null} onDone={() => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+
+    const jumpBtn = await screen.findByRole("button", {
+      name: "信任主机设置",
+    });
+    fireEvent.click(jumpBtn);
+    expect(useSettingsStore.getState().requestedSettingsTab).toBe(
+      "trusted-hosts",
+    );
+
+    // 修改主机字段后旧测试结果应自动失效清除
+    fireEvent.change(screen.getByLabelText("主机"), {
+      target: { value: "10.0.0.2" },
+    });
+    expect(
+      screen.queryByRole("button", { name: "信任主机设置" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("在途测试连接被字段或测试 passphrase 修改作废后，迟到成功不会覆盖新测试的 MITM 告警", async () => {
+    let resolveFirst!: (val: unknown) => void;
+    let rejectSecond!: (err: unknown) => void;
+    let callCount = 0;
+
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd !== "connection_test") return Promise.resolve(null);
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise((_, reject) => {
+        rejectSecond = reject;
+      });
+    });
+
+    render(<ConnectionForm editing={null} onDone={() => {}} />);
+
+    // 发起第 1 次测试（挂起中）
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(callCount).toBe(1));
+
+    // 修改主机使第 1 次在途测试失效，再发起第 2 次测试
+    fireEvent.change(screen.getByLabelText("主机"), {
+      target: { value: "10.0.0.99" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(callCount).toBe(2));
+
+    // 第 2 次测试先返回 MITM 错误
+    rejectSecond("error.ssh.host_key_mismatch");
+    expect(
+      await screen.findByRole("button", { name: "信任主机设置" }),
+    ).toBeInTheDocument();
+
+    // 第 1 次迟到成功返回，绝不能覆盖 MITM 告警
+    resolveFirst({
+      tunnelMs: null,
+      connectMs: 10,
+      pingMs: 2,
+      totalMs: 12,
+    });
+    await Promise.resolve();
+    expect(
+      screen.getByRole("button", { name: "信任主机设置" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/连接成功/)).not.toBeInTheDocument();
+
+    // 切到 SSH 页修改 testPassphrase 同样清除旧测试状态
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "SSH" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByLabelText("通过 SSH 跳板连接"));
+    fireEvent.click(screen.getByRole("button", { name: "+ 添加跳板" }));
+    fireEvent.change(screen.getByLabelText("认证方式"), {
+      target: { value: "privateKey" },
+    });
+    fireEvent.change(screen.getByLabelText("私钥 passphrase（仅测试）"), {
+      target: { value: "new-pass" },
+    });
+    expect(
+      screen.queryByRole("button", { name: "信任主机设置" }),
+    ).not.toBeInTheDocument();
   });
 });

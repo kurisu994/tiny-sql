@@ -1,43 +1,92 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  CheckIcon,
+  ClockIcon,
+  CopyIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FingerprintIcon,
+  KeyRoundIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+} from "lucide-react";
 
 import { listen } from "@tauri-apps/api/event";
 
-import { EyeIcon, EyeOffIcon } from "@/components/icons";
+import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
+import { createOperationTarget } from "@/components/shared/operation-target";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import {
   DB_EVENTS,
+  ERROR_ZH,
   SSH_EVENTS,
   isTauriRuntime,
   tofuApi,
   type DbRttPayload,
   type HopRttPayload,
   type HopStatusPayload,
+  type StoredConnection,
   type TofuRequestPayload,
 } from "@/lib/tauri-api";
-import { useSessionStore } from "@/stores/session-store";
 import { useSecurityStore } from "@/stores/security-store";
+import { useSessionStore } from "@/stores/session-store";
+import { useSettingsStore } from "@/stores/settings-store";
+
+/** 后端 TOFU 确认超时时间（120 秒），超时后提示用户关闭并重新连接 */
+const TOFU_TIMEOUT_MS = 120_000;
+
+interface QueuedTofuRequest {
+  payload: TofuRequestPayload;
+  receivedAt: number;
+}
 
 /**
- * 连接相关的全局对话框 + 事件监听，挂一次即可：
- * - `ssh:tofu-request` → TOFU 信任弹窗（队列，逐个处理多跳）
- * - `ssh:hop-status` → keepalive 断开标记
- * - 私钥 passphrase 弹窗（由 session store 触发）
+ * 连接相关的全局安全对话框 + SSH/DB 事件监听宿主（挂一次即可）：
+ * - `ssh:tofu-request` → TOFU 指纹确认队列（Radix `tier="security"`，z-[60]）
+ * - MITM 指纹不匹配（`error.ssh.host_key_mismatch`）→ 硬拒绝警告弹窗，支持安全跳转至「设置 → 信任主机」
+ * - 私钥 passphrase 弹窗（由 session store 触发，Radix `tier="security"`，z-[60]）
+ * - `ssh:hop-status` / `ssh:hop-rtt` / `db:rtt` → 同步拓扑状态与 RTT
  */
 export function ConnectionDialogs() {
-  const [tofuQueue, setTofuQueue] = useState<TofuRequestPayload[]>([]);
+  const [tofuQueue, setTofuQueue] = useState<QueuedTofuRequest[]>([]);
+  const [mitmAlert, setMitmAlert] = useState<{
+    connection: StoredConnection | null;
+    failedHopIndex: number | null;
+  } | null>(null);
+  const lastMitmSignatureRef = useRef<string | null>(null);
+
   const passphraseFor = useSessionStore((s) => s.passphraseFor);
   const submitPassphrase = useSessionStore((s) => s.submitPassphrase);
   const cancelPassphrase = useSessionStore((s) => s.cancelPassphrase);
+  const sessionStatus = useSessionStore((s) => s.status);
+  const errorMsg = useSessionStore((s) => s.errorMsg);
+  const activeConnection = useSessionStore((s) => s.activeConnection);
+  const hopStatuses = useSessionStore((s) => s.hopStatuses);
   const markHopStatus = useSessionStore((s) => s.markHopStatus);
   const markHopRtt = useSessionStore((s) => s.markHopRtt);
   const markDatabaseRtt = useSessionStore((s) => s.markDatabaseRtt);
+  const openSettingsTo = useSettingsStore((s) => s.openSettingsTo);
 
-  // TOFU 请求事件 → 入队
+  // TOFU 请求事件 → 入队并记录接收时间戳（用于 120s 过期检测）
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const un = listen<TofuRequestPayload>(SSH_EVENTS.tofuRequest, (e) => {
-      setTofuQueue((q) => [...q, e.payload]);
+      setTofuQueue((q) => [
+        ...q,
+        { payload: e.payload, receivedAt: Date.now() },
+      ]);
     });
     return () => {
       un.then((f) => f());
@@ -77,23 +126,67 @@ export function ConnectionDialogs() {
     };
   }, [markDatabaseRtt]);
 
+  // 监测会话因 SSH 主机指纹不匹配（MITM）被硬拒绝，弹出专用安全警示窗
+  useEffect(() => {
+    const mismatchMsg = ERROR_ZH["error.ssh.host_key_mismatch"];
+    if (sessionStatus !== "error" || errorMsg !== mismatchMsg) {
+      if (sessionStatus === "connecting" || sessionStatus === "connected") {
+        lastMitmSignatureRef.current = null;
+      }
+      return;
+    }
+
+    const failedHopEntry = Object.entries(hopStatuses).find(
+      ([, hop]) => hop.status === "failed",
+    );
+    const failedHopIndex = failedHopEntry ? Number(failedHopEntry[0]) : null;
+    const sig = `${activeConnection?.id ?? "none"}:${failedHopIndex ?? "any"}`;
+    if (lastMitmSignatureRef.current === sig) return;
+    lastMitmSignatureRef.current = sig;
+    setMitmAlert({
+      connection: activeConnection,
+      failedHopIndex,
+    });
+  }, [sessionStatus, errorMsg, activeConnection, hopStatuses]);
+
   const current = tofuQueue[0] ?? null;
 
   async function resolveTofu(accept: boolean) {
     if (!current) return;
-    await tofuApi.decide(current.connectionId, current.hopIndex, accept);
+    const target = current.payload;
     setTofuQueue((q) => q.slice(1));
+    try {
+      await tofuApi.decide(target.connectionId, target.hopIndex, accept);
+    } catch {
+      // 超时或会话已取消时后端可能已丢弃等待者，静默清理队列
+    }
   }
 
   return (
     <>
       {current && (
         <TofuDialog
-          req={current}
-          onAccept={() => resolveTofu(true)}
-          onReject={() => resolveTofu(false)}
+          key={`${current.payload.connectionId}:${current.payload.hopIndex}:${current.receivedAt}`}
+          req={current.payload}
+          receivedAt={current.receivedAt}
+          pendingCount={Math.max(0, tofuQueue.length - 1)}
+          onAccept={() => void resolveTofu(true)}
+          onReject={() => void resolveTofu(false)}
         />
       )}
+
+      {mitmAlert && (
+        <MitmWarningDialog
+          connection={mitmAlert.connection}
+          failedHopIndex={mitmAlert.failedHopIndex}
+          onClose={() => setMitmAlert(null)}
+          onOpenTrustedHosts={() => {
+            setMitmAlert(null);
+            openSettingsTo("trusted-hosts");
+          }}
+        />
+      )}
+
       {passphraseFor && (
         <PassphraseDialog
           onSubmit={submitPassphrase}
@@ -104,44 +197,245 @@ export function ConnectionDialogs() {
   );
 }
 
-/** 首次连接某 SSH 主机的指纹确认弹窗（TOFU） */
+/** 首次连接某 SSH 主机的指纹确认弹窗（TOFU，Keychain 证书卡片形态） */
 function TofuDialog({
   req,
+  receivedAt,
+  pendingCount,
   onAccept,
   onReject,
 }: {
   req: TofuRequestPayload;
+  receivedAt: number;
+  pendingCount: number;
   onAccept: () => void;
   onReject: () => void;
 }) {
+  const [copied, setCopied] = useState(false);
+  const settledRef = useRef(false);
+  const [expired, setExpired] = useState(
+    () => Date.now() - receivedAt >= TOFU_TIMEOUT_MS,
+  );
+
+  function settle(accept: boolean) {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    if (accept) {
+      onAccept();
+    } else {
+      onReject();
+    }
+  }
+
+  useEffect(() => {
+    const remaining = TOFU_TIMEOUT_MS - (Date.now() - receivedAt);
+    if (remaining <= 0) {
+      setExpired(true);
+      return;
+    }
+    const timer = globalThis.setTimeout(() => setExpired(true), remaining);
+    return () => globalThis.clearTimeout(timer);
+  }, [receivedAt]);
+
+  async function copyFingerprint() {
+    try {
+      await navigator.clipboard?.writeText(req.fingerprint);
+      setCopied(true);
+      globalThis.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // 忽略剪贴板权限异常
+    }
+  }
+
   return (
-    <Overlay>
-      <h3 className="text-base font-semibold">确认 SSH 主机指纹</h3>
-      <p className="text-sm text-neutral-600 dark:text-neutral-400">
-        首次连接第 {req.hopIndex + 1} 跳 <b>{req.host}:{req.port}</b>
-        ，请核对其公钥指纹：
-      </p>
-      <code className="block break-all rounded bg-neutral-100 px-2 py-1 text-xs dark:bg-neutral-800">
-        {req.fingerprint}
-      </code>
-      <p className="text-xs text-neutral-500">
-        确认无误后将记入信任库；若日后指纹变化会被硬拒绝。
-      </p>
-      <div className="flex justify-end gap-2">
-        <button
-          onClick={onReject}
-          className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
-        >
-          拒绝
-        </button>
-        <button
-          onClick={onAccept}
-          className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-        >
-          信任并继续
-        </button>
-      </div>
-    </Overlay>
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) settle(false);
+      }}
+    >
+      <DialogContent
+        tier="security"
+        size="md"
+        onPointerDownOutside={(e) => e.preventDefault()}
+      >
+        <DialogHeader>
+          <div className="flex items-center gap-2">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-info-subtle text-info-foreground">
+              <FingerprintIcon className="size-4" strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <DialogTitle>确认 SSH 主机指纹</DialogTitle>
+              <DialogDescription>
+                首次连接该跳板主机，请核对公钥指纹后再决定是否信任。
+              </DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+
+        {/* Keychain 风格主机与指纹键值卡 */}
+        <div className="space-y-2.5 rounded-xl border border-border bg-muted/45 p-3.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">目标跳点</span>
+            <div className="flex items-center gap-1.5">
+              <Badge variant="info" size="xs" className="tabular-nums">
+                第 {req.hopIndex + 1} 跳
+              </Badge>
+              <span className="font-mono font-medium text-foreground tabular-nums">
+                {req.host}:{req.port}
+              </span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 border-t border-border/70 pt-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">主机公钥指纹（SHA256）</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => void copyFingerprint()}
+                className="h-6 px-1.5 text-[11px]"
+              >
+                {copied ? (
+                  <>
+                    <CheckIcon
+                      className="size-3 text-success"
+                      strokeWidth={2}
+                    />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <CopyIcon className="size-3" strokeWidth={1.75} />
+                    复制指纹
+                  </>
+                )}
+              </Button>
+            </div>
+            <code className="block rounded-lg border border-border bg-background px-2.5 py-2 font-mono text-[11px] leading-relaxed break-all text-foreground select-all">
+              {req.fingerprint}
+            </code>
+          </div>
+        </div>
+
+        {expired ? (
+          <p className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+            <ClockIcon
+              className="mt-0.5 size-3.5 shrink-0"
+              strokeWidth={1.75}
+            />
+            <span>
+              该指纹确认请求已超过 120 秒等待时限，请关闭后重新发起连接。
+            </span>
+          </p>
+        ) : (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            确认后将记入 tiny-sql 自有 <code className="font-mono">known_hosts.json</code>
+            ；若日后该主机指纹发生变化，连接会被硬拒绝。
+          </p>
+        )}
+
+        <DialogFooter>
+          {pendingCount > 0 && (
+            <span className="mr-auto text-xs text-muted-foreground tabular-nums">
+              另有 {pendingCount} 跳待确认
+            </span>
+          )}
+          <Button type="button" variant="outline" onClick={() => settle(false)}>
+            {expired ? "关闭" : "拒绝"}
+          </Button>
+          <Button
+            type="button"
+            disabled={expired}
+            onClick={() => settle(true)}
+          >
+            <ShieldCheckIcon data-icon="inline-start" strokeWidth={1.75} />
+            信任并继续
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * SSH 主机指纹不匹配（MITM）硬拒绝安全警示窗（§2.1 / §6.3）：
+ * - 严禁提供任何一键忽略或覆盖指纹按钮；
+ * - 仅提供安全引导：跳转至「设置 → 信任主机」人工核实并移除旧指纹后再重新走 TOFU。
+ */
+function MitmWarningDialog({
+  connection,
+  failedHopIndex,
+  onClose,
+  onOpenTrustedHosts,
+}: {
+  connection: StoredConnection | null;
+  failedHopIndex: number | null;
+  onClose: () => void;
+  onOpenTrustedHosts: () => void;
+}) {
+  const hop =
+    failedHopIndex !== null ? connection?.ssh.hops[failedHopIndex] : undefined;
+
+  return (
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent tier="security" size="md">
+        <DialogHeader>
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-danger-subtle text-danger-foreground">
+              <ShieldAlertIcon className="size-4.5" strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <DialogTitle>SSH 主机指纹不匹配，已拒绝连接</DialogTitle>
+              <DialogDescription>
+                对端主机返回的公钥指纹与已信任记录不一致，可能存在中间人攻击或服务器重装更换密钥。
+              </DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+
+        {connection && (
+          <ConnectionIdentityBadge
+            target={createOperationTarget(connection)}
+            sshHopCount={
+              connection.ssh.enabled ? connection.ssh.hops.length : undefined
+            }
+            variant="sheet"
+            className="w-full"
+          />
+        )}
+
+        {hop && failedHopIndex !== null && (
+          <div className="flex items-center justify-between rounded-xl border border-destructive/20 bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+            <span>异常跳点</span>
+            <span className="font-mono font-medium tabular-nums">
+              第 {failedHopIndex + 1} 跳 · {hop.host}:{hop.port}
+            </span>
+          </div>
+        )}
+
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          为防止误信被劫持的跳板机，tiny-sql 不提供一键忽略选项。若你已向运维确认该服务器确实更换了
+          SSH 主机密钥，可前往「设置 → 信任主机」手动移除旧指纹，随后重新发起连接并完成标准 TOFU 核验。
+        </p>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onClose}>
+            关闭
+          </Button>
+          <Button type="button" onClick={onOpenTrustedHosts}>
+            <FingerprintIcon data-icon="inline-start" strokeWidth={1.75} />
+            前往信任主机设置
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -157,78 +451,95 @@ function PassphraseDialog({
   const [show, setShow] = useState(false);
   const [remember, setRemember] = useState(false);
   const canPersist = useSecurityStore((s) => s.canPersistPassphrase);
-  return (
-    <Overlay>
-      <h3 className="text-base font-semibold">输入私钥 passphrase</h3>
-      <p className="text-sm text-neutral-600 dark:text-neutral-400">
-        该 SSH 私钥已加密，请输入 passphrase
-        {canPersist ? "（可选择加密保存，或仅本次会话内存）。" : "（仅本次会话内存，不保存）。"}
-      </p>
-      <div className="relative">
-        <input
-          type={show ? "text" : "password"}
-          autoFocus
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") onSubmit(value, remember && canPersist);
-          }}
-          autoCapitalize="none"
-          autoCorrect="off"
-          autoComplete="off"
-          spellCheck={false}
-          className="w-full rounded-md border border-neutral-300 px-2 py-1 pr-9 dark:border-neutral-600 dark:bg-neutral-900"
-        />
-        <button
-          type="button"
-          onClick={() => setShow((s) => !s)}
-          tabIndex={-1}
-          title={show ? "隐藏" : "显示"}
-          className="absolute inset-y-0 right-0 flex items-center px-2 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200"
-        >
-          {show ? (
-            <EyeOffIcon className="h-4 w-4" />
-          ) : (
-            <EyeIcon className="h-4 w-4" />
-          )}
-        </button>
-      </div>
-      {canPersist && (
-        <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400">
-          <input
-            type="checkbox"
-            checked={remember}
-            onChange={(e) => setRemember(e.target.checked)}
-            className="h-3.5 w-3.5"
-          />
-          记住 passphrase（用主密码加密保存，下次免输入）
-        </label>
-      )}
-      <div className="flex justify-end gap-2">
-        <button
-          onClick={onCancel}
-          className="rounded-md border border-neutral-300 px-3 py-1.5 text-sm hover:bg-neutral-100 dark:border-neutral-600 dark:hover:bg-neutral-800"
-        >
-          取消
-        </button>
-        <button
-          onClick={() => onSubmit(value, remember && canPersist)}
-          className="rounded-md bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700"
-        >
-          确定
-        </button>
-      </div>
-    </Overlay>
-  );
-}
 
-/** 居中模态遮罩。z-[60] 压过 shadcn Dialog/AlertDialog（z-50 且 Portal 到 body 末尾），保证安全类阻塞弹窗（TOFU / passphrase / 解锁）可点击 */
-export function Overlay({ children }: { children: React.ReactNode }) {
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4">
-      <div className="flex w-full max-w-md flex-col gap-3 rounded-lg bg-white p-5 shadow-xl dark:bg-neutral-900">
-        {children}
-      </div>
-    </div>
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) onCancel();
+      }}
+    >
+      <DialogContent
+        tier="security"
+        size="md"
+        onPointerDownOutside={(e) => e.preventDefault()}
+      >
+        <DialogHeader>
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+              <KeyRoundIcon className="size-4" strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <DialogTitle>输入私钥 passphrase</DialogTitle>
+              <DialogDescription>
+                该 SSH 私钥已加密，请输入 passphrase
+                {canPersist
+                  ? "（可选择主密码加密保存，或仅用于本次会话内存）。"
+                  : "（未启用主密码，仅保留在本次会话内存中）。"}
+              </DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+
+        <div className="space-y-3">
+          <div className="relative">
+            <Input
+              type={show ? "text" : "password"}
+              autoFocus
+              placeholder="输入私钥 passphrase"
+              aria-label="私钥 passphrase"
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onSubmit(value, remember && canPersist);
+              }}
+              autoCapitalize="none"
+              autoCorrect="off"
+              autoComplete="off"
+              spellCheck={false}
+              className="pr-9"
+            />
+            <button
+              type="button"
+              onClick={() => setShow((s) => !s)}
+              tabIndex={-1}
+              aria-label={show ? "隐藏 passphrase" : "显示 passphrase"}
+              title={show ? "隐藏" : "显示"}
+              className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
+            >
+              {show ? (
+                <EyeOffIcon className="size-4" strokeWidth={1.75} />
+              ) : (
+                <EyeIcon className="size-4" strokeWidth={1.75} />
+              )}
+            </button>
+          </div>
+
+          {canPersist && (
+            <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+                className="size-3.5 accent-primary"
+              />
+              <span>记住 passphrase（使用主密码加密保存，下次连接免输入）</span>
+            </label>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={onCancel}>
+            取消
+          </Button>
+          <Button
+            type="button"
+            onClick={() => onSubmit(value, remember && canPersist)}
+          >
+            确定
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

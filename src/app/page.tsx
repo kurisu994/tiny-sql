@@ -11,15 +11,27 @@ import { ConnectionForm } from "@/components/connection-form";
 import { ConnectionSidebar } from "@/components/connection-sidebar";
 import { CreateDatabaseDialog } from "@/components/create-database-dialog";
 import { SchemaBrowser } from "@/components/schema-browser";
-import { SettingsDialog } from "@/components/settings-dialog";
-import { ShareDialog } from "@/components/share-dialog";
 import {
   SecuritySettingsDialog,
   UnlockDialog,
 } from "@/components/security-dialogs";
+import { SettingsDialog } from "@/components/settings-dialog";
+import { ShareDialog } from "@/components/share-dialog";
+import { createOperationTarget } from "@/components/shared/operation-target";
+import {
+  APP_SHORTCUTS,
+  hasActiveModalLayer,
+  matchesShortcut,
+} from "@/components/shared/shortcut-manager";
+import {
+  confirmDiscardSessionChanges,
+  summarizeUnsavedTabs,
+} from "@/components/shared/unsaved-changes";
+import { WelcomeStage } from "@/components/shell/welcome-stage";
+import { WindowTitlebar } from "@/components/shell/window-titlebar";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { UpdateCheckResultDialog } from "@/components/update-check-result-dialog";
 import { UpdateDialog } from "@/components/update-dialog";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useAutoConnect } from "@/hooks/use-auto-connect";
 import { useUpdateChecker } from "@/hooks/use-update-checker";
 import {
@@ -55,6 +67,9 @@ export default function Home() {
   const sessionStatus = useSessionStore((s) => s.status);
   const openId = useSessionStore((s) => s.openId);
   const activeConnection = useSessionStore((s) => s.activeConnection);
+  const selectedDb = useSessionStore((s) => s.selectedDb);
+  const selectedSchema = useSessionStore((s) => s.selectedSchema);
+  const openSessions = useSessionStore((s) => s.openSessions);
   const openConnection = useSessionStore((s) => s.open);
   const reconnectConnection = useSessionStore((s) => s.reconnect);
   const closeConnection = useSessionStore((s) => s.close);
@@ -66,7 +81,14 @@ export default function Home() {
   const [shareOpen, setShareOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+
+  const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
+  const sidebarWidth = useSettingsStore((s) => s.sidebarWidth);
+  const requestedSettingsTab = useSettingsStore((s) => s.requestedSettingsTab);
+  const clearSettingsRequest = useSettingsStore((s) => s.clearSettingsRequest);
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
+  const updateSettings = useSettingsStore((s) => s.update);
+
   const {
     updateInfo,
     checking,
@@ -82,35 +104,78 @@ export default function Home() {
     refreshSecurity();
   }, [refreshSecurity]);
 
-  // 偏好设置从 localStorage 载入（含编辑器字号与外观 class）
+  // 偏好设置从 localStorage 载入（含编辑器字号、密度与外观 class）
   useEffect(() => {
     hydrateSettings();
   }, [hydrateSettings]);
 
-  // 应用菜单「Settings...」（⌘,）唤起设置弹窗
+  // 任意深层视图通过 openSettingsTo(tab) 请求跳转到指定设置页时自动打开设置中心
+  useEffect(() => {
+    if (!requestedSettingsTab) return;
+    if (securityStatus === "locked") {
+      clearSettingsRequest();
+      return;
+    }
+    setSettingsOpen(true);
+  }, [requestedSettingsTab, securityStatus, clearSettingsRequest]);
+
+  // 应用菜单「Settings...」（⌘,）唤起设置弹窗（锁定态禁止抢焦点）
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const un = listen(APP_EVENTS.openSettings, () => setSettingsOpen(true));
+    const un = listen(APP_EVENTS.openSettings, () => {
+      if (useSecurityStore.getState().status === "locked") return;
+      setSettingsOpen(true);
+    });
     return () => {
       un.then((f) => f());
     };
   }, []);
 
-  // 全局快捷键：⌘K / Ctrl+K 打开快速切换面板（捕获阶段拦截，阻止向 CodeMirror 传递 Ctrl-K 删行）
+  // 全局捕获阶段：⌘K / Ctrl+K 切换快速命令面板（阻止向 CodeMirror 传递删行）
+  useEffect(() => {
+    function onCaptureKeyDown(event: KeyboardEvent) {
+      if (
+        !matchesShortcut(event, APP_SHORTCUTS.commandPalette, {
+          ignoreDefaultPrevented: true,
+        })
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (securityStatus === "locked") return;
+      // 存在更高优先级安全/确认弹窗时不抢焦点；仅命令面板自身开启时允许再按关闭
+      if (!paletteOpen && hasActiveModalLayer()) return;
+      setPaletteOpen((open) => !open);
+    }
+    window.addEventListener("keydown", onCaptureKeyDown, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", onCaptureKeyDown, { capture: true });
+  }, [securityStatus, paletteOpen]);
+
+  // 全局冒泡阶段：侧栏折叠（⌥⌘S / ⌥⌘B）与设置中心（⌘,），经 shortcut-manager 精确校验修饰键
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey)) return;
-      if (event.key.toLowerCase() === "k") {
+      if (securityStatus === "locked" || hasActiveModalLayer()) return;
+
+      if (
+        matchesShortcut(event, APP_SHORTCUTS.toggleConnectionSidebar) ||
+        matchesShortcut(event, APP_SHORTCUTS.toggleSchemaSidebar)
+      ) {
         event.preventDefault();
-        event.stopPropagation();
-        if (securityStatus === "locked") return;
-        setPaletteOpen((open) => !open);
+        const current = useSettingsStore.getState().sidebarCollapsed;
+        updateSettings({ sidebarCollapsed: !current });
+        return;
+      }
+
+      if (matchesShortcut(event, APP_SHORTCUTS.openSettings)) {
+        event.preventDefault();
+        setSettingsOpen(true);
       }
     }
-    window.addEventListener("keydown", onKeyDown, { capture: true });
-    return () =>
-      window.removeEventListener("keydown", onKeyDown, { capture: true });
-  }, [securityStatus]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [securityStatus, updateSettings]);
 
   useEffect(() => {
     if (securityInitialized && securityStatus !== "locked") {
@@ -118,6 +183,8 @@ export default function Home() {
       void loadSnippets();
     } else if (securityStatus === "locked") {
       resetSnippets();
+      setPaletteOpen(false);
+      setSecurityDialogOpen(false);
     }
   }, [
     securityInitialized,
@@ -151,11 +218,62 @@ export default function Home() {
     setForm(null);
   }
 
-  // 连接 / 进入命令列界面：已连接到该连接则不重连，控制台已在右侧
-  function openSession(c: StoredConnection) {
-    if (sessionStatus !== "connecting" && openId !== c.id) {
-      openConnection(c.id, undefined, c);
+  // 切换或打开会话：存在活跃会话未提交修改时触发 P0-06 统一离开保护
+  async function openSession(c: StoredConnection) {
+    if (sessionStatus === "connecting" || openId === c.id) return;
+    const session = useSessionStore.getState();
+    if (session.openId && session.openId !== c.id) {
+      const ok = await confirmDiscardSessionChanges(session.tabs, {
+        title: `切换到「${c.name}」`,
+        actionLabel: "切换连接",
+        target: createOperationTarget(session.activeConnection, {
+          database: session.selectedDb,
+          schema: session.selectedSchema,
+        }),
+      });
+      if (!ok) return;
     }
+    void openConnection(c.id, undefined, c);
+  }
+
+  // 断开当前会话：触发统一未保存/未提交保护
+  async function handleCloseSession() {
+    const session = useSessionStore.getState();
+    const ok = await confirmDiscardSessionChanges(session.tabs, {
+      title: "断开连接",
+      actionLabel: "断开连接",
+      target: createOperationTarget(session.activeConnection, {
+        database: session.selectedDb,
+        schema: session.selectedSchema,
+      }),
+    });
+    if (!ok) return;
+    await closeConnection();
+  }
+
+  // 重连当前会话：SQL 文本会保留，但正在提交编辑、活跃事务或运行查询需先保护
+  async function handleReconnectSession(c: StoredConnection) {
+    const session = useSessionStore.getState();
+    if (session.openId === c.id) {
+      const summary = summarizeUnsavedTabs(session.tabs);
+      if (
+        summary.hasBlockingOperations ||
+        summary.activeTransactions > 0 ||
+        summary.runningQueries > 0
+      ) {
+        const ok = await confirmDiscardSessionChanges(session.tabs, {
+          title: "重连会话",
+          actionLabel: "重连会话",
+          confirmText: "继续重连",
+          target: createOperationTarget(c, {
+            database: session.selectedDb,
+            schema: session.selectedSchema,
+          }),
+        });
+        if (!ok) return;
+      }
+    }
+    await reconnectConnection(c);
   }
 
   // 复制连接：克隆配置另存为「副本」，同时复制分组、只读与环境标签
@@ -177,11 +295,25 @@ export default function Home() {
     });
   }
 
-  // 删除连接：先断开正在使用的会话，再清理选中态与表单
+  // 删除连接：先通过未保存保护与删除确认，再断开会话并移除
   async function deleteConnection(c: StoredConnection) {
+    const session = useSessionStore.getState();
+    if (session.openId === c.id) {
+      const canLeave = await confirmDiscardSessionChanges(session.tabs, {
+        title: "删除当前连接",
+        actionLabel: "删除连接",
+        target: createOperationTarget(c, {
+          database: session.selectedDb,
+          schema: session.selectedSchema,
+        }),
+      });
+      if (!canLeave) return;
+    }
+
     const ok = await confirm({
       title: "删除连接",
       message: `确定删除连接「${c.name}」？此操作不可撤销。`,
+      target: createOperationTarget(c),
       confirmText: "删除",
       danger: true,
     });
@@ -193,7 +325,8 @@ export default function Home() {
   }
 
   return (
-    <main className="flex h-screen">
+    <main className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
+      {/* 全局模态栈（按 P0-03 分层：z-50 业务 Sheet / z-[60] 安全 / z-[65] 锁屏 / z-[70] 确认） */}
       <ConnectionDialogs />
       <ConfirmDialog />
       {securityStatus === "locked" && <UnlockDialog />}
@@ -206,20 +339,17 @@ export default function Home() {
         error={checkError}
         onDismiss={dismissCheckResult}
       />
-      <SettingsDialog
-        open={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        onCheckUpdate={() => void manualCheck()}
-        checkingUpdate={checking}
-        onOpenSecurity={() => setSecurityDialogOpen(true)}
-      />
       <ShareDialog
         open={shareOpen}
         connections={connections}
         onOpenChange={setShareOpen}
         onImported={load}
       />
-      <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        onOpenConnection={(c) => openSession(c)}
+      />
       <CreateDatabaseDialog
         open={databaseDialogConn !== null}
         connection={databaseDialogConn}
@@ -228,14 +358,14 @@ export default function Home() {
         }}
       />
 
-      {/* 新建 / 编辑连接弹窗 */}
+      {/* 新建 / 编辑连接三段式 macOS Sheet */}
       <Dialog
         open={form !== null}
         onOpenChange={(open) => {
           if (!open) closeForm();
         }}
       >
-        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
+        <DialogContent size="sheet" className="sm:max-w-3xl">
           <DialogTitle className="sr-only">
             {form?.mode === "edit" ? "编辑连接" : "新建连接"}
           </DialogTitle>
@@ -249,40 +379,79 @@ export default function Home() {
         </DialogContent>
       </Dialog>
 
-      {/* 左侧连接列表（单层分组折叠 + 组内拖拽排序） */}
-      <ConnectionSidebar
-        connections={connections}
-        loading={loading}
-        error={error}
-        selectedId={selectedId}
-        openId={openId}
-        sessionStatus={sessionStatus}
-        securityStatus={securityStatus}
-        onSelectId={setSelectedId}
-        onStartCreate={startCreate}
-        onOpenEdit={openEdit}
-        onOpenSession={openSession}
-        onReconnectSession={(c) => void reconnectConnection(c)}
-        onCloseSession={() => void closeConnection()}
-        onDuplicate={(c) => void duplicateConnection(c)}
-        onDelete={(c) => void deleteConnection(c)}
-        onCreateDatabase={setDatabaseDialogConn}
-        onReorder={(ids) => void reorder(ids)}
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={setSettingsOpen}
+        onCheckUpdate={() => void manualCheck()}
+        checkingUpdate={checking}
         onOpenSecurity={() => setSecurityDialogOpen(true)}
-        onOpenShare={() => setShareOpen(true)}
-        onOpenPalette={() => setPaletteOpen(true)}
       />
 
-      {/* 右侧：已连接 → schema 浏览；否则空状态 */}
-      <section className="min-w-0 flex-1">
-        {showingSession && openConn ? (
-          <SchemaBrowser connection={openConn} />
-        ) : (
-          <div className="flex h-full items-center justify-center text-sm text-neutral-400">
-            选择左侧连接（双击或右键连接），或点「+ 新建」创建一个。
-          </div>
-        )}
-      </section>
+      {/* 顶层窗口级 macOS Overlay 标题栏（固定交通灯安全区 + 拖拽留白） */}
+      <WindowTitlebar
+        sidebarCollapsed={sidebarCollapsed}
+        onToggleSidebar={() =>
+          updateSettings({ sidebarCollapsed: !sidebarCollapsed })
+        }
+        securityStatus={securityStatus}
+        activeConnection={openConn}
+        selectedDb={selectedDb}
+        selectedSchema={selectedSchema}
+        showingSession={showingSession}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenSecurity={() => setSecurityDialogOpen(true)}
+        onOpenShare={() => setShareOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      {/* 主体 Split View：可折叠调宽连接侧栏 + 右侧工作区/欢迎台 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <ConnectionSidebar
+          connections={connections}
+          loading={loading}
+          error={error}
+          selectedId={selectedId}
+          openId={openId}
+          openSessionIds={openSessions.map((item) => item.id)}
+          sessionStatus={sessionStatus}
+          securityStatus={securityStatus}
+          collapsed={sidebarCollapsed}
+          width={sidebarWidth}
+          onWidthChange={(nextWidth) =>
+            updateSettings({ sidebarWidth: nextWidth })
+          }
+          onSelectId={setSelectedId}
+          onStartCreate={startCreate}
+          onOpenEdit={openEdit}
+          onOpenSession={(c) => void openSession(c)}
+          onReconnectSession={(c) => void handleReconnectSession(c)}
+          onCloseSession={() => void handleCloseSession()}
+          onDuplicate={(c) => void duplicateConnection(c)}
+          onDelete={(c) => void deleteConnection(c)}
+          onCreateDatabase={setDatabaseDialogConn}
+          onReorder={(ids) => void reorder(ids)}
+          onOpenSecurity={() => setSecurityDialogOpen(true)}
+          onOpenShare={() => setShareOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+
+        <section className="min-w-0 flex-1 overflow-hidden">
+          {showingSession && openConn ? (
+            <SchemaBrowser connection={openConn} />
+          ) : (
+            <WelcomeStage
+              connections={connections}
+              loading={loading}
+              onStartCreate={startCreate}
+              onOpenSession={(c) => void openSession(c)}
+              onOpenPalette={() => setPaletteOpen(true)}
+              onOpenShare={() => setShareOpen(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+        </section>
+      </div>
     </main>
   );
 }

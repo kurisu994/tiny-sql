@@ -1,18 +1,37 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  DownloadIcon,
+  EyeIcon,
+  EyeOffIcon,
+  FileUpIcon,
+  NetworkIcon,
+  Share2Icon,
+  ShieldCheckIcon,
+  UploadIcon,
+} from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { connectionEnv, envLabel } from "@/lib/connection-meta";
 import {
   connectionApi,
+  driverLabel,
   translateError,
   type SharePreviewItem,
   type StoredConnection,
@@ -28,8 +47,9 @@ interface ShareDialogProps {
 }
 
 /**
- * 加密分享连接（FR-221）：独立口令导出 / 导入。
- * 不含 master.key；默认不打包私钥文件。
+ * 加密分享连接三段式 Sheet（FR-221 / §6.5）：
+ * - 独立分享口令导出 / 导入，绝不导出本机 `master.key`，默认不打包私钥原文；
+ * - 主操作统一收口至固定底栏右侧，支持全选/清空、私钥原文风险提示与导入预览。
  */
 export function ShareDialog({
   open,
@@ -39,11 +59,14 @@ export function ShareDialog({
 }: ShareDialogProps) {
   const confirm = useConfirmStore((s) => s.confirm);
   const loadSnippets = useSnippetStore((s) => s.load);
+  const [activeTab, setActiveTab] = useState<"export" | "import">("export");
   const [selected, setSelected] = useState<string[]>([]);
   const [password, setPassword] = useState("");
+  const [showExportPwd, setShowExportPwd] = useState(false);
   const [includeKeys, setIncludeKeys] = useState(false);
   const [includeSnippets, setIncludeSnippets] = useState(false);
   const [importPassword, setImportPassword] = useState("");
+  const [showImportPwd, setShowImportPwd] = useState(false);
   const [preview, setPreview] = useState<SharePreviewItem[] | null>(null);
   const [previewSnippetCount, setPreviewSnippetCount] = useState(0);
   const [importPath, setImportPath] = useState<string | null>(null);
@@ -51,10 +74,36 @@ export function ShareDialog({
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      // 关闭弹窗时彻底清空敏感口令与明文显隐状态，防止再次打开残留
+      setPassword("");
+      setShowExportPwd(false);
+      setImportPassword("");
+      setShowImportPwd(false);
+      setPreview(null);
+      setPreviewSnippetCount(0);
+      setImportPath(null);
+      setError(null);
+      setMessage(null);
+      return;
+    }
+    setError(null);
+    setMessage(null);
+  }, [open]);
+
   function toggle(id: string) {
     setSelected((items) =>
       items.includes(id) ? items.filter((item) => item !== id) : [...items, id],
     );
+  }
+
+  function selectAll() {
+    setSelected(connections.map((c) => c.id));
+  }
+
+  function clearSelection() {
+    setSelected([]);
   }
 
   async function exportShare() {
@@ -90,7 +139,7 @@ export function ShareDialog({
         includeKeys,
         includeSnippets,
       );
-      setMessage("已导出分享文件");
+      setMessage(`已导出 ${selected.length} 条连接到分享文件`);
     } catch (e) {
       setError(translateError(e));
     } finally {
@@ -130,8 +179,8 @@ export function ShareDialog({
       previewSnippetCount > 0 ? `及 ${previewSnippetCount} 条绑定 SQL 收藏` : "";
     const ok = await confirm({
       title: "导入连接",
-      message: `将导入 ${preview?.length ?? 0} 条连接${snippetNote}（新 id，不覆盖已有，不带入对方主机指纹）。`,
-      confirmText: "导入",
+      message: `将导入 ${preview?.length ?? 0} 条连接${snippetNote}（自动分配新 ID，不覆盖已有连接，不带入对方 SSH 主机指纹）。`,
+      confirmText: "确认导入",
     });
     if (!ok) return;
     setBusy(true);
@@ -153,128 +202,326 @@ export function ShareDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg" showCloseButton={false}>
-        <DialogHeader>
-          <DialogTitle>加密分享连接</DialogTitle>
-        </DialogHeader>
-        <p className="text-xs text-neutral-500">
-          使用独立口令，不导出本机 master.key。对方首次连接仍走本机 TOFU。
-        </p>
-        <Tabs defaultValue="export">
-          <TabsList className="grid w-48 grid-cols-2">
-            <TabsTrigger value="export">导出</TabsTrigger>
-            <TabsTrigger value="import">导入</TabsTrigger>
-          </TabsList>
-          <TabsContent value="export" className="flex flex-col gap-2 pt-2">
-            <ul className="max-h-40 overflow-auto rounded border border-neutral-200 text-xs dark:border-neutral-800">
-              {connections.map((connection) => (
-                <li
-                  key={connection.id}
-                  className="flex items-center gap-2 border-b border-neutral-100 px-2 py-1 last:border-0 dark:border-neutral-800"
-                >
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <DialogContent size="sheet" className="sm:max-w-lg">
+        <Tabs
+          value={activeTab}
+          onValueChange={(val) => {
+            setActiveTab(val as "export" | "import");
+            setError(null);
+            setMessage(null);
+          }}
+          className="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden"
+        >
+          {/* 固定顶栏 */}
+          <div className="shrink-0 space-y-3 border-b border-border bg-sidebar/55 px-5 pt-5 pb-3.5 pr-12">
+            <DialogHeader>
+              <div className="flex items-center gap-2.5">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+                  <Share2Icon className="size-4" strokeWidth={1.75} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <DialogTitle>加密分享连接</DialogTitle>
+                  <DialogDescription>
+                    使用独立口令加密导出或导入，不含本机 master.key；对方首次连接仍走本机 TOFU。
+                  </DialogDescription>
+                </div>
+              </div>
+            </DialogHeader>
+
+            <TabsList className="grid w-52 grid-cols-2">
+              <TabsTrigger value="export">导出</TabsTrigger>
+              <TabsTrigger value="import">导入</TabsTrigger>
+            </TabsList>
+          </div>
+
+          {/* 独立滚动正文 */}
+          <DialogBody className="space-y-3">
+            <TabsContent value="export" className="space-y-3">
+              {/* 连接多选列表 */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-foreground">
+                    选择要导出的连接
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      已选 {selected.length} / {connections.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={selectAll}
+                      disabled={connections.length === 0}
+                      className="text-primary hover:underline disabled:opacity-40"
+                    >
+                      全选
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      disabled={selected.length === 0}
+                      className="text-muted-foreground hover:text-foreground disabled:opacity-40"
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+
+                <ul className="max-h-44 divide-y divide-border/75 overflow-y-auto rounded-xl border border-border bg-card shadow-2xs">
+                  {connections.length === 0 ? (
+                    <li className="px-3.5 py-5 text-center text-xs text-muted-foreground">
+                      暂无可导出的连接配置。
+                    </li>
+                  ) : (
+                    connections.map((connection) => {
+                      const env = connectionEnv(connection);
+                      const envText = envLabel(env);
+                      return (
+                        <li key={connection.id}>
+                          <label className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs hover:bg-accent/55">
+                            <input
+                              type="checkbox"
+                              checked={selected.includes(connection.id)}
+                              onChange={() => toggle(connection.id)}
+                              className="size-3.5 accent-primary"
+                            />
+                            <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                              {connection.name}
+                            </span>
+                            {envText && (
+                              <Badge
+                                variant={
+                                  env === "prod"
+                                    ? "danger"
+                                    : env === "staging"
+                                      ? "warning"
+                                      : "info"
+                                }
+                                size="xs"
+                              >
+                                {envText}
+                              </Badge>
+                            )}
+                            <Badge variant="muted" size="xs">
+                              {driverLabel(connection.driver)}
+                            </Badge>
+                            {connection.ssh.enabled && (
+                              <Badge
+                                variant="muted"
+                                size="xs"
+                                className="tabular-nums"
+                              >
+                                <NetworkIcon className="size-2.5" strokeWidth={1.75} />
+                                {connection.ssh.hops.length}
+                              </Badge>
+                            )}
+                          </label>
+                        </li>
+                      );
+                    })
+                  )}
+                </ul>
+              </div>
+
+              {/* 分享口令 */}
+              <label className="flex flex-col gap-1.5 text-xs">
+                <span className="font-medium text-foreground">分享口令</span>
+                <div className="relative">
+                  <Input
+                    type={showExportPwd ? "text" : "password"}
+                    sizeVariant="sm"
+                    placeholder="为本次导出文件设置独立加密口令"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowExportPwd((s) => !s)}
+                    tabIndex={-1}
+                    aria-label={showExportPwd ? "隐藏分享口令" : "显示分享口令"}
+                    className="absolute inset-y-0 right-0 flex items-center px-2 text-muted-foreground hover:text-foreground"
+                  >
+                    {showExportPwd ? (
+                      <EyeOffIcon className="size-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <EyeIcon className="size-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                </div>
+              </label>
+
+              {/* 导出附加选项 */}
+              <div className="space-y-2 rounded-xl border border-border bg-card p-3">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
                   <input
                     type="checkbox"
-                    checked={selected.includes(connection.id)}
-                    onChange={() => toggle(connection.id)}
+                    checked={includeKeys}
+                    onChange={(e) => setIncludeKeys(e.target.checked)}
+                    className="size-3.5 accent-primary"
                   />
-                  <span className="truncate">{connection.name}</span>
-                  <span className="text-neutral-400">{connection.driver}</span>
-                </li>
-              ))}
-            </ul>
-            <label className="flex flex-col gap-1 text-xs">
-              分享口令
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="h-7 rounded border border-neutral-300 bg-white px-1.5 dark:border-neutral-700 dark:bg-neutral-950"
-              />
-            </label>
-            <label className="flex items-center gap-2 text-xs">
-              <input
-                type="checkbox"
-                checked={includeKeys}
-                onChange={(e) => setIncludeKeys(e.target.checked)}
-              />
-              包含私钥文件内容（默认只保留路径）
-            </label>
-            <label className="flex items-center gap-2 text-xs">
-              <input
-                type="checkbox"
-                checked={includeSnippets}
-                onChange={(e) => setIncludeSnippets(e.target.checked)}
-              />
-              包含绑定到所选连接的 SQL 收藏片段
-            </label>
-            <Button
-              type="button"
-              disabled={busy || selected.length === 0 || !password}
-              onClick={() => void exportShare()}
-            >
-              导出分享文件
-            </Button>
-          </TabsContent>
-          <TabsContent value="import" className="flex flex-col gap-2 pt-2">
-            <label className="flex flex-col gap-1 text-xs">
-              分享口令
-              <input
-                type="password"
-                value={importPassword}
-                onChange={(e) => setImportPassword(e.target.value)}
-                className="h-7 rounded border border-neutral-300 bg-white px-1.5 dark:border-neutral-700 dark:bg-neutral-950"
-              />
-            </label>
+                  <span>包含 SSH 私钥文件内容（默认仅保留本地路径）</span>
+                </label>
+
+                {includeKeys && (
+                  <div className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning-subtle px-2.5 py-2 text-[11px] text-warning-foreground">
+                    <AlertTriangleIcon
+                      className="mt-0.5 size-3.5 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>
+                      高风险提示：勾选后将把私钥原文加密写入分享文件，请务必通过独立可信通道传递口令。
+                    </span>
+                  </div>
+                )}
+
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={includeSnippets}
+                    onChange={(e) => setIncludeSnippets(e.target.checked)}
+                    className="size-3.5 accent-primary"
+                  />
+                  <span>包含绑定到所选连接的 SQL 收藏片段</span>
+                </label>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="import" className="space-y-3">
+              <label className="flex flex-col gap-1.5 text-xs">
+                <span className="font-medium text-foreground">分享口令</span>
+                <div className="relative">
+                  <Input
+                    type={showImportPwd ? "text" : "password"}
+                    sizeVariant="sm"
+                    placeholder="输入对方提供的分享口令"
+                    value={importPassword}
+                    onChange={(e) => setImportPassword(e.target.value)}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowImportPwd((s) => !s)}
+                    tabIndex={-1}
+                    aria-label={showImportPwd ? "隐藏导入口令" : "显示导入口令"}
+                    className="absolute inset-y-0 right-0 flex items-center px-2 text-muted-foreground hover:text-foreground"
+                  >
+                    {showImportPwd ? (
+                      <EyeOffIcon className="size-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <EyeIcon className="size-3.5" strokeWidth={1.75} />
+                    )}
+                  </button>
+                </div>
+              </label>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy || !importPassword}
+                onClick={() => void pickImport()}
+              >
+                <FileUpIcon data-icon="inline-start" strokeWidth={1.75} />
+                选择文件并预览
+              </Button>
+
+              {preview && (
+                <div className="space-y-2 rounded-xl border border-border bg-card p-3.5 text-xs shadow-2xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-foreground">
+                      待导入预览（{preview.length} 条连接）
+                    </span>
+                    <Badge variant="info" size="xs">
+                      <ShieldCheckIcon className="size-2.5" strokeWidth={1.75} />
+                      不含主机指纹
+                    </Badge>
+                  </div>
+                  <ul className="divide-y divide-border/75 rounded-lg border border-border/75 bg-muted/35">
+                    {preview.map((item) => (
+                      <li
+                        key={`${item.name}-${item.driver}`}
+                        className="flex items-center justify-between gap-2 px-3 py-2"
+                      >
+                        <span className="truncate font-medium text-foreground">
+                          {item.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {item.driver} · {item.hopCount} 跳
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {previewSnippetCount > 0 && (
+                    <p className="text-[11px] text-muted-foreground">
+                      附带 {previewSnippetCount} 条绑定 SQL 收藏片段（导入后自动关联至新连接）。
+                    </p>
+                  )}
+                </div>
+              )}
+            </TabsContent>
+
+            {message && (
+              <p className="flex items-center gap-1.5 rounded-xl border border-success/25 bg-success-subtle px-3 py-2 text-xs text-success-foreground">
+                <CheckCircle2Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{message}</span>
+              </p>
+            )}
+            {error && (
+              <p className="flex items-start gap-1.5 rounded-xl border border-destructive/25 bg-danger-subtle px-3 py-2 text-xs text-danger-foreground">
+                <AlertCircleIcon
+                  className="mt-0.5 size-3.5 shrink-0"
+                  strokeWidth={1.75}
+                />
+                <span>{error}</span>
+              </p>
+            )}
+          </DialogBody>
+
+          {/* 固定底栏：主操作位于右侧 */}
+          <DialogFooter className="mx-0 mb-0">
             <Button
               type="button"
               variant="outline"
-              disabled={busy || !importPassword}
-              onClick={() => void pickImport()}
+              disabled={busy}
+              onClick={() => onOpenChange(false)}
             >
-              选择文件并预览
+              关闭
             </Button>
-            {preview && (
-              <div className="rounded border border-neutral-200 p-2 text-xs dark:border-neutral-800">
-                <ul>
-                  {preview.map((item) => (
-                    <li key={`${item.name}-${item.driver}`}>
-                      {item.name} · {item.driver} · {item.hopCount} 跳
-                    </li>
-                  ))}
-                </ul>
-                {previewSnippetCount > 0 && (
-                  <p className="mt-1 border-t border-neutral-100 pt-1 text-neutral-500 dark:border-neutral-800">
-                    附带 {previewSnippetCount} 条绑定 SQL 收藏片段
-                  </p>
-                )}
-              </div>
+            {activeTab === "export" ? (
+              <Button
+                type="button"
+                disabled={busy || selected.length === 0 || !password}
+                onClick={() => void exportShare()}
+              >
+                <DownloadIcon data-icon="inline-start" strokeWidth={1.75} />
+                {busy ? "导出中…" : "导出分享文件"}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                disabled={busy || !importPath}
+                onClick={() => void doImport()}
+              >
+                <UploadIcon data-icon="inline-start" strokeWidth={1.75} />
+                {busy ? "导入中…" : "确认导入"}
+              </Button>
             )}
-            <Button
-              type="button"
-              disabled={busy || !importPath}
-              onClick={() => void doImport()}
-            >
-              确认导入
-            </Button>
-          </TabsContent>
+          </DialogFooter>
         </Tabs>
-        {message && <p className="text-xs text-neutral-600">{message}</p>}
-        {error && (
-          <p className="rounded-md bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">
-            {error}
-          </p>
-        )}
-        <DialogFooter>
-          <Button
-            type="button"
-            variant="outline"
-            disabled={busy}
-            onClick={() => onOpenChange(false)}
-          >
-            关闭
-          </Button>
-        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
