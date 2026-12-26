@@ -309,7 +309,7 @@ export function ConnectionSidebar({
         )}
         {!loading && connections.length === 0 && !error && (
           <div className="mx-2.5 my-3 rounded-xl border border-dashed border-sidebar-border px-3 py-4 text-center">
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs leading-relaxed text-muted-foreground text-balance">
               还没有保存的连接，点右上角「新建」开始。
             </p>
           </div>

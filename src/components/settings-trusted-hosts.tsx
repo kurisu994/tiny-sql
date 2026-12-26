@@ -104,7 +104,7 @@ export function SettingsTrustedHosts() {
     <div className="flex flex-col gap-3">
       <div className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/45 px-3.5 py-2.5 text-xs text-muted-foreground">
         <ShieldCheckIcon
-          className="mt-0.5 size-4 shrink-0 text-primary"
+          className="mt-0.5 size-4 shrink-0 text-primary dark:text-[#409CFF]"
           strokeWidth={1.75}
         />
         <p className="leading-relaxed">

@@ -123,7 +123,7 @@ export function WelcomeStage({
             onClick={onStartCreate}
             className="group flex flex-col items-start gap-2 rounded-xl border border-border bg-card p-3.5 text-left shadow-2xs transition-colors hover:border-primary/40 hover:bg-accent/60 focus-visible:ring-[3px] focus-visible:ring-ring focus-visible:outline-none"
           >
-            <span className="flex size-8 items-center justify-center rounded-lg bg-primary-subtle text-primary">
+            <span className="flex size-8 items-center justify-center rounded-lg bg-primary-subtle text-primary dark:text-[#409CFF]">
               <PlusIcon className="size-4" strokeWidth={1.75} />
             </span>
             <div className="space-y-0.5">

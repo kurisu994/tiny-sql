@@ -119,7 +119,7 @@ export function SettingsAiTab() {
       {/* 隐私边界声明 */}
       <div className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/45 px-3.5 py-2.5 text-xs text-muted-foreground">
         <ShieldCheckIcon
-          className="mt-0.5 size-4 shrink-0 text-primary"
+          className="mt-0.5 size-4 shrink-0 text-primary dark:text-[#409CFF]"
           strokeWidth={1.75}
         />
         <p className="leading-relaxed">
@@ -135,7 +135,7 @@ export function SettingsAiTab() {
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
               <SparklesIcon
-                className="size-3.5 text-primary"
+                className="size-3.5 text-primary dark:text-[#409CFF]"
                 strokeWidth={1.75}
               />
               <span>启用 BYOK AI 副驾驶</span>

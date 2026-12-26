@@ -114,7 +114,7 @@ export function UnlockDialog() {
               className="h-7 w-auto"
               draggable={false}
             />
-            <span className="flex size-8 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+            <span className="flex size-8 items-center justify-center rounded-xl bg-primary-subtle text-primary dark:text-[#409CFF]">
               <LockIcon className="size-4" strokeWidth={1.75} />
             </span>
           </div>

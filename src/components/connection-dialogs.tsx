@@ -466,7 +466,7 @@ function PassphraseDialog({
       >
         <DialogHeader>
           <div className="flex items-center gap-2.5">
-            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary dark:text-[#409CFF]">
               <KeyRoundIcon className="size-4" strokeWidth={1.75} />
             </span>
             <div className="min-w-0 flex-1">

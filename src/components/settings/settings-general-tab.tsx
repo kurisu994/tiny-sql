@@ -44,7 +44,7 @@ function AppearancePreviewCard({
       className={cn(
         "flex flex-col items-center gap-1.5 rounded-xl border p-2 text-center transition-all outline-none focus-visible:ring-[3px] focus-visible:ring-ring",
         active
-          ? "border-primary bg-primary-subtle/70 shadow-2xs"
+          ? "border-primary bg-primary-subtle/70 shadow-2xs dark:border-primary-accent"
           : "border-border bg-background hover:bg-accent/50",
       )}
     >
@@ -77,7 +77,7 @@ function AppearancePreviewCard({
       <span
         className={cn(
           "text-xs font-medium",
-          active ? "text-primary" : "text-foreground",
+          active ? "text-primary dark:text-[#409CFF]" : "text-foreground",
         )}
       >
         {THEME_LABELS[choice]}

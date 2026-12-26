@@ -222,7 +222,7 @@ export function ShareDialog({
           <div className="shrink-0 space-y-3 border-b border-border bg-sidebar/55 px-5 pt-5 pb-3.5 pr-12">
             <DialogHeader>
               <div className="flex items-center gap-2.5">
-                <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary">
+                <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary dark:text-[#409CFF]">
                   <Share2Icon className="size-4" strokeWidth={1.75} />
                 </span>
                 <div className="min-w-0 flex-1">
@@ -257,7 +257,7 @@ export function ShareDialog({
                       type="button"
                       onClick={selectAll}
                       disabled={connections.length === 0}
-                      className="text-primary hover:underline disabled:opacity-40"
+                      className="text-primary hover:underline disabled:opacity-40 dark:text-[#409CFF]"
                     >
                       全选
                     </button>

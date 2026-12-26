@@ -59,3 +59,13 @@
 - **源码核实的关键 P0 底座隐患**：表格浏览 Tab 缺 `database`/`schema` 目标绑定（`OperationTarget`）、对比台切目标未同步失效在途异步请求、`confirm-store` 单槽覆盖与手写 `Overlay` (`z-[60]`) 压制 `AlertDialog` (`z-50`) 层级风险、主密码重置提示遗漏 SQL 收藏与 AI API Key、权限页建号 SQL 含明文密码进入确认与历史、退出编辑态保留草稿后的离开保护漏口。
 - **Apple HIG 重设计主线与落地顺序**：统一可访问语义 Token（主按钮深蓝 `#0064D1` 满足 WCAG AA、Alpha 极细分割线修复暗色网格隐形）、紧凑/标准双密度与 `900×600` 响应式策略、持久连接身份与 Unified Toolbar、可折叠调宽双侧栏、三模式稳定拓扑条、Freeform ER 画布、三模解耦对比台、主从权限页、System Settings 双栏设置中心及完整单测三分类守护，并按安全底座先行、视觉分层的 **Wave 0 → Wave 1A/1B → Wave 2 ~ Wave 7** 排定渐进实施路线与大文件拆分蓝图。
 
+## 2026-12-26 — 6 步完成全页面 Apple macOS HIG 重构、实机视觉 QA 与 Codex 审校收口
+
+按 `docs/UI_UX_DESIGN_REVIEW.md` 分 6 步完成全仓 Apple macOS HIG 视觉与交互重构，并逐批经 `just check` 与严格限定 diff 的 Codex 审校后落盘合入 `origin/main`：
+
+- **分步落地与提交**：Step 1 底座与核心安全修复（`321cd12`，HIG 浅/暗语义令牌与双密度、Radix 原语 + `NativeSelect`、FIFO `ConfirmDialog` `z-[70]`、`BrowseState` 连接/库/Schema 强绑定、macOS Overlay 标题栏、SQL 历史密码脱敏）、Step 3 高密度数据网格/Quick Chart/DDL 设计器（`d9fbc54`）、Step 2 原生外壳/双栏设置中心/锁屏与连接协作 Sheet（`7fee87f`）、Step 4 Freeform ER 画布/三模对比台/主从权限视图（`2632bfb`）、Step 5 模块化查询工作台与三模式 SSH 拓扑条（`5ccc87f`），全仓大组件均按域拆入 `src/components/{shell,settings,connection,grid,ddl,er,compare,privilege,workbench}/`。
+- **Codex 审校沉淀的关键防坑点**：
+  - 跨连接/跨会话写路径绝不能信任弹窗确认前的状态：`BrowseState` 须同时绑定 `connectionId` 并核验 `connected`；结构同步/Data Diff/表拷贝在 `await confirm(...)` 返回后必须复校验实时会话 `sessionId`、只读态与代次，Data Diff 提交成功后立即清空旧快照防双提交；PostgreSQL 对比须等 `listSchemas` 完成后才放行。
+  - 异步与交互边界防护：SQL 历史脱敏需覆盖 PG `E'...'` 转义串与 `$$...$$` 美元引号；FIFO 确认弹窗加双击与 250ms 晋升防误触；`submitting` 在途提交期间强制阻断离开；连接测试/CSV 预览/克隆预览/权限查询均需单调请求序号防乱序回写；收藏参数字典改用 `Object.create(null)` 避开 `:constructor` 原型碰撞；拓扑画布平移边界须按实时缩放倍率计算并随缩放重算。
+- **Step 6 实机视觉 QA 与收口**：通过 Headless Chrome（`@2x`）实测 `1440×900` 浅/暗主题、`900×600` 紧凑视口及设置中心/新建连接/命令面板，确认零水平溢出、零 Emoji、Overlay 交通灯安全区与毛玻璃浮层正常；视觉检查捕获暗色模式下 `bg-primary-subtle` 上复用了按钮深蓝 `text-primary`（`#006CE0`）导致欢迎卡「新建」图标、设置中心「深色」选中文字及 Sheet 顶栏图标偏暗，统一微调为 `dark:text-[#409CFF]` 并给侧栏空态补 `text-balance` 后复拍确认通过。`just check` 全绿（Rust 221 + Vitest 48/48 文件 363 用例 = 584 通过，0 clippy warnings，Next.js 16.1.6 静态导出通过），同步更新 `CHANGELOG.md` 与记忆银行（`20-frontend.md` 7,362 字符 < 9,000 上限）。
+
