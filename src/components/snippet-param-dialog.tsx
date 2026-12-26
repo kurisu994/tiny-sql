@@ -1,16 +1,21 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { CheckIcon, CopyIcon, InfoIcon, PlayIcon } from "lucide-react";
 
+import { createOperationTarget } from "@/components/shared/operation-target";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogBody,
   DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import type { SqlSnippet } from "@/lib/api/snippets";
 import { pickSqlTabForSnippet } from "@/lib/command-palette";
 import { connectionSafetyLine, isReadOnly } from "@/lib/connection-meta";
@@ -62,6 +67,11 @@ export async function applySnippetWithGuards(
   const confirmWrite = useSettingsStore.getState().confirmWrite;
   const confirm = useConfirmStore.getState().confirm;
   const safety = connectionSafetyLine(conn);
+  const opTarget = createOperationTarget(conn, {
+    runtimeSessionId: latest.runtimeSessionId,
+    database: latest.selectedDb,
+    schema: latest.selectedSchema,
+  });
 
   let allowWrite = false;
   if (needsWriteConfirmation(sql, conn.driver)) {
@@ -75,6 +85,8 @@ export async function applySnippetWithGuards(
       const ok = await confirm({
         title: "确认写操作",
         message: `${safety}\n检测到写操作，请确认已使用只读账号或明确知道风险。是否继续执行？`,
+        sql,
+        target: opTarget,
         confirmText: "继续执行",
         danger: true,
       });
@@ -100,6 +112,8 @@ export async function applySnippetWithGuards(
           title: "确认写操作",
           message:
             "脚本中包含写操作，请确认已使用只读账号或明确知道风险。是否继续执行？",
+          sql,
+          target: opTarget,
           confirmText: "继续执行",
           danger: true,
         })
@@ -114,10 +128,26 @@ export async function applySnippetWithGuards(
   }
 }
 
+/** 构造无原型链的参数字典，防止 `:constructor` / `:toString` 等键命中 `Object.prototype` */
+function createEmptyParamMap(names: readonly string[] = []): Record<string, string> {
+  const dict = Object.create(null) as Record<string, string>;
+  for (const name of names) {
+    dict[name] = "";
+  }
+  return dict;
+}
+
+/** 安全读取参数字符串值，仅接受自有字符串属性 */
+function readParamValue(map: Record<string, string>, name: string): string {
+  if (!Object.prototype.hasOwnProperty.call(map, name)) return "";
+  const val = map[name];
+  return typeof val === "string" ? val : "";
+}
+
 /**
- * 极简 SQL 命名参数填参弹窗（R3.1）。
- *
- * 供收藏夹面板与 `⌘K` 全局命令面板共享：填写 `:param` 后支持「填入编辑器」或「立即执行」。
+ * Apple HIG 风格 SQL 命名参数填参弹窗（R3.1 / §3.6）：
+ * - 供收藏夹面板与 `⌘K` 全局命令面板共享；
+ * - 顶部常驻原样代入与单引号语法提示，底部明确区分「填入编辑器」与「立即执行」。
  */
 export function SnippetParamDialog({
   snippet,
@@ -125,15 +155,15 @@ export function SnippetParamDialog({
   onClose,
   onBlockedMessage,
 }: SnippetParamDialogProps) {
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    createEmptyParamMap(),
+  );
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!snippet) return;
-    const init: Record<string, string> = {};
-    for (const name of params) {
-      init[name] = "";
-    }
-    setValues(init);
+    setValues(createEmptyParamMap(params));
+    setCopied(false);
   }, [snippet, params]);
 
   const previewSql = useMemo(() => {
@@ -141,11 +171,26 @@ export function SnippetParamDialog({
     return applySnippetParams(snippet.sql, values);
   }, [snippet, values]);
 
+  const missingCount = useMemo(
+    () => params.filter((name) => !readParamValue(values, name).trim()).length,
+    [params, values],
+  );
+
   async function submit(mode: "fill" | "run") {
     if (!snippet) return;
     const filled = applySnippetParams(snippet.sql, values);
     onClose();
     await applySnippetWithGuards(filled, mode, onBlockedMessage);
+  }
+
+  async function handleCopyPreview() {
+    try {
+      await navigator.clipboard?.writeText(previewSql);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // 剪贴板不可用时静默忽略
+    }
   }
 
   return (
@@ -155,9 +200,14 @@ export function SnippetParamDialog({
         if (!open) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <DialogHeader>
-          <DialogTitle>填写参数：{snippet?.title ?? ""}</DialogTitle>
+          <DialogTitle className="flex items-center gap-2">
+            <span className="truncate">填写参数：{snippet?.title ?? ""}</span>
+            <Badge variant="warning" size="xs" className="tabular-nums">
+              {params.length} 参
+            </Badge>
+          </DialogTitle>
           <DialogDescription>
             填写 SQL 占位符后填入编辑器或直接执行；写操作仍受只读与确认护栏保护。
           </DialogDescription>
@@ -168,43 +218,98 @@ export function SnippetParamDialog({
             e.preventDefault();
             void submit("run");
           }}
-          className="flex flex-col gap-3"
+          className="flex min-h-0 flex-1 flex-col gap-3"
         >
-          <div className="flex max-h-60 flex-col gap-2 overflow-y-auto pr-1">
-            {params.map((name, idx) => (
-              <label key={name} className="flex flex-col gap-1 text-xs">
-                <span className="font-mono font-medium text-neutral-700 dark:text-neutral-300">
-                  :{name}
-                </span>
-                <input
-                  type="text"
-                  autoFocus={idx === 0}
-                  value={values[name] ?? ""}
-                  onChange={(e) =>
-                    setValues((prev) => ({ ...prev, [name]: e.target.value }))
-                  }
-                  placeholder={`输入 ${name} 的 SQL 值（字符串请带引号如 'abc'）`}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="rounded border border-neutral-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-neutral-700 dark:bg-neutral-900"
-                />
-              </label>
-            ))}
-          </div>
+          <DialogBody className="flex flex-col gap-3">
+            {/* 常驻语法微提示 */}
+            <div className="flex items-start gap-2 rounded-lg border border-info/25 bg-info-subtle px-2.5 py-2 text-[11px] text-info-foreground">
+              <InfoIcon className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
+              <span>
+                原样代入 SQL 文本，字符串请自带单引号（如{" "}
+                <code className="rounded bg-background/70 px-1 font-mono">&apos;abc&apos;</code>
+                ），数字或标识符直接填写。
+              </span>
+            </div>
 
-          <div className="rounded border border-neutral-200 bg-neutral-50 p-2 dark:border-neutral-800 dark:bg-neutral-900">
-            <p className="mb-1 text-[10px] font-medium text-neutral-400">
-              代入预览
-            </p>
-            <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-neutral-700 dark:text-neutral-300">
-              {previewSql}
-            </pre>
-          </div>
+            <div className="flex max-h-56 flex-col gap-2.5 overflow-y-auto pr-0.5">
+              {params.map((name, idx) => {
+                const value = readParamValue(values, name);
+                return (
+                  <label key={name} className="flex flex-col gap-1 text-xs">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-medium text-foreground">
+                        :{name}
+                      </span>
+                      {!value.trim() && (
+                        <span className="text-[10px] text-muted-foreground">
+                          待填写
+                        </span>
+                      )}
+                    </span>
+                    <Input
+                      type="text"
+                      sizeVariant="sm"
+                      autoFocus={idx === 0}
+                      value={value}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        setValues((prev) => {
+                          const next = Object.assign(
+                            Object.create(null) as Record<string, string>,
+                            prev,
+                          );
+                          next[name] = nextVal;
+                          return next;
+                        });
+                      }}
+                      placeholder={`输入 ${name} 的 SQL 值（字符串请带单引号如 'abc'）`}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="font-mono"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="rounded-xl border border-border bg-muted/45 p-2.5">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  代入预览
+                  {missingCount > 0 && (
+                    <span className="ml-1.5 text-warning-foreground tabular-nums">
+                      （尚有 {missingCount} 项未填）
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPreview()}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  {copied ? (
+                    <>
+                      <CheckIcon className="size-3 text-success" strokeWidth={2} />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <CopyIcon className="size-3" strokeWidth={1.75} />
+                      复制
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border/70 bg-background p-2 font-mono text-xs leading-relaxed text-foreground">
+                {previewSql}
+              </pre>
+            </div>
+          </DialogBody>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="ghost" onClick={onClose}>
               取消
             </Button>
             <Button
@@ -214,7 +319,10 @@ export function SnippetParamDialog({
             >
               填入编辑器
             </Button>
-            <Button type="submit">执行</Button>
+            <Button type="submit">
+              <PlayIcon className="size-3.5" strokeWidth={1.75} />
+              立即执行
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>

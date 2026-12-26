@@ -59,6 +59,29 @@ describe("HistoryPanel", () => {
     expect(onPick).toHaveBeenCalledWith("SELECT * FROM users LIMIT 10");
   });
 
+  it("支持按 SQL / 连接 / 库名纯前端即时过滤", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "history_list") return Promise.resolve(sampleEntries);
+      return Promise.resolve(undefined);
+    });
+    render(<HistoryPanel onPick={() => {}} onClose={() => {}} />);
+
+    await waitFor(() =>
+      expect(screen.getByText(/SELECT \* FROM users/)).toBeInTheDocument(),
+    );
+
+    const searchInput = screen.getByLabelText("搜索 SQL 历史");
+    fireEvent.change(searchInput, { target: { value: "events" } });
+    expect(screen.queryByText(/SELECT \* FROM users/)).not.toBeInTheDocument();
+    expect(screen.getByText(/SELECT count\(\*\) FROM events/)).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: "not_found_sql" } });
+    expect(screen.getByText(/没有匹配「not_found_sql」/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "清空历史搜索" }));
+    expect(screen.getByText(/SELECT \* FROM users/)).toBeInTheDocument();
+  });
+
   it("历史为空与加载失败都有兜底展示", async () => {
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "history_list") return Promise.resolve([]);

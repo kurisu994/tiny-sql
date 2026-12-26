@@ -82,4 +82,29 @@ describe("SqlCodeEditor keymap precedence", () => {
     dispatchModKey(cmContent, "Enter");
     expect(onRun).toHaveBeenCalledTimes(1);
   });
+
+  it("无边框铺满模式正常挂载并保持 Mod-Enter 执行快捷键", () => {
+    const onRun = vi.fn();
+    const { container } = render(
+      <SqlCodeEditor
+        borderless
+        value="SELECT 1"
+        onChange={vi.fn()}
+        onRun={onRun}
+        disabled={false}
+        queryErrorMsg={null}
+        driver="sqlite"
+        namespaces={["main"]}
+        selectedNamespace="main"
+        tables={[]}
+        columnsByTable={{}}
+      />,
+    );
+
+    const cmContent = container.querySelector(".cm-content") as HTMLElement;
+    expect(cmContent).not.toBeNull();
+    cmContent.focus();
+    dispatchModKey(cmContent, "Enter");
+    expect(onRun).toHaveBeenCalledTimes(1);
+  });
 });

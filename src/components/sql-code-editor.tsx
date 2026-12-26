@@ -21,7 +21,7 @@ import { driverLabel } from "@/lib/tauri-api";
 import type { ColumnMeta, DriverKind, TableMeta } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
-interface SqlCodeEditorProps {
+export interface SqlCodeEditorProps {
   value: string;
   onChange: (value: string) => void;
   onRun: () => void;
@@ -36,68 +36,183 @@ interface SqlCodeEditorProps {
   selectedNamespace: string | null;
   tables: TableMeta[];
   columnsByTable: Record<string, ColumnMeta[]>;
+  /** 无外框铺满模式：用于工作台 Edge-to-Edge 排布，避免盒中盒边框嵌套 */
+  borderless?: boolean;
+  className?: string;
 }
 
-const editableCompartment = new Compartment();
-const languageCompartment = new Compartment();
-const lintCompartment = new Compartment();
-
-const editorTheme = EditorView.theme({
+/**
+ * Apple HIG 风格 CodeMirror 6 主题：
+ * - 全部颜色均通过 globals.css `.tiny-sql-editor` 与 `.dark .tiny-sql-editor` 变量驱动；
+ * - 同步美化自动补全浮层、搜索替换面板与 Lint 诊断标记，层级低于全局 Radix 弹窗。
+ */
+const appleEditorTheme = EditorView.theme({
   "&": {
     height: "var(--tiny-sql-editor-height, 240px)",
     border: "1px solid var(--tiny-sql-editor-border)",
-    borderRadius: "6px",
+    borderRadius: "8px",
     backgroundColor: "var(--tiny-sql-editor-bg)",
     color: "var(--tiny-sql-editor-fg)",
     fontSize: "var(--tiny-sql-editor-font-size, 12px)",
+    transition: "border-color 120ms ease",
   },
   "&.cm-focused": {
     borderColor: "var(--tiny-sql-editor-focus)",
     outline: "none",
   },
   ".cm-scroller": {
-    fontFamily:
-      "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-    lineHeight: "1.55",
+    fontFamily: "var(--font-mono)",
+    lineHeight: "1.6",
     overflow: "auto",
   },
   ".cm-content": {
-    padding: "8px 0",
+    padding: "10px 0",
     caretColor: "var(--tiny-sql-editor-caret)",
   },
   ".cm-line": {
-    padding: "0 12px",
+    padding: "0 14px",
   },
   ".cm-gutters": {
     borderRight: "1px solid var(--tiny-sql-editor-gutter-border)",
     backgroundColor: "var(--tiny-sql-editor-gutter-bg)",
     color: "var(--tiny-sql-editor-gutter-fg)",
+    fontVariantNumeric: "tabular-nums",
+    paddingLeft: "4px",
+    paddingRight: "2px",
+    userSelect: "none",
+  },
+  ".cm-lineNumbers .cm-gutterElement": {
+    padding: "0 8px 0 6px",
+    minWidth: "28px",
+    fontSize: "11px",
+  },
+  ".cm-foldGutter .cm-gutterElement": {
+    padding: "0 3px",
+    opacity: "0.6",
   },
   ".cm-activeLine": {
     backgroundColor: "var(--tiny-sql-editor-active-line)",
   },
   ".cm-activeLineGutter": {
     backgroundColor: "var(--tiny-sql-editor-active-line)",
+    color: "var(--tiny-sql-editor-fg)",
+    fontWeight: "500",
+  },
+  ".cm-selectionBackground": {
+    backgroundColor: "var(--tiny-sql-editor-selection)",
+  },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+    backgroundColor: "var(--tiny-sql-editor-selection)",
+  },
+  ".cm-matchingBracket": {
+    backgroundColor: "var(--primary-subtle)",
+    borderRadius: "3px",
+    outline: "1px solid color-mix(in srgb, var(--primary-accent) 35%, transparent)",
   },
   ".cm-tooltip": {
-    border: "1px solid var(--tiny-sql-editor-border)",
-    backgroundColor: "var(--tiny-sql-editor-tooltip-bg)",
-    color: "var(--tiny-sql-editor-fg)",
-    boxShadow: "0 10px 30px rgb(15 23 42 / 0.12)",
+    border: "1px solid var(--border)",
+    borderRadius: "10px",
+    backgroundColor: "var(--popover)",
+    color: "var(--popover-foreground)",
+    boxShadow: "0 12px 32px rgba(0, 0, 0, 0.14)",
+    zIndex: "40",
+    overflow: "hidden",
+  },
+  ".cm-tooltip-autocomplete": {
+    padding: "4px",
+  },
+  ".cm-tooltip-autocomplete > ul": {
+    fontFamily: "var(--font-mono)",
+    fontSize: "12px",
+    maxHeight: "220px",
+  },
+  ".cm-tooltip-autocomplete > ul > li": {
+    padding: "4px 8px",
+    borderRadius: "6px",
+    display: "flex",
+    alignItems: "center",
+    gap: "6px",
   },
   ".cm-tooltip-autocomplete ul li[aria-selected]": {
     backgroundColor: "var(--tiny-sql-editor-selection)",
     color: "var(--tiny-sql-editor-fg)",
   },
+  ".cm-completionDetail": {
+    marginLeft: "auto",
+    fontSize: "11px",
+    fontStyle: "normal",
+    color: "var(--muted-foreground)",
+  },
+  ".cm-completionMatchedText": {
+    textDecoration: "none",
+    fontWeight: "600",
+    color: "var(--primary-accent)",
+  },
+  ".cm-panels": {
+    backgroundColor: "var(--sidebar)",
+    color: "var(--foreground)",
+    borderColor: "var(--border)",
+    zIndex: "30",
+  },
+  ".cm-panel.cm-search": {
+    padding: "6px 10px",
+    fontSize: "12px",
+    fontFamily: "var(--font-sans)",
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: "6px",
+  },
+  ".cm-panel.cm-search input.cm-textfield": {
+    borderRadius: "6px",
+    border: "1px solid var(--input)",
+    backgroundColor: "var(--background)",
+    color: "var(--foreground)",
+    padding: "2px 8px",
+    height: "24px",
+    fontSize: "12px",
+    outline: "none",
+  },
+  ".cm-panel.cm-search input.cm-textfield:focus": {
+    borderColor: "var(--tiny-sql-editor-focus)",
+  },
+  ".cm-panel.cm-search button.cm-button": {
+    borderRadius: "6px",
+    border: "1px solid var(--border)",
+    backgroundImage: "none",
+    backgroundColor: "var(--background)",
+    color: "var(--foreground)",
+    padding: "2px 8px",
+    height: "24px",
+    fontSize: "11px",
+    cursor: "pointer",
+  },
+  ".cm-panel.cm-search button.cm-button:hover": {
+    backgroundColor: "var(--accent)",
+  },
   ".cm-diagnostic-error": {
-    borderLeft: "3px solid rgb(220 38 38)",
+    borderLeft: "3px solid var(--danger)",
+    backgroundColor: "var(--danger-subtle)",
+    padding: "4px 8px",
+    fontSize: "12px",
   },
   ".cm-lintRange-error": {
     backgroundImage:
-      "linear-gradient(45deg, transparent 65%, rgb(220 38 38) 80%, transparent 90%)",
+      "linear-gradient(45deg, transparent 65%, var(--danger) 80%, transparent 90%)",
     backgroundPosition: "left bottom",
     backgroundRepeat: "repeat-x",
     backgroundSize: "6px 3px",
+  },
+});
+
+const borderlessTheme = EditorView.theme({
+  "&": {
+    border: "none",
+    borderRadius: "0",
+  },
+  "&.cm-focused": {
+    borderColor: "transparent",
+    outline: "none",
   },
 });
 
@@ -115,6 +230,8 @@ export function SqlCodeEditor({
   selectedNamespace,
   tables,
   columnsByTable,
+  borderless = false,
+  className,
 }: SqlCodeEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -122,6 +239,12 @@ export function SqlCodeEditor({
   const onRunRef = useRef(onRun);
   const onSelectionRef = useRef(onSelectionChange);
   const onOpenAiAssistRef = useRef(onOpenAiAssist);
+
+  // 每实例独立 Compartment，避免同页存在多个编辑器实例时互相覆盖配置
+  const editableCompartmentRef = useRef(new Compartment());
+  const languageCompartmentRef = useRef(new Compartment());
+  const lintCompartmentRef = useRef(new Compartment());
+  const frameCompartmentRef = useRef(new Compartment());
 
   const completionMetadata = useMemo<SqlCompletionMetadata>(
     () => ({
@@ -151,13 +274,19 @@ export function SqlCodeEditor({
   useEffect(() => {
     if (!containerRef.current || viewRef.current) return;
 
+    const editableCompartment = editableCompartmentRef.current;
+    const languageCompartment = languageCompartmentRef.current;
+    const lintCompartment = lintCompartmentRef.current;
+    const frameCompartment = frameCompartmentRef.current;
+
     const view = new EditorView({
       parent: containerRef.current,
       state: EditorState.create({
         doc: value,
         extensions: [
           basicSetup,
-          editorTheme,
+          appleEditorTheme,
+          frameCompartment.of(borderless ? borderlessTheme : []),
           lintGutter(),
           Prec.high(
             keymap.of([
@@ -199,6 +328,7 @@ export function SqlCodeEditor({
       view.destroy();
       viewRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -215,7 +345,9 @@ export function SqlCodeEditor({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: editableCompartment.reconfigure(editableExtensions(disabled)),
+      effects: editableCompartmentRef.current.reconfigure(
+        editableExtensions(disabled),
+      ),
     });
   }, [disabled]);
 
@@ -223,7 +355,17 @@ export function SqlCodeEditor({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: languageCompartment.reconfigure(
+      effects: frameCompartmentRef.current.reconfigure(
+        borderless ? borderlessTheme : [],
+      ),
+    });
+  }, [borderless]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: languageCompartmentRef.current.reconfigure(
         sqlExtension(completionMetadata),
       ),
     });
@@ -233,7 +375,7 @@ export function SqlCodeEditor({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: lintCompartment.reconfigure(
+      effects: lintCompartmentRef.current.reconfigure(
         sqlLintExtension(queryErrorMsg, driver),
       ),
     });
@@ -242,7 +384,11 @@ export function SqlCodeEditor({
 
   return (
     <div
-      className={cn("tiny-sql-editor", disabled && "tiny-sql-editor-disabled")}
+      className={cn(
+        "tiny-sql-editor",
+        disabled && "tiny-sql-editor-disabled",
+        className,
+      )}
       ref={containerRef}
     />
   );
