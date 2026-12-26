@@ -106,8 +106,14 @@ export interface TabTransaction {
   inTransaction: boolean;
 }
 
-/** 表数据浏览状态（FR-242）：服务端筛选 / 排序 / 分页。 */
+/** 表数据浏览状态（FR-242 / P0-01）：服务端筛选 / 排序 / 分页，强绑定所属连接、库与 Schema。 */
 export interface BrowseState {
+  /** 绑定的目标连接 ID（防止重连切换到其他连接时把旧 tab 草稿提交到错误连接） */
+  connectionId: string;
+  /** 绑定的目标数据库（与侧栏当前 selectedDb 解耦，避免切库后错库查询/写入） */
+  database: string;
+  /** 绑定的目标 Schema（PostgreSQL 非空，MySQL / SQLite 为 null） */
+  schema: string | null;
   table: string;
   filters: TableFilter[];
   order: TableOrder | null;
@@ -140,10 +146,10 @@ export interface PendingEdit {
   values: Record<string, string | null>;
 }
 
-/** tab 是否有未执行的修改（关闭前需要确认）。浏览 tab 编辑模式下有 pendingEdits 即 dirty。 */
+/** tab 是否有未执行的修改（关闭前需要确认）。浏览 tab 只要存在未提交草稿即 dirty（含退出编辑态保留的草稿，P0-06）。 */
 export function isTabDirty(tab: QueryTab): boolean {
   if (tab.browse) {
-    return tab.browse.editMode && tab.browse.pendingEdits.length > 0;
+    return tab.browse.pendingEdits.length > 0;
   }
   return tab.sqlText !== tab.initialSql;
 }
@@ -296,18 +302,25 @@ async function browsePatchAndRefresh(
 }
 
 /**
- * 浏览 tab 数据查询（FR-242）：服务端筛选 / 排序 / 分页。
+ * 浏览 tab 数据查询（FR-242 / P0-01）：始终校验连接状态与 tab 绑定的 connectionId / database / schema。
  * 与 runTabQuery 相同的迟到守卫：只有 tab 当前 query_id 仍匹配时才写回。
- */async function browseTabData(get: Get, set: Set, tabId: string): Promise<void> {
-  const openId = get().openId;
+ */
+async function browseTabData(get: Get, set: Set, tabId: string): Promise<void> {
+  const { openId, status } = get();
   const tab = get().tabs.find((t) => t.id === tabId);
   const browse = tab?.browse;
-  const database = get().selectedDb;
-  if (!openId || !tab || !browse || !database) return;
-  const schema =
-    get().activeConnection?.driver === "postgresql"
-      ? get().selectedSchema
-      : null;
+  const database = browse?.database;
+  if (
+    !openId ||
+    status !== "connected" ||
+    !tab ||
+    !browse ||
+    !database ||
+    browse.connectionId !== openId
+  ) {
+    return;
+  }
+  const schema = browse.schema;
   const queryId = createQueryId();
   set((s) => ({
     tabs: patchTab(s.tabs, tabId, {
@@ -360,19 +373,25 @@ async function browsePatchAndRefresh(
 }
 
 /**
- * 异步探测浏览表主键（FR-250）：PRIMARY KEY 约束存在才标记可编辑。
- * 失败静默（浏览不受影响），不阻塞浏览数据加载。
+ * 异步探测浏览表主键（FR-250 / P0-01）：PRIMARY KEY 约束存在才标记可编辑。
+ * 始终校验连接状态与 tab 绑定的 connectionId / database / schema，失败静默不阻塞数据加载。
  */
 async function resolveBrowseEditable(get: Get, set: Set, tabId: string): Promise<void> {
-  const openId = get().openId;
+  const { openId, status } = get();
   const tab = get().tabs.find((t) => t.id === tabId);
   const browse = tab?.browse;
-  const database = get().selectedDb;
-  if (!openId || !tab || !browse || !database) return;
-  const schema =
-    get().activeConnection?.driver === "postgresql"
-      ? get().selectedSchema
-      : null;
+  const database = browse?.database;
+  if (
+    !openId ||
+    status !== "connected" ||
+    !tab ||
+    !browse ||
+    !database ||
+    browse.connectionId !== openId
+  ) {
+    return;
+  }
+  const schema = browse.schema;
   try {
     const constraints = await dbApi.listConstraints(
       openId,
@@ -383,7 +402,15 @@ async function resolveBrowseEditable(get: Get, set: Set, tabId: string): Promise
     const pk = constraints.find((c) => c.constraintType === "PRIMARY KEY");
     if (!pk || pk.columns.length === 0) return;
     const current = get().tabs.find((t) => t.id === tabId);
-    if (!current?.browse || current.browse.table !== browse.table) return;
+    if (
+      !current?.browse ||
+      current.browse.connectionId !== browse.connectionId ||
+      current.browse.database !== browse.database ||
+      current.browse.schema !== browse.schema ||
+      current.browse.table !== browse.table
+    ) {
+      return;
+    }
     set((s) => ({
       tabs: patchTab(s.tabs, tabId, {
         browse: {
@@ -616,10 +643,17 @@ interface SessionState {
   toggleTableColumns: (table: string) => Promise<void>;
   refreshMetadata: () => Promise<void>;
   createDatabase: (id: string, input: CreateDatabaseInput) => Promise<void>;
-  /** 双击表：新开 tab 执行前 1000 行预览 */
-  selectTable: (table: string) => Promise<void>;
-  /** 外键跳转：打开目标表浏览并带等值筛选（FR-273） */
-  openFilteredBrowse: (table: string, filters: TableFilter[]) => Promise<void>;
+  /** 双击表：新开或复用同库同 Schema 同表的浏览 tab（P0-01） */
+  selectTable: (
+    table: string,
+    target?: { database?: string; schema?: string | null },
+  ) => Promise<void>;
+  /** 外键跳转：打开目标表浏览并带等值筛选（FR-273 / P0-01） */
+  openFilteredBrowse: (
+    table: string,
+    filters: TableFilter[],
+    target?: { database?: string; schema?: string | null },
+  ) => Promise<void>;
   /** 新建查询 tab 并激活 */
   newTab: (sql?: string) => void;
   /** 关闭 tab；正在执行的查询会先取消。dirty 确认由 UI 层完成 */
@@ -1381,14 +1415,25 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  selectTable: async (table) => {
+  selectTable: async (table, target) => {
     const { openId, selectedDb, selectedSchema, activeConnection } = get();
-    if (!openId || !selectedDb) return;
+    const database = target?.database ?? selectedDb;
+    if (!openId || !database) return;
     const driver = activeConnection?.driver ?? "mysql";
-    const namespace = driver === "postgresql" ? selectedSchema : selectedDb;
-    if (!namespace) return;
-    // 已存在同一张表的浏览 tab 时直接激活，避免双击/反复点击产生重复 tab
-    const existing = get().tabs.find((t) => t.browse?.table === table);
+    const schema =
+      driver === "postgresql"
+        ? (target?.schema !== undefined ? target.schema : selectedSchema)
+        : null;
+    if (driver === "postgresql" && !schema) return;
+    // P0-01：按 (connectionId, database, schema, table) 完整目标去重，跨连接/跨库/跨 Schema 同名表互不串用
+    const existing = get().tabs.find(
+      (t) =>
+        t.browse !== null &&
+        t.browse.connectionId === openId &&
+        t.browse.database === database &&
+        t.browse.schema === schema &&
+        t.browse.table === table,
+    );
     if (existing) {
       set({ activeTabId: existing.id });
       return;
@@ -1397,6 +1442,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const tab = createTab(table, "");
     tab.selectedTable = table;
     tab.browse = {
+      connectionId: openId,
+      database,
+      schema,
       table,
       filters: [],
       order: null,
@@ -1419,14 +1467,22 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     void resolveBrowseEditable(get, set, tab.id);
   },
 
-  openFilteredBrowse: async (table, filters) => {
+  openFilteredBrowse: async (table, filters, target) => {
     const { openId, selectedDb, selectedSchema, activeConnection } = get();
-    if (!openId || !selectedDb) return;
+    const database = target?.database ?? selectedDb;
+    if (!openId || !database) return;
     const driver = activeConnection?.driver ?? "mysql";
-    if (driver === "postgresql" && !selectedSchema) return;
+    const schema =
+      driver === "postgresql"
+        ? (target?.schema !== undefined ? target.schema : selectedSchema)
+        : null;
+    if (driver === "postgresql" && !schema) return;
     const tab = createTab(table, "");
     tab.selectedTable = table;
     tab.browse = {
+      connectionId: openId,
+      database,
+      schema,
       table,
       filters,
       order: null,
@@ -1752,16 +1808,24 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   browseCommitEdits: async (tabId) => {
-    const openId = get().openId;
+    const { openId, status } = get();
     const tab = get().tabs.find((t) => t.id === tabId);
     const browse = tab?.browse;
-    const database = get().selectedDb;
-    if (!openId || !tab || !browse || !browse.editMode || !database) return false;
+    // P0-01：提交编辑必须严格校验已连接态及 tab 绑定的 connectionId / database / schema
+    const database = browse?.database;
+    if (
+      !openId ||
+      status !== "connected" ||
+      !tab ||
+      !browse ||
+      !browse.editMode ||
+      !database ||
+      browse.connectionId !== openId
+    ) {
+      return false;
+    }
     if (browse.pendingEdits.length === 0 || browse.submitting) return false;
-    const schema =
-      get().activeConnection?.driver === "postgresql"
-        ? get().selectedSchema
-        : null;
+    const schema = browse.schema;
     const edits = buildTableEdits(browse.pendingEdits, browse.pkColumns);
     set((s) => ({
       tabs: patchTab(s.tabs, tabId, {

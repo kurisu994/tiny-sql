@@ -384,7 +384,7 @@ describe("session-store", () => {
   });
 
   it("浏览 tab 筛选 / 排序 / 翻页都重置页码并重新查询（FR-242）", async () => {
-    useSessionStore.setState({ openId: "c1", selectedDb: "app" });
+    useSessionStore.setState({ openId: "c1", status: "connected", selectedDb: "app" });
     routeInvoke({
       db_browse_table: {
         rowSet: { columns: ["id"], rows: [["1"]], truncated: false },
@@ -471,7 +471,7 @@ describe("session-store", () => {
   });
 
   it("selectTable 新开浏览 tab 并走服务端浏览查询（FR-242）", async () => {
-    useSessionStore.setState({ openId: "c1", selectedDb: "app" });
+    useSessionStore.setState({ openId: "c1", status: "connected", selectedDb: "app" });
     routeInvoke({
       db_browse_table: {
         rowSet: { columns: ["id"], rows: [["1"]], truncated: false },
@@ -502,7 +502,7 @@ describe("session-store", () => {
   });
 
   it("selectTable 重复点击同一表复用已有浏览 tab，不产生重复 tab", async () => {
-    useSessionStore.setState({ openId: "c1", selectedDb: "app" });
+    useSessionStore.setState({ openId: "c1", status: "connected", selectedDb: "app" });
     routeInvoke({
       db_browse_table: {
         rowSet: { columns: ["id"], rows: [["1"]], truncated: false },
@@ -975,6 +975,7 @@ describe("session-store", () => {
   it("PostgreSQL 按 database → schema → table 加载并使用双引号查询", async () => {
     useSessionStore.setState({
       openId: "c1",
+      status: "connected",
       activeConnection: sampleConnection("postgresql"),
     });
     routeInvoke({
@@ -1654,7 +1655,7 @@ describe("session-store", () => {
 describe("browse 编辑模式（FR-250）", () => {
   /** 初始化一个已加载数据的浏览 tab（带主键 users 表） */
   async function setupBrowseTab() {
-    useSessionStore.setState({ openId: "c1", selectedDb: "app" });
+    useSessionStore.setState({ openId: "c1", status: "connected", selectedDb: "app" });
     routeInvoke({
       db_browse_table: {
         rowSet: {
@@ -1819,5 +1820,242 @@ describe("browse 编辑模式（FR-250）", () => {
     expect(activeTab().browse!.pendingEdits).toHaveLength(2);
     useSessionStore.getState().browseDiscardEdits(tabId);
     expect(activeTab().browse!.pendingEdits).toHaveLength(0);
+  });
+
+  it("退出编辑态后保留未提交草稿时 isTabDirty 仍为 true（P0-06）", async () => {
+    const tabId = await setupBrowseTab();
+    useSessionStore.getState().browseSetEditMode(tabId, true);
+    useSessionStore.getState().browseApplyCellEdit(tabId, '"1"', "name", "draft");
+    useSessionStore.getState().browseSetEditMode(tabId, false);
+    expect(activeTab().browse!.editMode).toBe(false);
+    expect(isTabDirty(activeTab())).toBe(true);
+  });
+});
+
+describe("browse 跨库 / 跨 Schema 目标隔离（P0-01）", () => {
+  it("MySQL 切换侧栏 selectedDb 后，同名表独立建 Tab 且旧 Tab 刷新/提交均绑定原库", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      status: "connected",
+      activeConnection: sampleConnection("mysql"),
+      selectedDb: "db_a",
+    });
+    routeInvoke({
+      db_browse_table: {
+        rowSet: {
+          columns: ["id", "name"],
+          rows: [["1", "alice"]],
+          truncated: false,
+        },
+        total: 1,
+        hasNextPage: false,
+      },
+      db_list_constraints: [
+        { name: "PRIMARY", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+      ],
+      db_apply_table_edits: { applied: 1 },
+    });
+
+    await useSessionStore.getState().selectTable("users");
+    await new Promise((done) => setTimeout(done, 0));
+    const tabAId = activeTab().id;
+    expect(activeTab().browse?.database).toBe("db_a");
+    expect(activeTab().browse?.schema).toBeNull();
+
+    // 侧栏切到 db_b 并打开同名表 users：必须新建独立 Tab 而非复用到 db_a
+    useSessionStore.setState({ selectedDb: "db_b" });
+    await useSessionStore.getState().selectTable("users");
+    await new Promise((done) => setTimeout(done, 0));
+    const tabBId = activeTab().id;
+    expect(tabBId).not.toBe(tabAId);
+    expect(activeTab().browse?.database).toBe("db_b");
+
+    // 再次点击 db_b.users 仍正确复用 tabB
+    await useSessionStore.getState().selectTable("users");
+    expect(useSessionStore.getState().tabs.filter((t) => t.browse?.table === "users")).toHaveLength(2);
+    expect(activeTab().id).toBe(tabBId);
+
+    // 侧栏仍停留在 db_b，回到 tabA 刷新与提交编辑：后端入参必须指向 db_a
+    useSessionStore.getState().setActiveTab(tabAId);
+    mockInvoke.mockClear();
+    await useSessionStore.getState().browseRefresh(tabAId);
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_browse_table",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          database: "db_a",
+          schema: null,
+          table: "users",
+        }),
+      }),
+    );
+
+    useSessionStore.getState().browseSetEditMode(tabAId, true);
+    useSessionStore.getState().browseApplyCellEdit(tabAId, '"1"', "name", "alice-v2");
+    useSessionStore.getState().browseAddRow(tabAId);
+    const insertedKey = activeTab().browse!.pendingEdits.find((e) => e.kind === "insert")!.rowKey;
+    useSessionStore.getState().browseApplyCellEdit(tabAId, insertedKey, "id", "2");
+    useSessionStore.getState().browseApplyCellEdit(tabAId, insertedKey, "name", "bob");
+
+    mockInvoke.mockClear();
+    const ok = await useSessionStore.getState().browseCommitEdits(tabAId);
+    expect(ok).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_apply_table_edits",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          database: "db_a",
+          schema: null,
+          table: "users",
+        }),
+      }),
+    );
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_browse_table",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          database: "db_a",
+          schema: null,
+          table: "users",
+        }),
+      }),
+    );
+  });
+
+  it("PostgreSQL 切换 selectedSchema 后，同名表隔离且刷新/提交始终绑定原 Schema", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      status: "connected",
+      activeConnection: sampleConnection("postgresql"),
+      selectedDb: "finance",
+      selectedSchema: "public",
+    });
+    routeInvoke({
+      db_browse_table: {
+        rowSet: {
+          columns: ["id", "amount"],
+          rows: [["1", "100"]],
+          truncated: false,
+        },
+        total: 1,
+        hasNextPage: false,
+      },
+      db_list_constraints: [
+        { name: "orders_pkey", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+      ],
+      db_apply_table_edits: { applied: 1 },
+    });
+
+    await useSessionStore.getState().selectTable("orders");
+    await new Promise((done) => setTimeout(done, 0));
+    const publicTabId = activeTab().id;
+    expect(activeTab().browse?.database).toBe("finance");
+    expect(activeTab().browse?.schema).toBe("public");
+
+    // 侧栏切到 archive Schema 并打开同名 orders
+    useSessionStore.setState({ selectedSchema: "archive" });
+    await useSessionStore.getState().selectTable("orders");
+    await new Promise((done) => setTimeout(done, 0));
+    const archiveTabId = activeTab().id;
+    expect(archiveTabId).not.toBe(publicTabId);
+    expect(activeTab().browse?.schema).toBe("archive");
+
+    // 在侧栏仍为 archive 时，切回 publicTab 做删除并提交：必须命中 finance.public.orders
+    useSessionStore.getState().setActiveTab(publicTabId);
+    useSessionStore.getState().browseSetEditMode(publicTabId, true);
+    useSessionStore.getState().browseToggleDelete(publicTabId, '"1"');
+    mockInvoke.mockClear();
+
+    const committed = await useSessionStore.getState().browseCommitEdits(publicTabId);
+    expect(committed).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_apply_table_edits",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          database: "finance",
+          schema: "public",
+          table: "orders",
+          edits: [{ kind: "delete", pk: [{ column: "id", value: "1" }] }],
+        }),
+      }),
+    );
+  });
+
+  it("重连中或重连到其他连接时，旧连接浏览 Tab 禁止刷新与提交草稿（P0-01 连接隔离）", async () => {
+    const conn1 = sampleConnection("mysql");
+    const conn2 = { ...sampleConnection("mysql"), id: "c2", name: "other-prod" };
+    useSessionStore.setState({
+      openId: "c1",
+      runtimeSessionId: "session-1",
+      status: "connected",
+      activeConnection: conn1,
+      selectedDb: "db_a",
+    });
+    routeInvoke({
+      db_browse_table: {
+        rowSet: { columns: ["id", "name"], rows: [["1", "alice"]], truncated: false },
+        total: 1,
+        hasNextPage: false,
+      },
+      db_list_constraints: [
+        { name: "PRIMARY", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+      ],
+      db_apply_table_edits: { applied: 1 },
+    });
+
+    await useSessionStore.getState().selectTable("users");
+    await new Promise((done) => setTimeout(done, 0));
+    const tabId = activeTab().id;
+    expect(activeTab().browse?.connectionId).toBe("c1");
+
+    useSessionStore.getState().browseSetEditMode(tabId, true);
+    useSessionStore.getState().browseApplyCellEdit(tabId, '"1"', "name", "changed");
+
+    // 1. 重连同连接处于 connecting 态：禁止刷新与提交
+    mockInvoke.mockClear();
+    const reconnectDeferred = deferred<string>();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "connection_reconnect") return reconnectDeferred.promise;
+      if (cmd === "db_list_databases") return Promise.resolve([{ name: "db_a", isCurrent: true }]);
+      if (cmd === "db_server_version") return Promise.resolve("8.0.36");
+      return Promise.resolve(undefined);
+    });
+    const reconnectingSame = useSessionStore.getState().reconnect(conn1);
+    expect(useSessionStore.getState().status).toBe("connecting");
+    expect(await useSessionStore.getState().browseCommitEdits(tabId)).toBe(false);
+    await useSessionStore.getState().browseRefresh(tabId);
+    expect(mockInvoke).not.toHaveBeenCalledWith("db_apply_table_edits", expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith("db_browse_table", expect.anything());
+
+    reconnectDeferred.resolve("session-1b");
+    await reconnectingSame;
+    expect(useSessionStore.getState().status).toBe("connected");
+
+    // 2. 重连到另一条连接 c2 后（tabs 被保留）：绝不能把 c1 的草稿提交或刷新到 c2
+    mockInvoke.mockClear();
+    routeInvoke({
+      connection_reconnect: "session-2",
+      db_list_databases: [{ name: "db_a", isCurrent: true }],
+      db_server_version: "8.0.36",
+      db_apply_table_edits: { applied: 1 },
+      db_browse_table: {
+        rowSet: { columns: ["id", "name"], rows: [["1", "wrong"]], truncated: false },
+        total: 1,
+        hasNextPage: false,
+      },
+    });
+    await useSessionStore.getState().reconnect(conn2);
+    expect(useSessionStore.getState().openId).toBe("c2");
+    expect(useSessionStore.getState().status).toBe("connected");
+
+    mockInvoke.mockClear();
+    expect(await useSessionStore.getState().browseCommitEdits(tabId)).toBe(false);
+    await useSessionStore.getState().browseRefresh(tabId);
+    expect(mockInvoke).not.toHaveBeenCalledWith("db_apply_table_edits", expect.anything());
+    expect(mockInvoke).not.toHaveBeenCalledWith("db_browse_table", expect.anything());
   });
 });

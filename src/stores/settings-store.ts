@@ -22,7 +22,47 @@ export const EDITOR_FONT_SIZE_CHOICES = [11, 12, 13, 14, 16] as const;
 /** SQL 编辑器高度拖拽范围（px） */
 export const EDITOR_HEIGHT_MIN = 120;
 export const EDITOR_HEIGHT_MAX = 560;
+/** 左侧连接侧栏宽度拖拽范围（px） */
+export const SIDEBAR_WIDTH_MIN = 180;
+export const SIDEBAR_WIDTH_MAX = 420;
+const DEFAULT_SIDEBAR_WIDTH = 240;
+
 export type { ThemePreference };
+
+/** 界面生产力密度模式（compact 默认 24px 高密度 / standard 28px 舒适留白） */
+export const DENSITY_CHOICES = ["compact", "standard"] as const;
+export type DensityMode = (typeof DENSITY_CHOICES)[number];
+export const DENSITY_LABELS: Record<DensityMode, string> = {
+  compact: "紧凑",
+  standard: "标准",
+};
+
+export function isDensityMode(value: unknown): value is DensityMode {
+  return value === "compact" || value === "standard";
+}
+
+/** SSH 拓扑可观测栏默认展示策略 */
+export const TOPOLOGY_MODE_CHOICES = ["auto", "expanded", "compact"] as const;
+export type TopologyMode = (typeof TOPOLOGY_MODE_CHOICES)[number];
+export const TOPOLOGY_MODE_LABELS: Record<TopologyMode, string> = {
+  auto: "自动紧凑",
+  expanded: "始终展开",
+  compact: "手动紧凑",
+};
+
+export function isTopologyMode(value: unknown): value is TopologyMode {
+  return value === "auto" || value === "expanded" || value === "compact";
+}
+
+/** 设置中心分页标识（用于跨模块安全跳转，如 MITM 告警直达信任主机） */
+export type SettingsTabId =
+  | "general"
+  | "editor"
+  | "security"
+  | "trusted-hosts"
+  | "ai"
+  | "about";
+
 /** 代理地址最大长度，防止误粘贴超长内容塞满 localStorage */
 const PROXY_MAX_LENGTH = 512;
 /** AI 接口地址与模型名最大长度，仅存非敏感偏好 */
@@ -87,6 +127,14 @@ export interface Settings {
   editorHeight: number;
   /** 界面外观：跟随系统 / 浅色 / 深色 */
   theme: ThemePreference;
+  /** 界面密度：紧凑（24px） / 标准（28px），同步到 <html data-density> */
+  density: DensityMode;
+  /** SSH 拓扑条展示模式：自动紧凑 / 始终展开 / 手动紧凑 */
+  topologyMode: TopologyMode;
+  /** 左侧连接侧栏是否收起 */
+  sidebarCollapsed: boolean;
+  /** 左侧连接侧栏宽度（px） */
+  sidebarWidth: number;
   /** BYOK AI 副驾驶总开关（默认关闭；FR-265） */
   aiEnabled: boolean;
   /** BYOK AI 服务商（openai_compatible / ollama） */
@@ -103,6 +151,12 @@ export function clampEditorHeight(value: number): number {
   return Math.min(EDITOR_HEIGHT_MAX, Math.max(EDITOR_HEIGHT_MIN, Math.round(value)));
 }
 
+/** 把侧栏宽度限制在可拖范围内；非法值回落默认宽度 */
+export function clampSidebarWidth(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SIDEBAR_WIDTH;
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(value)));
+}
+
 const DEFAULT_EDITOR_HEIGHT = 240;
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -113,6 +167,10 @@ export const DEFAULT_SETTINGS: Settings = {
   editorFontSize: 12,
   editorHeight: DEFAULT_EDITOR_HEIGHT,
   theme: "system",
+  density: "compact",
+  topologyMode: "auto",
+  sidebarCollapsed: false,
+  sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
   aiEnabled: false,
   aiProvider: "openai_compatible",
   aiBaseUrl: "",
@@ -160,6 +218,21 @@ function sanitize(raw: unknown): Settings {
         : DEFAULT_SETTINGS.editorHeight,
     ),
     theme: isThemePreference(value.theme) ? value.theme : DEFAULT_SETTINGS.theme,
+    density: isDensityMode(value.density)
+      ? value.density
+      : DEFAULT_SETTINGS.density,
+    topologyMode: isTopologyMode(value.topologyMode)
+      ? value.topologyMode
+      : DEFAULT_SETTINGS.topologyMode,
+    sidebarCollapsed:
+      typeof value.sidebarCollapsed === "boolean"
+        ? value.sidebarCollapsed
+        : DEFAULT_SETTINGS.sidebarCollapsed,
+    sidebarWidth: clampSidebarWidth(
+      typeof value.sidebarWidth === "number"
+        ? value.sidebarWidth
+        : DEFAULT_SETTINGS.sidebarWidth,
+    ),
     aiEnabled:
       typeof value.aiEnabled === "boolean"
         ? value.aiEnabled
@@ -200,6 +273,10 @@ function snapshot(state: Settings): Settings {
     editorFontSize: state.editorFontSize,
     editorHeight: state.editorHeight,
     theme: state.theme,
+    density: state.density,
+    topologyMode: state.topologyMode,
+    sidebarCollapsed: state.sidebarCollapsed,
+    sidebarWidth: state.sidebarWidth,
     aiEnabled: state.aiEnabled,
     aiProvider: state.aiProvider,
     aiBaseUrl: state.aiBaseUrl,
@@ -234,8 +311,21 @@ export function applyEditorHeight(height: number) {
   );
 }
 
+/** 把界面密度同步到 <html data-density>，由 globals.css 切换行高与控件尺寸。 */
+export function applyDensity(density: DensityMode) {
+  const root = globalThis.document?.documentElement;
+  if (!root) return;
+  root.dataset.density = density;
+}
+
 interface SettingsState extends Settings {
-  /** 从 localStorage 载入并同步副作用（CSS 变量与外观 class），应用启动时调用一次 */
+  /** 非持久化瞬态桥接：由任意子模块请求打开设置弹窗并切至指定 Tab */
+  requestedSettingsTab: SettingsTabId | null;
+  /** 请求打开设置并切换到指定分页（不落盘） */
+  openSettingsTo: (tab: SettingsTabId) => void;
+  /** 设置弹窗消费完跳转请求后清理瞬态 */
+  clearSettingsRequest: () => void;
+  /** 从 localStorage 载入并同步副作用（CSS 变量、外观 class 与 data-density），应用启动时调用一次 */
   hydrate: () => void;
   /** 更新部分字段并立即持久化 */
   update: (patch: Partial<Settings>) => void;
@@ -245,6 +335,11 @@ interface SettingsState extends Settings {
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   ...DEFAULT_SETTINGS,
+  requestedSettingsTab: null,
+
+  openSettingsTo: (tab) => set({ requestedSettingsTab: tab }),
+
+  clearSettingsRequest: () => set({ requestedSettingsTab: null }),
 
   hydrate: () => {
     const loaded = loadSettings();
@@ -252,15 +347,24 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     applyEditorFontSize(loaded.editorFontSize);
     applyEditorHeight(loaded.editorHeight);
     applyAppearance(loaded.theme);
+    applyDensity(loaded.density);
   },
 
   update: (patch) => {
-    set(patch);
+    const normalized: Partial<Settings> = { ...patch };
+    if (normalized.editorHeight !== undefined) {
+      normalized.editorHeight = clampEditorHeight(normalized.editorHeight);
+    }
+    if (normalized.sidebarWidth !== undefined) {
+      normalized.sidebarWidth = clampSidebarWidth(normalized.sidebarWidth);
+    }
+    set(normalized);
     const next = snapshot(get());
     persist(next);
     if (patch.editorFontSize !== undefined) applyEditorFontSize(next.editorFontSize);
     if (patch.editorHeight !== undefined) applyEditorHeight(next.editorHeight);
     if (patch.theme !== undefined) applyAppearance(next.theme);
+    if (patch.density !== undefined) applyDensity(next.density);
   },
 
   reset: () => {
@@ -269,5 +373,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     applyEditorFontSize(DEFAULT_SETTINGS.editorFontSize);
     applyEditorHeight(DEFAULT_SETTINGS.editorHeight);
     applyAppearance(DEFAULT_SETTINGS.theme);
+    applyDensity(DEFAULT_SETTINGS.density);
   },
 }));

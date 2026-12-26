@@ -1,9 +1,12 @@
-"use client"
+"use client";
 
-import * as React from "react"
-import { Tabs as TabsPrimitive } from "radix-ui"
+import * as React from "react";
+import { Tabs as TabsPrimitive } from "radix-ui";
 
-import { cn } from "@/lib/utils"
+import { cn } from "@/lib/utils";
+
+/** 标签栏视觉形态：Apple Segmented Control（默认）或底线式 Underline。 */
+export type TabsVariant = "segmented" | "underline";
 
 function Tabs({
   className,
@@ -12,28 +15,38 @@ function Tabs({
   return (
     <TabsPrimitive.Root
       data-slot="tabs"
-      className={cn("flex flex-col gap-4", className)}
+      className={cn("flex flex-col gap-3", className)}
       {...props}
     />
-  )
+  );
 }
 
+/** 标签容器：默认 Apple Segmented Control，可切 variant="underline"。 */
 function TabsList({
   className,
+  variant = "segmented",
   ...props
-}: React.ComponentProps<typeof TabsPrimitive.List>) {
+}: React.ComponentProps<typeof TabsPrimitive.List> & {
+  variant?: TabsVariant;
+}) {
   return (
     <TabsPrimitive.List
       data-slot="tabs-list"
+      data-variant={variant}
       className={cn(
-        "inline-flex h-8 w-fit items-center rounded-lg bg-muted p-0.5 text-muted-foreground",
-        className
+        "group/tabs-list inline-flex w-fit items-center text-muted-foreground",
+        variant === "segmented" &&
+          "h-8 rounded-lg bg-muted/90 p-0.5 ring-1 ring-border/70",
+        variant === "underline" &&
+          "h-9 gap-1 rounded-none border-b border-border bg-transparent p-0",
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
+/** 标签触发器：自动跟随父级 TabsList 的 segmented / underline 形态。 */
 function TabsTrigger({
   className,
   ...props
@@ -42,12 +55,14 @@ function TabsTrigger({
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
       className={cn(
-        "inline-flex h-7 min-w-16 items-center justify-center rounded-md px-3 text-sm font-medium whitespace-nowrap transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-xs",
-        className
+        "relative inline-flex items-center justify-center gap-1.5 text-[13px] font-medium whitespace-nowrap transition-all outline-none select-none focus-visible:ring-[3px] focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "group-data-[variant=segmented]/tabs-list:h-7 group-data-[variant=segmented]/tabs-list:min-w-14 group-data-[variant=segmented]/tabs-list:rounded-md group-data-[variant=segmented]/tabs-list:px-2.5 group-data-[variant=segmented]/tabs-list:data-[state=active]:bg-background group-data-[variant=segmented]/tabs-list:data-[state=active]:text-foreground group-data-[variant=segmented]/tabs-list:data-[state=active]:shadow-xs group-data-[variant=segmented]/tabs-list:dark:data-[state=active]:bg-card",
+        "group-data-[variant=underline]/tabs-list:h-9 group-data-[variant=underline]/tabs-list:rounded-none group-data-[variant=underline]/tabs-list:px-3 group-data-[variant=underline]/tabs-list:text-muted-foreground group-data-[variant=underline]/tabs-list:hover:text-foreground group-data-[variant=underline]/tabs-list:data-[state=active]:text-foreground group-data-[variant=underline]/tabs-list:after:absolute group-data-[variant=underline]/tabs-list:after:right-1.5 group-data-[variant=underline]/tabs-list:after:-bottom-px group-data-[variant=underline]/tabs-list:after:left-1.5 group-data-[variant=underline]/tabs-list:after:h-0.5 group-data-[variant=underline]/tabs-list:after:rounded-full group-data-[variant=underline]/tabs-list:after:bg-transparent group-data-[variant=underline]/tabs-list:data-[state=active]:after:bg-primary",
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function TabsContent({
@@ -60,7 +75,7 @@ function TabsContent({
       className={cn("outline-none", className)}
       {...props}
     />
-  )
+  );
 }
 
-export { Tabs, TabsContent, TabsList, TabsTrigger }
+export { Tabs, TabsContent, TabsList, TabsTrigger };

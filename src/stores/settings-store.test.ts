@@ -3,12 +3,15 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { resetAppearanceForTests } from "@/lib/appearance";
 import {
   clampEditorHeight,
+  clampSidebarWidth,
   DEFAULT_SETTINGS,
   EDITOR_HEIGHT_MAX,
   EDITOR_HEIGHT_MIN,
   effectiveProxy,
   isValidProxyUrl,
   loadSettings,
+  SIDEBAR_WIDTH_MAX,
+  SIDEBAR_WIDTH_MIN,
   useSettingsStore,
 } from "@/stores/settings-store";
 
@@ -32,9 +35,10 @@ function mockMatchMedia(matches: boolean) {
 
 beforeEach(() => {
   localStorage.clear();
-  useSettingsStore.setState({ ...DEFAULT_SETTINGS });
+  useSettingsStore.setState({ ...DEFAULT_SETTINGS, requestedSettingsTab: null });
   document.documentElement.style.removeProperty("--tiny-sql-editor-font-size");
   document.documentElement.style.removeProperty("--tiny-sql-editor-height");
+  delete document.documentElement.dataset.density;
   resetAppearanceForTests();
   mockMatchMedia(false);
 });
@@ -181,5 +185,63 @@ describe("settings-store", () => {
         "--tiny-sql-editor-font-size",
       ),
     ).toBe("12px");
+    expect(document.documentElement.dataset.density).toBe("compact");
+  });
+
+  it("density 默认 compact 并同步 <html data-density>，非法值回落默认", () => {
+    expect(loadSettings().density).toBe("compact");
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...DEFAULT_SETTINGS, density: "ultra" }),
+    );
+    expect(loadSettings().density).toBe("compact");
+
+    useSettingsStore.getState().hydrate();
+    expect(document.documentElement.dataset.density).toBe("compact");
+
+    useSettingsStore.getState().update({ density: "standard" });
+    expect(document.documentElement.dataset.density).toBe("standard");
+    expect(loadSettings().density).toBe("standard");
+  });
+
+  it("topologyMode / sidebarCollapsed / sidebarWidth 持久化与越界保护", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        ...DEFAULT_SETTINGS,
+        topologyMode: "invalid",
+        sidebarCollapsed: true,
+        sidebarWidth: 9999,
+      }),
+    );
+
+    const loaded = loadSettings();
+    expect(loaded.topologyMode).toBe("auto");
+    expect(loaded.sidebarCollapsed).toBe(true);
+    expect(loaded.sidebarWidth).toBe(SIDEBAR_WIDTH_MAX);
+    expect(clampSidebarWidth(10)).toBe(SIDEBAR_WIDTH_MIN);
+    expect(clampSidebarWidth(Number.NaN)).toBe(DEFAULT_SETTINGS.sidebarWidth);
+
+    useSettingsStore.getState().update({
+      topologyMode: "expanded",
+      sidebarCollapsed: false,
+      sidebarWidth: 280,
+    });
+    expect(loadSettings()).toMatchObject({
+      topologyMode: "expanded",
+      sidebarCollapsed: false,
+      sidebarWidth: 280,
+    });
+  });
+
+  it("requestedSettingsTab 为瞬态桥接：openSettingsTo / clearSettingsRequest 不写入 localStorage", () => {
+    expect(useSettingsStore.getState().requestedSettingsTab).toBeNull();
+
+    useSettingsStore.getState().openSettingsTo("trusted-hosts");
+    expect(useSettingsStore.getState().requestedSettingsTab).toBe("trusted-hosts");
+    expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+
+    useSettingsStore.getState().clearSettingsRequest();
+    expect(useSettingsStore.getState().requestedSettingsTab).toBeNull();
   });
 });

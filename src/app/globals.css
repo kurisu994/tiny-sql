@@ -2,65 +2,171 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
-/* 暗色由 <html class="dark"> 控制（跟随系统 / 浅色 / 深色），不再只听系统媒体查询。 */
+/* 暗色仅由 <html class="dark"> 控制（跟随系统 / 浅色 / 深色），严禁使用 prefers-color-scheme 媒体查询。 */
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   color-scheme: light;
-  --font-sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei",
-    sans-serif;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
+
+  /* Apple macOS 原生系统排版与等宽字体栈 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Monaco,
+    Consolas, monospace;
+
+  /* Apple HIG 浅色材质层级 */
+  --sidebar: #F5F5F7;
+  --sidebar-foreground: #1D1D1F;
+  --sidebar-primary: #0064D1;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-accent: rgba(0, 0, 0, 0.055);
+  --sidebar-accent-foreground: #1D1D1F;
+  --sidebar-border: rgba(0, 0, 0, 0.08);
+  --sidebar-ring: rgba(0, 122, 255, 0.45);
+
+  --background: #FFFFFF;
+  --foreground: #1D1D1F;
+  --card: #FFFFFF;
+  --card-foreground: #1D1D1F;
+  --popover: rgba(255, 255, 255, 0.92);
+  --popover-foreground: #1D1D1F;
+
+  /* 仅用于短时浮层的克制毛玻璃材质 Token */
+  --surface-frosted: rgba(255, 255, 255, 0.84);
+  --surface-frosted-strong: rgba(255, 255, 255, 0.94);
+
+  /* 主强调色：WCAG AA 5.61:1（白字在 #0064D1 上满足 >= 4.5:1） */
+  --primary: #0064D1;
+  --primary-foreground: #FFFFFF;
+  --primary-accent: #007AFF;
+  --primary-subtle: rgba(0, 122, 255, 0.11);
+
+  --secondary: #F2F2F7;
+  --secondary-foreground: #1D1D1F;
+  --muted: #F2F2F7;
+  --muted-foreground: #6E6E73;
+  --accent: #ECECF0;
+  --accent-foreground: #1D1D1F;
+
+  /* 语义状态色（浅色高对比） */
+  --destructive: #D70015;
+  --destructive-foreground: #FFFFFF;
+  --success: #248A3D;
+  --success-subtle: rgba(36, 138, 61, 0.12);
+  --success-foreground: #1B6E30;
+  --warning: #B25000;
+  --warning-subtle: rgba(178, 80, 0, 0.12);
+  --warning-foreground: #8F4000;
+  --danger: #D70015;
+  --danger-subtle: rgba(215, 0, 21, 0.11);
+  --danger-foreground: #B30012;
+  --info: #0071A4;
+  --info-subtle: rgba(0, 113, 164, 0.11);
+  --info-foreground: #005880;
+
+  /* 环境标识色 */
+  --env-prod: #D70015;
+  --env-staging: #B25000;
+  --env-dev: #0071A4;
+
+  /* Alpha 极细描边与表格网格线 */
+  --border: rgba(0, 0, 0, 0.08);
+  --grid-border: rgba(0, 0, 0, 0.055);
+  --input: rgba(0, 0, 0, 0.12);
+  --ring: rgba(0, 122, 255, 0.45);
+
+  /* 图表色板（Apple Charts 浅色系） */
+  --chart-1: #007AFF;
+  --chart-2: #34C759;
+  --chart-3: #FF9500;
+  --chart-4: #AF52DE;
+  --chart-5: #5AC8FA;
+
   --radius: 0.625rem;
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.145 0 0);
-  --sidebar-primary: oklch(0.205 0 0);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.97 0 0);
-  --sidebar-accent-foreground: oklch(0.205 0 0);
-  --sidebar-border: oklch(0.922 0 0);
-  --sidebar-ring: oklch(0.708 0 0);
+
+  /* 滚动条语义色 */
+  --scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+
   /* SQL 编辑器字号：设置弹窗改这个变量，编辑器实例无需重建 */
   --tiny-sql-editor-font-size: 12px;
+
+  /* 默认紧凑密度 Token（由 [data-density] 覆盖） */
+  --density-row-height: 24px;
+  --density-tree-row-height: 24px;
+  --density-control-height: 28px;
+  --density-control-height-sm: 24px;
+  --density-toolbar-height: 36px;
+  --density-grid-font-size: 12px;
+  --density-pad-x: 8px;
+  --density-pad-y: 4px;
+  --density-gap: 6px;
+}
+
+/* 紧凑模式（高密度专业工具默认） */
+[data-density="compact"] {
+  --density-row-height: 24px;
+  --density-tree-row-height: 24px;
+  --density-control-height: 28px;
+  --density-control-height-sm: 24px;
+  --density-toolbar-height: 36px;
+  --density-grid-font-size: 12px;
+  --density-pad-x: 8px;
+  --density-pad-y: 4px;
+  --density-gap: 6px;
+}
+
+/* 标准模式（舒适留白） */
+[data-density="standard"] {
+  --density-row-height: 28px;
+  --density-tree-row-height: 28px;
+  --density-control-height: 32px;
+  --density-control-height-sm: 28px;
+  --density-toolbar-height: 40px;
+  --density-grid-font-size: 13px;
+  --density-pad-x: 10px;
+  --density-pad-y: 6px;
+  --density-gap: 8px;
 }
 
 .tiny-sql-editor {
-  --tiny-sql-editor-bg: #ffffff;
-  --tiny-sql-editor-fg: #171717;
-  --tiny-sql-editor-border: #d4d4d4;
-  --tiny-sql-editor-focus: #3b82f6;
-  --tiny-sql-editor-caret: #2563eb;
-  --tiny-sql-editor-gutter-bg: #fafafa;
-  --tiny-sql-editor-gutter-border: #e5e5e5;
-  --tiny-sql-editor-gutter-fg: #a3a3a3;
-  --tiny-sql-editor-active-line: #f5f7fb;
-  --tiny-sql-editor-tooltip-bg: #ffffff;
-  --tiny-sql-editor-selection: #dbeafe;
+  --tiny-sql-editor-bg: #FFFFFF;
+  --tiny-sql-editor-fg: #1D1D1F;
+  --tiny-sql-editor-border: rgba(0, 0, 0, 0.08);
+  --tiny-sql-editor-focus: #0064D1;
+  --tiny-sql-editor-caret: #007AFF;
+  --tiny-sql-editor-gutter-bg: #FAFAFC;
+  --tiny-sql-editor-gutter-border: rgba(0, 0, 0, 0.06);
+  --tiny-sql-editor-gutter-fg: #8E8E93;
+  --tiny-sql-editor-active-line: rgba(0, 122, 255, 0.045);
+  --tiny-sql-editor-tooltip-bg: #FFFFFF;
+  --tiny-sql-editor-selection: rgba(0, 122, 255, 0.16);
 }
 
 .tiny-sql-editor .cm-editor {
   width: 100%;
+  font-family: var(--font-mono);
+}
+
+.tiny-sql-editor .cm-gutters {
+  font-variant-numeric: tabular-nums;
+}
+
+.tiny-sql-editor .cm-tooltip {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.12);
+  backdrop-filter: blur(18px) saturate(180%);
+  overflow: hidden;
+  z-index: 40;
+}
+
+.tiny-sql-editor .cm-panels {
+  background: var(--sidebar);
+  color: var(--foreground);
+  border-color: var(--border);
 }
 
 .tiny-sql-editor-disabled .cm-editor {
@@ -70,6 +176,7 @@
 @theme inline {
   --font-heading: var(--font-sans);
   --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -86,7 +193,23 @@
   --color-ring: var(--ring);
   --color-input: var(--input);
   --color-border: var(--border);
+  --color-grid-border: var(--grid-border);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-subtle: var(--success-subtle);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-danger: var(--danger);
+  --color-danger-subtle: var(--danger-subtle);
+  --color-danger-foreground: var(--danger-foreground);
+  --color-info: var(--info);
+  --color-info-subtle: var(--info-subtle);
+  --color-info-foreground: var(--info-foreground);
+  --color-surface-frosted: var(--surface-frosted);
+  --color-surface-frosted-strong: var(--surface-frosted-strong);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
   --color-muted-foreground: var(--muted-foreground);
@@ -95,6 +218,8 @@
   --color-secondary: var(--secondary);
   --color-primary-foreground: var(--primary-foreground);
   --color-primary: var(--primary);
+  --color-primary-accent: var(--primary-accent);
+  --color-primary-subtle: var(--primary-subtle);
   --color-popover-foreground: var(--popover-foreground);
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
@@ -110,66 +235,205 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
-/* shadcn / 编辑器暗色变量：与 dark: 工具类共用 .dark。
-   黑色底用设计色 #181818，并覆盖 neutral-950，避免 dark:bg-neutral-950 仍是纯黑。 */
+/* Apple HIG 暗色模式：仅绑定 .dark 类，严禁回退媒体查询。
+   同步覆盖 neutral-950，确保存量暗色背景类过渡平滑不发黑。 */
 .dark {
   color-scheme: dark;
-  --color-neutral-950: #181818;
-  --background: #181818;
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.87 0 0);
-  --chart-2: oklch(0.556 0 0);
-  --chart-3: oklch(0.439 0 0);
-  --chart-4: oklch(0.371 0 0);
-  --chart-5: oklch(0.269 0 0);
-  --sidebar: #181818;
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0 0);
-  --sidebar-accent: oklch(0.269 0 0);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.556 0 0);
+  --color-neutral-950: #161618;
+
+  --sidebar: #1E1E20;
+  --sidebar-foreground: #F5F5F7;
+  /* 暗色按钮填充加深以满足 13px 白字 WCAG AA (>= 4.5:1)：#006CE0 为 4.97:1，图标/焦点仍用 #0A84FF */
+  --sidebar-primary: #006CE0;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-accent: rgba(255, 255, 255, 0.08);
+  --sidebar-accent-foreground: #F5F5F7;
+  --sidebar-border: rgba(255, 255, 255, 0.09);
+  --sidebar-ring: rgba(10, 132, 255, 0.5);
+
+  --background: #161618;
+  --foreground: #F5F5F7;
+  --card: #232326;
+  --card-foreground: #F5F5F7;
+  --popover: rgba(36, 36, 39, 0.92);
+  --popover-foreground: #F5F5F7;
+
+  --surface-frosted: rgba(30, 30, 32, 0.84);
+  --surface-frosted-strong: rgba(36, 36, 39, 0.95);
+
+  --primary: #006CE0;
+  --primary-foreground: #FFFFFF;
+  --primary-accent: #0A84FF;
+  --primary-subtle: rgba(10, 132, 255, 0.18);
+
+  --secondary: #2A2A2E;
+  --secondary-foreground: #F5F5F7;
+  --muted: #262629;
+  --muted-foreground: #98989F;
+  --accent: #2C2C30;
+  --accent-foreground: #F5F5F7;
+
+  /* 暗色危险按钮底色 #D7261E 配白字 5.02:1（满足 WCAG AA），语义文本/徽章仍用 #FF453A */
+  --destructive: #D7261E;
+  --destructive-foreground: #FFFFFF;
+  --success: #30D158;
+  --success-subtle: rgba(48, 209, 88, 0.16);
+  --success-foreground: #6EE78F;
+  --warning: #FF9F0A;
+  --warning-subtle: rgba(255, 159, 10, 0.16);
+  --warning-foreground: #FFB94D;
+  --danger: #FF453A;
+  --danger-subtle: rgba(255, 69, 58, 0.16);
+  --danger-foreground: #FF7B73;
+  --info: #64D2FF;
+  --info-subtle: rgba(100, 210, 255, 0.16);
+  --info-foreground: #8CE0FF;
+
+  --env-prod: #FF453A;
+  --env-staging: #FF9F0A;
+  --env-dev: #64D2FF;
+
+  --border: rgba(255, 255, 255, 0.09);
+  --grid-border: rgba(255, 255, 255, 0.06);
+  --input: rgba(255, 255, 255, 0.14);
+  --ring: rgba(10, 132, 255, 0.5);
+
+  --chart-1: #0A84FF;
+  --chart-2: #30D158;
+  --chart-3: #FF9F0A;
+  --chart-4: #BF5AF2;
+  --chart-5: #64D2FF;
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.2);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.34);
 }
 
 .dark .tiny-sql-editor {
-  --tiny-sql-editor-bg: #181818;
-  --tiny-sql-editor-fg: #e5e5e5;
-  --tiny-sql-editor-border: #404040;
-  --tiny-sql-editor-focus: #60a5fa;
-  --tiny-sql-editor-caret: #93c5fd;
-  --tiny-sql-editor-gutter-bg: #1c1c1c;
-  --tiny-sql-editor-gutter-border: #2a2a2a;
-  --tiny-sql-editor-gutter-fg: #737373;
-  --tiny-sql-editor-active-line: #222222;
-  --tiny-sql-editor-tooltip-bg: #1f1f1f;
-  --tiny-sql-editor-selection: #172554;
+  --tiny-sql-editor-bg: #161618;
+  --tiny-sql-editor-fg: #E8E8ED;
+  --tiny-sql-editor-border: rgba(255, 255, 255, 0.09);
+  --tiny-sql-editor-focus: #0A84FF;
+  --tiny-sql-editor-caret: #64D2FF;
+  --tiny-sql-editor-gutter-bg: #1A1A1D;
+  --tiny-sql-editor-gutter-border: rgba(255, 255, 255, 0.06);
+  --tiny-sql-editor-gutter-fg: #6E6E73;
+  --tiny-sql-editor-active-line: rgba(10, 132, 255, 0.08);
+  --tiny-sql-editor-tooltip-bg: #232326;
+  --tiny-sql-editor-selection: rgba(10, 132, 255, 0.28);
+}
+
+.dark .tiny-sql-editor .cm-tooltip {
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.48);
+}
+
+/* 尊重系统「减少透明度」无障碍偏好：毛玻璃浮层自动退回高对比实心底色 */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --popover: #FFFFFF;
+    --surface-frosted: #FFFFFF;
+    --surface-frosted-strong: #FFFFFF;
+  }
+  .dark {
+    --popover: #232326;
+    --surface-frosted: #232326;
+    --surface-frosted-strong: #232326;
+  }
+}
+
+/* 尊重系统「增强对比度」偏好：加强边框与表格线对比 */
+@media (prefers-contrast: more) {
+  :root {
+    --border: rgba(0, 0, 0, 0.24);
+    --grid-border: rgba(0, 0, 0, 0.16);
+    --input: rgba(0, 0, 0, 0.3);
+  }
+  .dark {
+    --border: rgba(255, 255, 255, 0.24);
+    --grid-border: rgba(255, 255, 255, 0.16);
+    --input: rgba(255, 255, 255, 0.3);
+  }
+}
+
+/* 尊重系统「减少动态效果」偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
   }
+  html {
+    @apply font-sans antialiased;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
   body {
     @apply bg-background text-foreground;
   }
-  html {
-    @apply font-sans;
+
+  /* macOS 克制细滚动条 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border-radius: 9999px;
+    border: 1.5px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+}
+
+@layer utilities {
+  /* 等宽数字对齐：用于延迟 RTT、行数、页码、缩放比与时间戳 */
+  .tabular-nums,
+  .font-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 清晰 1px 极细分割线（Alpha Hairline） */
+  .hairline {
+    border: 1px solid var(--border);
+  }
+  .hairline-t {
+    border-top: 1px solid var(--border);
+  }
+  .hairline-b {
+    border-bottom: 1px solid var(--border);
+  }
+  .hairline-l {
+    border-left: 1px solid var(--border);
+  }
+  .hairline-r {
+    border-right: 1px solid var(--border);
+  }
+
+  /* 克制毛玻璃浮层表面 */
+  .surface-frosted {
+    background-color: var(--surface-frosted);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
   }
 }

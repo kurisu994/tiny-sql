@@ -1,17 +1,33 @@
-<svg width="76" height="32" viewBox="0 0 76 32" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc">
-  <title id="title">tiny-sql</title>
-  <desc id="desc">Pixel-style tiny-sql logo with a small database and SSH hop blocks.</desc>
-  <rect x="2" y="4" width="24" height="24" rx="3" fill="#111827"/>
-  <rect x="6" y="8" width="16" height="4" fill="#E5E7EB"/>
-  <rect x="6" y="12" width="4" height="4" fill="#E5E7EB"/>
-  <rect x="18" y="12" width="4" height="4" fill="#E5E7EB"/>
-  <rect x="6" y="16" width="16" height="4" fill="#38BDF8"/>
-  <rect x="6" y="20" width="4" height="4" fill="#94A3B8"/>
-  <rect x="18" y="20" width="4" height="4" fill="#94A3B8"/>
-  <rect x="28" y="14" width="6" height="4" fill="#94A3B8"/>
-  <rect x="36" y="12" width="6" height="8" fill="#10B981"/>
-  <rect x="44" y="14" width="6" height="4" fill="#94A3B8"/>
-  <rect x="52" y="12" width="6" height="8" fill="#F59E0B"/>
-  <rect x="60" y="14" width="6" height="4" fill="#94A3B8"/>
-  <rect x="68" y="12" width="6" height="8" fill="#3B82F6"/>
+<svg width="76" height="32" viewBox="0 0 76 32" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="logo-title logo-desc">
+  <title id="logo-title">tiny-sql</title>
+  <desc id="logo-desc">Apple-style tiny-sql brand mark featuring a database squircle and multi-hop SSH route nodes.</desc>
+  <defs>
+    <linearGradient id="ts-squircle-bg" x1="2" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="ts-db-accent" x1="8" y1="9" x2="22" y2="23" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0A84FF"/>
+    </linearGradient>
+    <linearGradient id="ts-route-line" x1="30" y1="16" x2="72" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#30D158" stop-opacity="0.7"/>
+      <stop offset="50%" stop-color="#FF9F0A" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.85"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Apple macOS 风格圆角徽标底板，外圈浅描边保证暗色侧栏清晰辨识 -->
+  <rect x="2.5" y="3.5" width="25" height="25" rx="6.5" fill="url(#ts-squircle-bg)" stroke="#94A3B8" stroke-opacity="0.32" stroke-width="1"/>
+
+  <!-- 数据库三层圆柱矢量符号 -->
+  <ellipse cx="15" cy="11.2" rx="6.5" ry="2.2" fill="url(#ts-db-accent)"/>
+  <path d="M8.5 11.2V16C8.5 17.22 11.41 18.2 15 18.2C18.59 18.2 21.5 17.22 21.5 16V11.2" stroke="#E2E8F0" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M8.5 16V20.6C8.5 21.82 11.41 22.8 15 22.8C18.59 22.8 21.5 21.82 21.5 20.6V16" stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round"/>
+
+  <!-- 多跳 SSH 路由链路节点 -->
+  <path d="M30 16H68" stroke="url(#ts-route-line)" stroke-width="1.75" stroke-linecap="round"/>
+  <circle cx="38" cy="16" r="3.5" fill="#30D158" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1"/>
+  <circle cx="53" cy="16" r="3.5" fill="#FF9F0A" stroke="#FFFFFF" stroke-opacity="0.75" stroke-width="1"/>
+  <circle cx="68" cy="16" r="4" fill="#0A84FF" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1.1"/>
 </svg>
