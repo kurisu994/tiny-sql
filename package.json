@@ -1,6 +1,6 @@
 {
   "name": "tiny-sql",
-  "version": "0.9.0-rc2",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "scripts": {

@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "tiny-sql"
-version = "0.9.0-rc2"
+version = "0.9.0"
 dependencies = [
  "aes-gcm",
  "argon2",
