@@ -20,7 +20,11 @@ import {
   isMacPlatform,
 } from "@/components/shared/shortcut-manager";
 import { Button } from "@/components/ui/button";
-import type { SecurityStatus, StoredConnection } from "@/lib/tauri-api";
+import {
+  isFileBasedDriver,
+  type SecurityStatus,
+  type StoredConnection,
+} from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
 /** 顶层 macOS Overlay 标题栏属性 */
@@ -149,7 +153,9 @@ export function WindowTitlebar({
           <ConnectionIdentityBadge
             target={activeTarget}
             sshHopCount={
-              activeConnection?.ssh.enabled
+              activeConnection &&
+              !isFileBasedDriver(activeConnection.driver) &&
+              activeConnection.ssh.enabled
                 ? activeConnection.ssh.hops.length
                 : undefined
             }

@@ -9,6 +9,7 @@ import {
   ListTreeIcon,
   ShieldCheckIcon,
   Table2Icon,
+  ZapIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -17,6 +18,7 @@ import type {
   ConstraintMeta,
   IndexMeta,
   TableMeta,
+  TriggerMeta,
 } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
@@ -35,6 +37,7 @@ export interface TableTreeListProps {
   columns: ColumnMeta[];
   indexes: IndexMeta[];
   constraints: ConstraintMeta[];
+  triggers?: TriggerMeta[];
   activeTableScope: ActiveTableScope;
   databaseName: string;
   schemaName: string | null;
@@ -61,6 +64,7 @@ export function TableTreeList({
   columns,
   indexes,
   constraints,
+  triggers = [],
   activeTableScope,
   databaseName,
   schemaName,
@@ -171,6 +175,10 @@ export function TableTreeList({
                     />
                     <ConstraintTreeList
                       constraints={constraints}
+                      indentClass={columnIndentClass}
+                    />
+                    <TriggerTreeList
+                      triggers={triggers}
                       indentClass={columnIndentClass}
                     />
                   </>
@@ -353,6 +361,39 @@ function ConstraintTreeList({
               ? ` → ${constraint.reference}`
               : ""}
           </span>
+        </p>
+      ))}
+    </div>
+  );
+}
+
+/** 展开表下的表级触发器节点列表（R5） */
+function TriggerTreeList({
+  triggers,
+  indentClass,
+}: {
+  triggers: TriggerMeta[];
+  indentClass: string;
+}) {
+  if (triggers.length === 0) return null;
+  return (
+    <div className={cn("py-1 pr-2 pb-1.5", indentClass)}>
+      <p className="mb-0.5 flex items-center gap-1 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
+        <ZapIcon className="size-3" strokeWidth={1.75} aria-hidden="true" />
+        触发器
+      </p>
+      {triggers.map((trigger) => (
+        <p
+          key={trigger.name}
+          title={trigger.statement || `${trigger.timing} ${trigger.event}`}
+          className="flex items-center gap-1 truncate py-0.5 text-[11px] text-muted-foreground"
+        >
+          <span className="truncate font-medium text-foreground/90">
+            {trigger.name}
+          </span>
+          <Badge variant="muted" size="xs" className="shrink-0 font-mono">
+            {trigger.timing} {trigger.event}
+          </Badge>
         </p>
       ))}
     </div>

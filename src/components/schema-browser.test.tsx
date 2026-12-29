@@ -494,7 +494,41 @@ describe("SchemaBrowser Apple HIG 工作台契约与快捷键隔离", () => {
       useConfirmStore.getState().respond(true);
     });
     await waitFor(() =>
-      expect(screen.queryByLabelText("收藏标题")).not.toBeInTheDocument(),
+      expect(
+        screen.queryByLabelText("收藏标题"),
+      ).not.toBeInTheDocument(),
     );
+  });
+
+  it("对象树展开表时展示表级触发器列表（TriggerTreeList）", () => {
+    useSessionStore.setState({
+      triggersByTable: {
+        users: [
+          {
+            name: "trg_users_ai",
+            timing: "AFTER",
+            event: "INSERT",
+            statement: "BEGIN INSERT INTO audit VALUES (NEW.id); END",
+          },
+        ],
+      },
+    });
+
+    render(<SchemaBrowser connection={connection} />);
+    expect(screen.getByText("触发器")).toBeInTheDocument();
+    expect(screen.getByText("trg_users_ai")).toBeInTheDocument();
+    expect(screen.getByText("AFTER INSERT")).toBeInTheDocument();
+  });
+
+  it("双击非浏览查询 Tab 标题可内联重命名并在回车后更新 Tab 标题", () => {
+    render(<SchemaBrowser connection={connection} />);
+
+    fireEvent.doubleClick(screen.getByText("查询 1"));
+    const input = screen.getByLabelText("重命名 查询 1");
+    fireEvent.change(input, { target: { value: "用户巡检" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(screen.getByText("用户巡检")).toBeInTheDocument();
+    expect(useSessionStore.getState().tabs[0]?.title).toBe("用户巡检");
   });
 });

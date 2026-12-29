@@ -336,7 +336,10 @@ function buildTopologyNodes(
   hopStatuses: Record<number, TopologyHopStatus>,
   databaseRtt: TopologyRttMetric,
 ): TopologyNode[] {
-  const hops = connection.ssh.enabled ? connection.ssh.hops : [];
+  const hops =
+    !isFileBasedDriver(connection.driver) && connection.ssh.enabled
+      ? connection.ssh.hops
+      : [];
   const hasFailedOrLostHop = Object.values(hopStatuses).some(
     (s) => s.status === "failed" || s.status === "lost",
   );

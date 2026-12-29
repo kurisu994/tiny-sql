@@ -97,6 +97,7 @@ async fn query_decodes_basic_types_and_enforces_guards() {
             QueryOptions {
                 row_limit: 10,
                 allow_write: true,
+                read_timeout: None,
             },
             CancellationToken::new(),
         )
@@ -164,6 +165,7 @@ fn write_opts() -> QueryOptions {
     QueryOptions {
         row_limit: 100,
         allow_write: true,
+        read_timeout: None,
     }
 }
 
@@ -171,6 +173,7 @@ fn read_opts() -> QueryOptions {
     QueryOptions {
         row_limit: 100,
         allow_write: false,
+        read_timeout: None,
     }
 }
 
@@ -426,6 +429,7 @@ async fn browse_table_filters_sorts_and_paginates() {
                 }),
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -450,6 +454,7 @@ async fn browse_table_filters_sorts_and_paginates() {
                 }),
                 limit: 10,
                 offset: 10,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -474,6 +479,7 @@ async fn browse_table_filters_sorts_and_paginates() {
                 }),
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -504,6 +510,7 @@ async fn browse_table_filters_sorts_and_paginates() {
                 order: None,
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -525,6 +532,7 @@ async fn browse_table_filters_sorts_and_paginates() {
                 order: None,
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1542,6 +1550,189 @@ async fn mysql_apply_table_edits_and_data_diff_preserve_text_zeros_and_pk() {
     for sql in [
         "DROP TABLE IF EXISTS dd_mysql_src",
         "DROP TABLE IF EXISTS dd_mysql_dst",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .ok();
+    }
+    driver.close().await;
+}
+
+// === R3 / R4 / R5 集成测试（MySQL） ===
+
+#[tokio::test]
+#[ignore = "需要本地 MySQL"]
+async fn mysql_browse_table_in_not_in_and_raw_where() {
+    use db_driver::{FilterOp, TableBrowseQuery, TableFilter, TableOrder};
+
+    let url = test_url();
+    let driver = MySqlDriver::connect_url(&url).await.expect("连接失败");
+    let db = url
+        .rsplit('/')
+        .next()
+        .expect("URL 应含 database")
+        .split('?')
+        .next()
+        .expect("database 名");
+    let scope = MetadataScope::mysql(db);
+
+    setup_edit_table(
+        &driver,
+        "r3_mysql_probe",
+        "CREATE TABLE r3_mysql_probe (id INT PRIMARY KEY, code VARCHAR(32) NOT NULL, score INT NOT NULL)",
+    )
+    .await;
+    driver
+        .query_with_options(
+            "INSERT INTO r3_mysql_probe VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30)",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("插入失败");
+
+    let page = driver
+        .browse_table(
+            &scope,
+            "r3_mysql_probe",
+            &TableBrowseQuery {
+                filters: vec![
+                    TableFilter {
+                        column: "code".to_string(),
+                        op: FilterOp::In,
+                        value: "alpha\ngamma, missing".to_string(),
+                    },
+                    TableFilter {
+                        column: "id".to_string(),
+                        op: FilterOp::NotIn,
+                        value: "1".to_string(),
+                    },
+                ],
+                raw_where: Some("score >= 25".to_string()),
+                order: Some(TableOrder {
+                    column: "id".to_string(),
+                    descending: false,
+                }),
+                limit: 10,
+                offset: 0,
+                read_timeout: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("IN + raw_where 浏览失败");
+    assert_eq!(page.total, Some(1));
+    assert_eq!(page.row_set.rows[0][1].as_deref(), Some("gamma"));
+
+    let err = driver
+        .browse_table(
+            &scope,
+            "r3_mysql_probe",
+            &TableBrowseQuery {
+                raw_where: Some("1=1 # comment".to_string()),
+                limit: 10,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("MySQL # 注释逃逸必须拒绝");
+    assert!(matches!(err, DriverError::InvalidSql));
+
+    driver
+        .query_with_options(
+            "DROP TABLE IF EXISTS r3_mysql_probe",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .ok();
+    driver.close().await;
+}
+
+#[tokio::test]
+#[ignore = "需要本地 MySQL"]
+async fn mysql_read_timeout_kills_query_and_keeps_pool_healthy() {
+    let url = test_url();
+    let driver = MySqlDriver::connect_url(&url).await.expect("连接失败");
+
+    let err = timeout(
+        Duration::from_secs(5),
+        driver.query_with_options(
+            "SELECT SLEEP(5)",
+            QueryOptions {
+                row_limit: 10,
+                allow_write: false,
+                read_timeout: Some(Duration::from_millis(120)),
+            },
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("超时取消不应阻塞")
+    .expect_err("应返回 QueryTimeout");
+    assert!(matches!(err, DriverError::QueryTimeout), "实际: {err:?}");
+    assert_eq!(err.i18n_key(), "error.driver.query_timeout");
+
+    assert_eq!(driver.ping().await.expect("超时后连接池应可用"), 1);
+    driver.close().await;
+}
+
+#[tokio::test]
+#[ignore = "需要本地 MySQL"]
+async fn mysql_get_view_definition_and_list_triggers() {
+    let url = test_url();
+    let driver = MySqlDriver::connect_url(&url).await.expect("连接失败");
+    let db = url
+        .rsplit('/')
+        .next()
+        .expect("URL 应含 database")
+        .split('?')
+        .next()
+        .expect("database 名");
+    let scope = MetadataScope::mysql(db);
+
+    for sql in [
+        "DROP VIEW IF EXISTS r5_mysql_view",
+        "DROP TABLE IF EXISTS r5_mysql_tbl",
+        "CREATE TABLE r5_mysql_tbl (id INT PRIMARY KEY, name VARCHAR(32))",
+        "CREATE VIEW r5_mysql_view AS SELECT id, name FROM r5_mysql_tbl",
+        "CREATE TRIGGER r5_tr_before_ins BEFORE INSERT ON r5_mysql_tbl FOR EACH ROW SET NEW.name = COALESCE(NEW.name, 'x')",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .unwrap_or_else(|e| panic!("准备 R5 MySQL 对象失败 {sql}: {e:?}"));
+    }
+
+    let ddl = Driver::get_view_definition(&driver, &scope, "r5_mysql_view")
+        .await
+        .expect("get_view_definition 失败")
+        .expect("视图 DDL 不应为空");
+    assert!(
+        ddl.to_ascii_uppercase().contains("VIEW") && ddl.contains("r5_mysql_view"),
+        "DDL 异常: {ddl}"
+    );
+    assert_eq!(
+        Driver::get_view_definition(&driver, &scope, "r5_mysql_tbl")
+            .await
+            .expect("非视图查询失败"),
+        None
+    );
+
+    let triggers = Driver::list_triggers(&driver, &scope, "r5_mysql_tbl")
+        .await
+        .expect("list_triggers 失败");
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].name, "r5_tr_before_ins");
+    assert_eq!(triggers[0].timing, "BEFORE");
+    assert_eq!(triggers[0].event, "INSERT");
+    assert!(!triggers[0].statement.is_empty());
+
+    for sql in [
+        "DROP VIEW IF EXISTS r5_mysql_view",
+        "DROP TABLE IF EXISTS r5_mysql_tbl",
     ] {
         driver
             .query_with_options(sql, write_opts(), CancellationToken::new())

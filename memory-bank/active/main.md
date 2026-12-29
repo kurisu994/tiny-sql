@@ -1,55 +1,54 @@
 # 当前任务（main）
 
-**最后更新**：2026-12-26
+**最后更新**：2026-12-29
 
 ## 目标
 
-1. 按 `docs/UI_UX_DESIGN_REVIEW.md` 规范，以 6 步渐进式重塑完成 **tiny-sql 全页面 Apple macOS HIG 视觉与交互重构**（零回归交付 + 全仓源码级安全底座修复 + 实机无头浏览器视觉点检 + 文档与记忆银行同步）。
-2. 在 Phase 0～2（SSH 增强 / 效率工作台 / PG 补齐 / Data Diff / Quick Chart / BYOK AI）基础上，使界面品质、无障碍对比度、键盘快捷键、多会话隔离与并发防护达到原生 macOS 桌面客户端标准，为 `v0.9.0` 正式切版做好准备。
+1. 在 `v0.9.0` 正式发版（`dff7b38`，含 Phase 0～2 与全页面 Apple macOS HIG 重构）基础上，推进 `v0.10` Top-5 重点功能落地（R1～R5）。
+2. 通过真实桌面端 `cua-driver`（Computer Use）对全部核心界面、浅/深色主题、紧凑/标准密度、极限拖拽宽度与窄窗交互进行全量逐像素 QA 审查，定位并彻底修复用户反馈及审查中发现的全部样式与交互逻辑缺陷。
 
 ## 验收标准
 
-| 阶段 | 提交 SHA | 核心范围 | 状态 |
-|---|---|---|---|
-| Step 1 · 设计底座与安全修复 | `321cd12` | Apple HIG 浅/暗语义令牌（`.dark`-only、WCAG AA 按钮对比度）、双密度令牌、Radix 原语 + `NativeSelect`、共享底座（`OperationTarget` / `ConnectionIdentityBadge` / `shortcut-manager` / `unsaved-changes`）、FIFO `ConfirmDialog`（`z-[70]`）、`BrowseState` 连接/库/Schema 隔离、macOS Overlay 标题栏、SQL 历史密码脱敏（含 PG 转义与美元引号） | ✅ 已合入 `origin/main` |
-| Step 3 · 数据网格与 DDL 设计器 | `d9fbc54` | 高密度结果表 / 可编辑表 / 浏览工具栏（`grid/*`，键盘游标焦点同步与失焦安全编辑）、Quick Chart（自包含内联 Hex SVG + 小数精度保留）、表结构与建/改/克隆表/索引/建库设计器（`ddl/*`，修复改表新增主键列误锁与克隆预览竞态） | ✅ 已合入 `origin/main` |
-| Step 2 · 应用外壳与设置中心 | `7fee87f` | macOS Overlay 标题栏、可折叠调宽连接侧栏、欢迎台（`shell/*`）、双栏 System Settings 设置中心（`settings/*`，支持 `openSettingsTo` 跳转）、锁屏/TOFU/MITM 弹窗分层、连接表单（`connection/*`，单调测试序号防竞态）、Spotlight `⌘K` 面板、分享/备份/CSV/更新三段式 Sheet 与全入口未保存离开保护 | ✅ 已合入 `origin/main` |
-| Step 4 · ER 画布、对比台与权限视图 | `2632bfb` | Freeform ER 关系图画布与悬浮 HUD/关系抽屉（`er/*`）、三模解耦对比工作台（结构对比 / Data Diff / 表数据拷贝，`compare/*`，确认后复校验目标会话/只读/代次与 PG Schema 就绪门禁）、主从权限管理视图（`privilege/*`，建账号预览密码遮蔽、单库禁 `*` 与切账号竞态防护） | ✅ 已合入 `origin/main` |
-| Step 5 · 查询工作台与三模式拓扑条 | `5ccc87f` | `schema-browser.tsx` 拆分为 `workbench/*`（统一工具栏、Safari/Xcode 标签条、对象树与搜索、查询区、多结果集、EXPLAIN 树、弹窗宿主）、三模式 SSH 拓扑条与按倍率限界的缩放画布、SQL 编辑器、AI 内联栏、收藏与历史浮层（收藏草稿关闭确认、无原型参数字典防 `:constructor` 碰撞、`⌘S`/`⌥⌘S` 隔离） | ✅ 已合入 `origin/main` |
-| Step 6 · 实机视觉 QA、微调与文档同步 | 待合入 | Headless Chrome（`1440×900` 浅/暗、`900×600` 紧凑、设置中心、新建连接、命令面板 @2x）视觉点检、暗色浅底强调蓝对比度微调（`#409CFF`）与空态排版平衡；同步 `CHANGELOG.md`、`memory-bank/20-frontend.md`、`active/main.md`、`journal/kurisu.md` | ✅ 本地验证全绿，待最终审核提交 |
-
-> 历史参考：Phase 0～2 功能开发与 69 个 Tauri command 契约对齐已于 2026-12-25 完成；CI `macos-15` 与 Tauri `~2.12` 锁版修复已于 2026-12-26 完成（`c976555`）。
+| 阶段 | 核心范围 | 状态 |
+|---|---|---|
+| `v0.9.0` 正式发布 | Phase 0～2 全能力 + 6 步 Apple macOS HIG 重构，切版 `dff7b38` 并推 tag `v0.9.0` | ✅ 已发布 |
+| `v0.10` R1～R5 开发 | R1 多行复制（JSON/Markdown/方言 INSERT）；R2 `CellInspector` 大 JSON/多行内联编辑写回；R3 `IN`/`NOT IN` + 单行原生 `WHERE` 快捷过滤与 `workbench_drafts.enc` 加密会话草稿恢复；R4 SSH `KeyboardInteractive` (OTP/2FA) 与语句级 `readTimeout`；R5 视图 DDL / 表级 Triggers 查看与设置 AI `/v1/models` 连通性测试 | ✅ 已实现于工作区，待提交 |
+| 全量真机 CUA 页面与交互 QA | 运行真实 Tauri 桌面端（`just dev`），通过 `cua-driver` 覆盖 10 大功能域 × 浅/深色 × 紧凑/标准密度 × `1440×900` / `960×640` / 对象树 `216px～420px` 极限拖拽，逐张审阅 50+ 张真机实拍截图并完成全量问题修复与复验 | ✅ 全部修复并复验通过 |
 
 ## 本轮决策与验证指标
 
-- **全仓自动化门禁（`just check`）**：
+- **真机 CUA QA 捕获并彻底修复的 10 项核心缺陷**：
+  1. **【P0 运行期崩溃】多语句「全部」执行白屏**：`crates/db-driver/src/lib.rs` `StatementOutcome` 缺少 `rename_all_fields = "camelCase"` 导致 `StatementOutcome::Ok` 序列化出 `row_set` 而非前端契约 `rowSet`（已修复并在 `src-tauri/src/commands/query.rs` 补 JSON 契约单测，真机回归通过）。
+  2. **【用户原发缺陷】对象树极窄越界遮挡 `QueryActionBar` 与双线白缝**：`object-explorer.tsx` `<aside>` 补齐 `w-full min-w-0 overflow-hidden`、`EXPLORER_MIN_WIDTH` 调至 `216px`；`query-pane.tsx` 合并 `SqlEditorResizeHandle` 消除双横线白缝；`query-action-bar.tsx` 优化 `执行 ⌘↩` 实心图标与 `<kbd>` 比例（真机 `216px` / `420px` 实测拖拽复验通过）。
+  3. **【v0.10 交互缺陷】表浏览筛选栏与原生 `WHERE` 互串**：`browse-view.tsx` 首次点击「筛选」不再强插空白 `id = ''` 草稿行，解决仅输原生 `WHERE` 时混入空条件、徽章误计与无法点击收起的问题（真机验证 `amount >= 300` 精准返回 `筛选 1` / 4 行）。
+  4. **【跨模块数据卫生】SQLite 残留/误显 SSH 跳数与拓扑跳板**：`connection-form.tsx` 保存文件型驱动时归一化清空 SSH/SSL/网络字段，并在 `share-dialog.tsx`、`topology-graph.tsx`、`workspace-toolbar.tsx`、`window-titlebar.tsx` 统一屏蔽文件型驱动 SSH 展示。
+  5. **【状态污染】单条 SQL 报错滞留顶部全局告警条**：`session-store.ts` 执行查询前清理 `errorMsg`，仅会话级断链错误上报顶栏，单条 SQL 语法/执行错误收敛至 Tab 内 `queryErrorMsg`。
+  6. **【WKWebView 渲染】Segmented Tabs 焦点环残留与 Settings 侧栏切换撕裂**：`tabs.tsx` 改用 `transition-colors` 并在 `onClick` 显式同步 DOM 焦点、收敛激活胶囊细描边；`settings-dialog.tsx` 导览项移除 `transition-colors` 改为 macOS 原生瞬切。
+  7. **【样式细节 4 项】**：`settings-ai-tab.tsx` 拓宽服务商下拉（`w-48`）与 Base URL 列宽（`1.45fr:1fr`）防截断；`welcome-stage.tsx` 副标题补 `text-balance` 并统一底部 `<kbd>` 快捷键排布；`connection-identity-badge.tsx` 补 `overflow-hidden` 修复 `960×640` 窄窗延迟文案微越界；`command-palette.tsx` 搜索框禁用系统自动拼写纠正消除 `Orders ×` 气泡。
+- **全仓自动化门禁（`just fmt && just check`）**：
   - `cargo fmt --all --check`：通过
   - `cargo clippy --workspace --all-targets -- -D warnings`：0 warnings
-  - `cargo test --workspace`：221 passed / 0 failed（41 ignored 为需外部 MySQL/PG 的集成测试）
-  - `pnpm test`（Vitest）：48/48 测试文件，363/363 用例通过（0 failed）
+  - `cargo test --workspace`：**258 passed / 0 failed**（47 ignored 为需外部 MySQL/PG 的集成测试）
+  - `pnpm test`（Vitest）：**53/53 测试文件，400/400 用例通过**（0 failed）
   - `pnpm build`（Next.js 16.1.6 Turbopack + TypeScript）：静态导出 `out/` 零错误通过
-  - 总计默认门禁通过 **584 项**自动化测试（每步均经严格限定 diff 的 Codex 审校并补齐针对性回归单测）。
-- **实机无头浏览器视觉点检**：
-  - 覆盖 `1440×900` 浅色/暗色、`900×600` 紧凑视口浅色/暗色、设置中心（浅/暗）、新建连接 Sheet（浅/暗）及暗色 `⌘K` 命令面板（全部 `@2x`、`overflowX: false`、零 Emoji、交通灯安全区对齐）。
-  - 点检发现并修复：暗色模式下 `bg-primary-subtle` 上使用深按钮底色 `text-primary`（`#006CE0`）导致图标与「深色」选中标签对比度偏低，统一补齐 `dark:text-[#409CFF]`（WCAG AA ≥ 4.5:1）与 `dark:border-primary-accent`，并给连接侧栏空态文案补 `text-balance` 消除「新 / 建」跨行断词。
-- **模块化水位**：全仓核心大文件已按业务域拆至 `src/components/{shell,settings,connection,grid,ddl,er,compare,privilege,workbench,shared,ui}/`，单文件职责单一且 `memory-bank/20-frontend.md` 严格控制在 9,000 字符预算内。
+  - 总计默认门禁通过 **658 项**自动化测试。
+- **环境安全与清理**：全程在临时 SQLite 测试库上执行读写 QA，严禁触碰用户原有 4 条连接；收尾已彻底删除两条 `[QA-临时]` 连接、`/tmp/tiny-sql-cua-qa`、结束 `cua-driver` 会话并停止 `just dev`，截图确认左侧恢复原有 4 条连接及默认设置。
 
 ## 活跃文件
 
-- `src/app/{globals.css,layout.tsx,page.tsx}`、`public/logo.svg`
-- `src/components/{ui,shared,shell,settings,connection,grid,ddl,er,compare,privilege,workbench}/*`
-- `src/stores/{confirm,settings,session}-store.ts`、`src-tauri/{tauri.conf.json,capabilities/default.json,src/config/history.rs}`
-- `CHANGELOG.md`、`memory-bank/{20-frontend.md,active/main.md,journal/kurisu.md}`
+- `crates/db-driver/src/lib.rs`、`src-tauri/src/commands/query.rs`
+- `src/components/workbench/{object-explorer,query-action-bar,query-pane,workspace-toolbar}.tsx`
+- `src/components/{browse-view,command-palette,connection-form,settings-ai-tab,settings-dialog,share-dialog,topology-graph}.tsx`
+- `src/components/shell/{welcome-stage,window-titlebar}.tsx`、`src/components/shared/connection-identity-badge.tsx`、`src/components/ui/tabs.tsx`
+- `src/stores/session-store.ts`、`CHANGELOG.md`、`memory-bank/{active/main.md,journal/kurisu.md}`
 
 ## 下一步（按优先级）
 
-1. 完成 Step 6 最终代码审核、提交并推送至 `origin/main`（确保工作区与远端零未提交、零未推送差异）。
-2. 在真实桌面端 Tauri 窗口中按 `docs/PLAN.md` 抽检关键交互（macOS Overlay 交通灯拖拽、真库 MySQL/PG `just test-integration`、ER 画布/对比台/权限视图/BYOK AI 与多跳 SSH 拓扑三模式切换）。
-3. 桌面端手验通过后，由用户决定是否执行 `just release v0.9.0` 正式发版。
+1. 用户审阅本次 `v0.10` 功能与全量真机 CUA QA 修复改动后，按中文规范提交代码至 `main`。
+2. 如有本地 MySQL / PostgreSQL 实例，可再跑一遍 `just test-integration` 复核后按需切版 `v0.10.0`。
 
 ## 阻塞 / 风险
 
-- **无阻塞**：所有 6 步 Apple HIG 重构代码、视觉点检微调与文档同步均已在本地通过 `just check`。
-- **既有产品边界（非缺陷）**：连接表单高级页 `readTimeout*`/`writeTimeout*`/`compressionEnabled` 仍为「规划中」置灰态；Data Diff 严格限同方言、显式主键、非二进制列且 ≤ 1 万行表；官方备份/恢复依赖本机 `mysqldump` / `pg_dump` / `sqlite3`；Phase 3（`ssh-multihop` 独立发包 crates.io 与双语 UI）未纳入本轮范围。
+- **无阻塞**：全量真机 CUA 审查、所有发现缺陷修复、环境清理与 `just check`（658 项测试）均已全绿通过。
 
-相关：[[00-project]] · [[12-tauri-shell]] · [[20-frontend]]
+相关：[[00-project]] · [[11-db-driver]] · [[12-tauri-shell]] · [[20-frontend]]

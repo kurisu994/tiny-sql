@@ -1,15 +1,34 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const eventListeners = new Map<string, Array<(event: { payload: unknown }) => void>>();
+
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn((event: string, cb: (event: { payload: unknown }) => void) => {
+    const list = eventListeners.get(event) ?? [];
+    list.push(cb);
+    eventListeners.set(event, list);
+    return Promise.resolve(() => {
+      const cur = eventListeners.get(event) ?? [];
+      eventListeners.set(
+        event,
+        cur.filter((item) => item !== cb),
+      );
+    });
+  }),
+}));
 
 import { invoke } from "@tauri-apps/api/core";
+import { ConnectionDialogs } from "@/components/connection-dialogs";
+import { SSH_KEYBOARD_INTERACTIVE_EVENT } from "@/lib/api/ssh";
 import type { StoredConnection } from "@/lib/tauri-api";
 import { ConnectionForm } from "@/components/connection-form";
 import { useSettingsStore } from "@/stores/settings-store";
 
 describe("ConnectionForm", () => {
   beforeEach(() => {
+    eventListeners.clear();
     vi.mocked(invoke).mockReset();
   });
 
@@ -107,7 +126,7 @@ describe("ConnectionForm", () => {
     ).toHaveValue(3);
   });
 
-  it("高级页未实现项（读取/写入超时与压缩）置灰禁用并标注规划中，其余项仍可编辑", () => {
+  it("高级页读取超时已解锁可编辑，未实现项（写入超时与压缩）仍置灰禁用并标注规划中", () => {
     render(<ConnectionForm editing={null} onDone={() => {}} />);
 
     fireEvent.mouseDown(screen.getByRole("tab", { name: "高级" }), {
@@ -121,13 +140,20 @@ describe("ConnectionForm", () => {
     const writeInput = screen.getByRole("spinbutton", { name: "写入超时（秒）" });
     const compressionCheckbox = screen.getByRole("checkbox", { name: "使用压缩" });
 
-    expect(readCheckbox).toBeDisabled();
+    expect(readCheckbox).toBeEnabled();
+    expect(readCheckbox).not.toBeChecked();
     expect(readInput).toBeDisabled();
+    fireEvent.click(readCheckbox);
+    expect(readCheckbox).toBeChecked();
+    expect(readInput).toBeEnabled();
+    fireEvent.change(readInput, { target: { value: "45" } });
+    expect(readInput).toHaveValue(45);
+
     expect(writeCheckbox).toBeDisabled();
     expect(writeCheckbox).toBeChecked();
     expect(writeInput).toBeDisabled();
     expect(compressionCheckbox).toBeDisabled();
-    expect(screen.getAllByText("规划中")).toHaveLength(3);
+    expect(screen.getAllByText("规划中")).toHaveLength(2);
 
     // 可编辑项保持可用且可切换
     const autoConnect = screen.getByRole("checkbox", { name: "自动连接" });
@@ -142,6 +168,32 @@ describe("ConnectionForm", () => {
     expect(
       screen.getByRole("spinbutton", { name: "连接超时（秒）" }),
     ).toBeEnabled();
+  });
+
+  it("SSH 选择 keyboardInteractive 认证时隐藏密码与私钥路径并展示 OTP 提示", () => {
+    render(<ConnectionForm editing={null} onDone={() => {}} />);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "SSH" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(screen.getByLabelText("通过 SSH 跳板连接"));
+    fireEvent.click(screen.getByRole("button", { name: "+ 添加跳板" }));
+
+    fireEvent.change(screen.getByLabelText("认证方式"), {
+      target: { value: "keyboardInteractive" },
+    });
+
+    expect(screen.queryByLabelText("SSH 密码")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("私钥路径（支持 ~）"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("私钥 passphrase（仅测试）"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/JumpServer \/ Teleport \/ PAM \+ TOTP/),
+    ).toBeInTheDocument();
   });
 
   it("SSH 选择 agent 认证时隐藏密码、私钥路径与测试 passphrase 输入框", () => {
@@ -406,5 +458,86 @@ describe("ConnectionForm", () => {
     expect(
       screen.queryByRole("button", { name: "信任主机设置" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("ConnectionDialogs 响应 SSH keyboard-interactive 挑战并正确处理 echo 掩码与取消", async () => {
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    render(<ConnectionDialogs />);
+
+    await waitFor(() =>
+      expect(
+        eventListeners.get(SSH_KEYBOARD_INTERACTIVE_EVENT)?.length ?? 0,
+      ).toBe(1),
+    );
+
+    const emitKi = (payload: unknown) => {
+      act(() => {
+        for (const cb of eventListeners.get(SSH_KEYBOARD_INTERACTIVE_EVENT) ?? []) {
+          cb({ payload });
+        }
+      });
+    };
+
+    emitKi({
+      challengeId: "chg-1",
+      connectionId: "conn-1",
+      hopIndex: 0,
+      host: "bastion.internal",
+      port: 22,
+      username: "ops",
+      name: "2FA",
+      instructions: "请输入 OTP 与确认理由",
+      prompts: [
+        { prompt: "Verification code:", echo: false },
+        { prompt: "Reason:", echo: true },
+      ],
+    });
+
+    const otpInput = await screen.findByLabelText("Verification code:");
+    const reasonInput = screen.getByLabelText("Reason:");
+    expect(otpInput).toHaveAttribute("type", "password");
+    expect(otpInput).toHaveAttribute("autocomplete", "off");
+    expect(reasonInput).toHaveAttribute("type", "text");
+    expect(reasonInput).toHaveAttribute("autocomplete", "off");
+
+    fireEvent.change(otpInput, { target: { value: "654321" } });
+    fireEvent.change(reasonInput, { target: { value: "deploy" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交验证" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "ssh_keyboard_interactive_response",
+        {
+          challengeId: "chg-1",
+          answers: ["654321", "deploy"],
+        },
+      ),
+    );
+
+    // 取消时必须回传 answers: null
+    emitKi({
+      challengeId: "chg-2",
+      connectionId: "conn-1",
+      hopIndex: 1,
+      host: "inner.internal",
+      port: 22,
+      username: "ops",
+      name: "",
+      instructions: "",
+      prompts: [{ prompt: "PIN:", echo: false }],
+    });
+
+    expect(await screen.findByLabelText("PIN:")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith(
+        "ssh_keyboard_interactive_response",
+        {
+          challengeId: "chg-2",
+          answers: null,
+        },
+      ),
+    );
   });
 });

@@ -234,6 +234,7 @@ pub async fn db_copy_preview(
             order: None,
             limit: 1,
             offset: 0,
+            ..Default::default()
         },
         token.clone(),
     )
@@ -248,6 +249,7 @@ pub async fn db_copy_preview(
             order: None,
             limit: 1,
             offset: 0,
+            ..Default::default()
         },
         token,
     )
@@ -326,6 +328,7 @@ pub async fn db_copy_table_rows(
                 QueryOptions {
                     row_limit: 1,
                     allow_write: true,
+                    ..Default::default()
                 },
                 token.clone(),
             )
@@ -349,6 +352,7 @@ pub async fn db_copy_table_rows(
                     order: None,
                     limit: COPY_PAGE,
                     offset,
+                    ..Default::default()
                 },
                 token.clone(),
             )

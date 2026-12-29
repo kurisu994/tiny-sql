@@ -28,10 +28,12 @@ import type {
   SchemaMeta,
   StoredConnection,
   TableMeta,
+  TriggerMeta,
 } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
+import { useSessionStore } from "@/stores/session-store";
 
-const EXPLORER_MIN_WIDTH = 196;
+const EXPLORER_MIN_WIDTH = 216;
 const EXPLORER_MAX_WIDTH = 420;
 const EXPLORER_DEFAULT_WIDTH = 256;
 
@@ -52,6 +54,8 @@ export interface ObjectExplorerProps {
   columnsByTable: Record<string, ColumnMeta[]>;
   indexesByTable: Record<string, IndexMeta[]>;
   constraintsByTable: Record<string, ConstraintMeta[]>;
+  /** 可选表级触发器映射；缺省自动订阅 sessionStore.triggersByTable */
+  triggersByTable?: Record<string, TriggerMeta[]>;
   loadingColumns: boolean;
   refreshingMetadata: boolean;
   loadingData: boolean;
@@ -95,6 +99,7 @@ export function ObjectExplorer({
   columnsByTable,
   indexesByTable,
   constraintsByTable,
+  triggersByTable,
   loadingColumns,
   refreshingMetadata,
   loadingData,
@@ -115,6 +120,8 @@ export function ObjectExplorer({
   onRefreshMetadata,
 }: ObjectExplorerProps) {
   const [width, setWidth] = useState(EXPLORER_DEFAULT_WIDTH);
+  const storeTriggersByTable = useSessionStore((s) => s.triggersByTable);
+  const resolvedTriggersByTable = triggersByTable ?? storeTriggersByTable;
 
   const connected = status === "connected";
   const readOnly = isReadOnly(connection);
@@ -149,6 +156,9 @@ export function ObjectExplorer({
   const expandedConstraints = expandedTable
     ? (constraintsByTable[expandedTable] ?? [])
     : [];
+  const expandedTriggers = expandedTable
+    ? (resolvedTriggersByTable[expandedTable] ?? [])
+    : [];
 
   function renderTableTree(databaseName: string, schemaName: string | null) {
     return (
@@ -160,6 +170,7 @@ export function ObjectExplorer({
         columns={tableColumns}
         indexes={expandedIndexes}
         constraints={expandedConstraints}
+        triggers={expandedTriggers}
         activeTableScope={activeTableScope}
         databaseName={databaseName}
         schemaName={schemaName}
@@ -175,7 +186,7 @@ export function ObjectExplorer({
     <div className="relative flex min-h-0 shrink-0" style={{ width }}>
       <aside
         aria-label="数据库对象浏览器"
-        className="flex min-h-0 flex-1 flex-col border-r border-sidebar-border bg-sidebar"
+        className="flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar"
       >
         <div className="shrink-0 border-b border-sidebar-border px-2 pt-2 pb-1.5">
           {connected && (
@@ -192,8 +203,8 @@ export function ObjectExplorer({
             />
           )}
 
-          <div className="flex items-center justify-between gap-1">
-            <span className="truncate pl-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
+          <div className="flex min-w-0 items-center justify-between gap-1">
+            <span className="min-w-0 flex-1 truncate pl-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
               数据库对象
             </span>
             <div className="flex shrink-0 items-center gap-0.5">

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // jsdom 无布局高度，Virtuoso 不会渲染行；mock 为简单列表逐行渲染 itemContent
@@ -12,7 +12,8 @@ vi.mock("react-virtuoso", () => ({
   }) => <div>{data.map((item, i) => itemContent(i, item))}</div>,
 }));
 
-import { EditableTable } from "@/components/editable-table";
+import { EditableTable, type EditableTableProps } from "@/components/editable-table";
+import { isMacPlatform } from "@/components/shared/shortcut-manager";
 import type { RowSet } from "@/lib/tauri-api";
 import type { PendingEdit } from "@/stores/session-store";
 
@@ -25,11 +26,14 @@ const rowSet: RowSet = {
   truncated: false,
 };
 
-function renderTable(pendingEdits: PendingEdit[] = []) {
+function renderTable(
+  pendingEdits: PendingEdit[] = [],
+  extraProps: Partial<EditableTableProps> = {},
+) {
   const onCellEdit = vi.fn();
   const onToggleDelete = vi.fn();
   const onAddRow = vi.fn();
-  render(
+  const view = render(
     <EditableTable
       rowSet={rowSet}
       connectionId="c1"
@@ -38,9 +42,10 @@ function renderTable(pendingEdits: PendingEdit[] = []) {
       onCellEdit={onCellEdit}
       onToggleDelete={onToggleDelete}
       onAddRow={onAddRow}
+      {...extraProps}
     />,
   );
-  return { onCellEdit, onToggleDelete, onAddRow };
+  return { ...view, onCellEdit, onToggleDelete, onAddRow };
 }
 
 beforeEach(() => {
@@ -211,5 +216,172 @@ describe("EditableTable（FR-250）", () => {
     fireEvent.change(input, { target: { value: "beta2" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onCellEdit).toHaveBeenCalledWith('"2"', "name", "beta2");
+  });
+
+  it("R2：CellInspector 支持多行文本与 JSON 校验/格式化/置 NULL 同步写回，且 textarea 内按键不触发网格快捷键", () => {
+    const { onCellEdit } = renderTable();
+    const noteCell = screen.getByTitle("n2");
+    fireEvent.click(noteCell);
+    fireEvent.click(screen.getByRole("button", { name: "检查器编辑" }));
+
+    const textarea = screen.getByLabelText("单元格编辑区") as HTMLTextAreaElement;
+    expect(textarea.value).toBe("n2");
+
+    // 输入非法 JSON 提示语法错误，且仍同步写回 dirty
+    fireEvent.change(textarea, { target: { value: '{"k":' } });
+    expect(screen.getByText(/JSON 语法错误/)).toBeInTheDocument();
+    expect(onCellEdit).toHaveBeenLastCalledWith('"2"', "note", '{"k":');
+    const beautifyBtn = screen.getByRole("button", { name: "格式化 JSON" });
+    expect(beautifyBtn).toBeDisabled();
+
+    // 在 textarea 内按空格或 Cmd/Ctrl+A 不应触发网格快捷键或关闭/干扰
+    fireEvent.keyDown(textarea, { key: " " });
+    expect(screen.getByLabelText("单元格编辑区")).toBeInTheDocument();
+
+    // 改为合法 JSON，校验通过并支持格式化美化
+    fireEvent.change(textarea, { target: { value: '{"b":2,"a":1}' } });
+    expect(screen.getByText("JSON 语法有效")).toBeInTheDocument();
+    expect(beautifyBtn).not.toBeDisabled();
+    fireEvent.click(beautifyBtn);
+    expect(onCellEdit).toHaveBeenLastCalledWith(
+      '"2"',
+      "note",
+      '{\n  "b": 2,\n  "a": 1\n}',
+    );
+
+    // 置为 NULL 写回 null
+    fireEvent.click(screen.getByRole("button", { name: "置为 NULL" }));
+    expect(onCellEdit).toHaveBeenLastCalledWith('"2"', "note", null);
+  });
+
+  it("R2：submitting、readOnly、已删除行与已有行主键列锁定检查器与内联输入", () => {
+    // 1. submitting 锁定
+    const { rerender } = renderTable([], { submitting: true });
+    fireEvent.doubleClick(screen.getByTitle("alpha"));
+    expect(screen.queryByDisplayValue("alpha")).toBeNull();
+
+    fireEvent.click(screen.getByTitle("alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "检查器编辑" }));
+    expect(screen.queryByLabelText("单元格编辑区")).toBeNull();
+    expect(screen.getByText("正在提交变更，暂不可编辑")).toBeInTheDocument();
+
+    // 2. readOnly 锁定
+    rerender(
+      <EditableTable
+        rowSet={rowSet}
+        connectionId="c1"
+        pkColumns={["id"]}
+        pendingEdits={[]}
+        onCellEdit={vi.fn()}
+        onToggleDelete={vi.fn()}
+        onAddRow={vi.fn()}
+        readOnly={true}
+      />,
+    );
+    fireEvent.doubleClick(screen.getByTitle("alpha"));
+    expect(screen.queryByDisplayValue("alpha")).toBeNull();
+    expect(screen.queryByLabelText("单元格编辑区")).toBeNull();
+    expect(screen.getByText("当前连接处于只读模式")).toBeInTheDocument();
+
+    // 3. 已有行主键列锁定检查器编辑
+    rerender(
+      <EditableTable
+        rowSet={rowSet}
+        connectionId="c1"
+        pkColumns={["id"]}
+        pendingEdits={[]}
+        onCellEdit={vi.fn()}
+        onToggleDelete={vi.fn()}
+        onAddRow={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTitle("1"));
+    expect(screen.queryByLabelText("单元格编辑区")).toBeNull();
+    expect(screen.getByText("主键列不可修改")).toBeInTheDocument();
+  });
+
+  it("R1：支持多行选中（含新增草稿行与已修改单元格）并按方言复制为 INSERT / JSON", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const isMac = isMacPlatform();
+    const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+    const edits: PendingEdit[] = [
+      {
+        rowKey: '"1"',
+        kind: "update",
+        original: { id: "1", name: "alpha", note: null },
+        values: { name: "alpha_dirty" },
+      },
+      {
+        rowKey: "__new_1",
+        kind: "insert",
+        original: null,
+        values: { id: "9", name: "new_row" },
+      },
+    ];
+
+    renderTable(edits, {
+      driver: "mysql",
+      database: "app",
+      tableName: "users",
+    });
+
+    const cell = screen.getByTitle("alpha_dirty");
+    fireEvent.click(cell);
+    fireEvent.keyDown(cell, { key: "a", ...mod });
+    expect(screen.getByText("已选 3 行")).toBeInTheDocument();
+
+    fireEvent.keyDown(cell, { key: "i", shiftKey: true, ...mod });
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledTimes(1));
+    expect(writeTextMock.mock.calls[0][0]).toBe(
+      [
+        "INSERT INTO `app`.`users` (`id`, `name`, `note`) VALUES ('1', 'alpha_dirty', NULL);",
+        "INSERT INTO `app`.`users` (`id`, `name`, `note`) VALUES ('2', 'beta', 'n2');",
+        "INSERT INTO `app`.`users` (`id`, `name`, `note`) VALUES ('9', 'new_row', NULL);",
+      ].join("\n"),
+    );
+  });
+
+  it("回归：submitting=true 时禁用并拦截新增行与删除行按钮；无 onOpenForeignKey 时检查器不渲染死链接跳转按钮", () => {
+    const drafts: PendingEdit[] = [
+      { rowKey: "__new_1", kind: "insert", original: null, values: { name: "x" } },
+    ];
+    const { onToggleDelete, onAddRow } = renderTable(drafts, {
+      submitting: true,
+      constraints: [
+        {
+          name: "fk_note",
+          constraintType: "FOREIGN KEY",
+          columns: ["note"],
+          reference: "notes(id)",
+        },
+      ],
+    });
+
+    const addBtn = screen.getByRole("button", { name: "+ 新增行" });
+    const removeDraftBtn = screen.getByRole("button", { name: "移除新增行" });
+    const deleteButtons = screen.getAllByRole("button", { name: "删除行" });
+
+    expect(addBtn).toBeDisabled();
+    expect(removeDraftBtn).toBeDisabled();
+    for (const btn of deleteButtons) {
+      expect(btn).toBeDisabled();
+    }
+
+    fireEvent.click(addBtn);
+    fireEvent.click(removeDraftBtn);
+    fireEvent.click(deleteButtons[0]);
+    expect(onAddRow).not.toHaveBeenCalled();
+    expect(onToggleDelete).not.toHaveBeenCalled();
+
+    // 打开存在外键约束的非 NULL 单元格检查器：因 EditableTable 未传入 onOpenForeignKey，不得渲染跳转按钮
+    fireEvent.click(screen.getByTitle("n2"));
+    fireEvent.click(screen.getByRole("button", { name: "检查器编辑" }));
+    expect(screen.getByText("外键引用")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /打开引用行/ })).toBeNull();
   });
 });

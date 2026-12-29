@@ -48,7 +48,7 @@ import {
   type StoredConnection,
 } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
-import { isTabDirty, type QueryTab } from "@/stores/session-store";
+import { isTabDirty, useSessionStore, type QueryTab } from "@/stores/session-store";
 
 export interface TabStripProps {
   connection: StoredConnection;
@@ -58,6 +58,7 @@ export interface TabStripProps {
   activeTab: QueryTab | null;
   onSelectTab: (tabId: string) => void;
   onNewTab: () => void;
+  onRenameTab?: (tabId: string, title: string) => void;
   onCloseTab: (tab: QueryTab) => void;
   onOpenFileDialog: () => void;
   onOpenRecentFile: (path: string) => void;
@@ -81,6 +82,7 @@ export function TabStrip({
   activeTab,
   onSelectTab,
   onNewTab,
+  onRenameTab,
   onCloseTab,
   onOpenFileDialog,
   onOpenRecentFile,
@@ -90,11 +92,36 @@ export function TabStrip({
   onRequestSnippetParams,
   onBlockedMessage,
 }: TabStripProps) {
+  const storeRenameTab = useSessionStore((s) => s.renameTab);
+  const effectiveRenameTab = onRenameTab ?? storeRenameTab;
   const [recentFiles, setRecentFiles] = useState<RecentFileEntry[]>([]);
   const [snippetsOpen, setSnippetsOpen] = useState(false);
   const [snippetDraftDirty, setSnippetDraftDirty] = useState(false);
   const snippetClosePendingRef = useRef(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const cancelRenameRef = useRef(false);
+
+  function startRenameTab(tab: QueryTab) {
+    if (tab.browse !== null) return;
+    cancelRenameRef.current = false;
+    setEditingTabId(tab.id);
+    setEditingTitle(tab.title);
+  }
+
+  function commitRenameTab(tab: QueryTab) {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      setEditingTabId(null);
+      return;
+    }
+    const next = editingTitle.trim();
+    setEditingTabId(null);
+    if (next && next !== tab.title) {
+      effectiveRenameTab(tab.id, next);
+    }
+  }
 
   /** 关闭收藏面板前统一拦截未保存草稿，防止 Esc / 点击外部静默丢弃用户输入 */
   async function requestCloseSnippets() {
@@ -205,7 +232,41 @@ export function TabStrip({
                   />
                 )}
 
-                <span className="truncate">{tab.title}</span>
+                {editingTabId === tab.id ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={editingTitle}
+                    aria-label={`重命名 ${tab.title}`}
+                    onChange={(e) => setEditingTitle(e.target.value)}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    onBlur={() => commitRenameTab(tab)}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        commitRenameTab(tab);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        cancelRenameRef.current = true;
+                        setEditingTabId(null);
+                      }
+                    }}
+                    className="h-5 min-w-16 flex-1 rounded bg-background px-1 text-xs font-medium text-foreground ring-1 ring-primary/50 outline-none"
+                  />
+                ) : (
+                  <span
+                    onDoubleClick={(e) => {
+                      if (tab.browse !== null) return;
+                      e.stopPropagation();
+                      startRenameTab(tab);
+                    }}
+                    className="truncate"
+                  >
+                    {tab.title}
+                  </span>
+                )}
 
                 {inTx && (
                   <Badge

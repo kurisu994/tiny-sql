@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { ExplainPanel } from "@/components/workbench/explain-panel";
 import { MultiResultView } from "@/components/workbench/multi-result-view";
 import { QueryActionBar } from "@/components/workbench/query-action-bar";
+import { extractTargetTableFromSql } from "@/lib/grid-copy";
 import type { AiAssistMode, AiTableSchema } from "@/lib/api/ai";
 import type { ExplainNode } from "@/lib/explain";
 import type {
@@ -240,7 +241,13 @@ export function QueryPane({
       {/* 结果展示区 */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
         {activeTab?.multiResults ? (
-          <MultiResultView tab={activeTab} connectionId={connection.id} />
+          <MultiResultView
+            tab={activeTab}
+            connectionId={connection.id}
+            driver={connection.driver}
+            database={boundDatabase}
+            schema={boundSchema}
+          />
         ) : activeTab?.browse ? (
           <BrowseView
             key={activeTab.id}
@@ -274,6 +281,12 @@ export function QueryPane({
                   connectionId={connection.id}
                   truncated={activeTab.rowSet.truncated}
                   showChartToggle={true}
+                  driver={connection.driver}
+                  database={boundDatabase}
+                  schema={boundSchema}
+                  tableName={
+                    boundTable ?? extractTargetTableFromSql(activeTab.sqlText)
+                  }
                 />
               </div>
             ) : (
@@ -386,9 +399,9 @@ function SqlEditorResizeHandle() {
           });
         }
       }}
-      className="group flex h-2 cursor-row-resize items-center justify-center bg-background outline-none"
+      className="group relative z-10 -my-1 flex h-2 cursor-row-resize items-center justify-center bg-transparent outline-none"
     >
-      <span className="h-0.5 w-10 rounded-full bg-border/80 transition-colors group-hover:bg-primary-accent/70 group-focus-visible:bg-primary-accent" />
+      <span className="h-0.5 w-10 rounded-full bg-transparent transition-colors group-hover:bg-primary-accent/70 group-focus-visible:bg-primary-accent" />
     </div>
   );
 }

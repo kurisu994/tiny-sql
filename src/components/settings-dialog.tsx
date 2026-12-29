@@ -183,7 +183,7 @@ export function SettingsDialog({
                   aria-selected={selected}
                   onClick={() => setActiveTab(item.id)}
                   className={cn(
-                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
+                    "flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring",
                     selected
                       ? "bg-primary text-primary-foreground shadow-2xs"
                       : "text-sidebar-foreground hover:bg-sidebar-accent",

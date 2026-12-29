@@ -7,7 +7,7 @@
 //!
 //! 文件布局（app data 目录）：
 //! - `security.json`：明文 KDF 元信息（Argon2id 参数 + 盐 + verifier），不含任何秘密；
-//! - `connections.enc` / `secrets.enc` / `history.enc` / `snippets.enc`：v1 纯密文或 v2 envelope JSON。
+//! - `connections.enc` / `secrets.enc` / `history.enc` / `snippets.enc` / `workbench_drafts.enc`：v1 纯密文或 v2 envelope JSON。
 //!
 //! 迁移安全（V2-R03）：先复制 `.bak`，再临时文件 + 原子替换；任一步失败用 `.bak`
 //! 回滚；`security.json` 最后写入作为「提交点」；启动时发现无主密码元信息但存在
@@ -32,6 +32,8 @@ const AI_API_KEY_SECRET: &str = "__tiny_sql_ai_api_key__";
 pub const HISTORY_FILENAME: &str = "history.enc";
 /// SQL 收藏夹加密存储文件名
 pub const SNIPPETS_FILENAME: &str = "snippets.enc";
+/// 工作台草稿加密存储文件名
+pub const WORKBENCH_DRAFTS_FILENAME: &str = "workbench_drafts.enc";
 /// 连接配置加密存储文件名
 pub const CONNECTIONS_FILENAME: &str = "connections.enc";
 
@@ -219,6 +221,7 @@ impl SecurityManager {
             SECRETS_FILENAME,
             HISTORY_FILENAME,
             SNIPPETS_FILENAME,
+            WORKBENCH_DRAFTS_FILENAME,
         ];
         let mut plaintexts: Vec<(PathBuf, String)> = Vec::new();
         for name in data_files {
@@ -337,7 +340,12 @@ impl SecurityManager {
             .ok_or("error.security.locked".to_string())?;
         drop(inner);
 
-        let data_files = [CONNECTIONS_FILENAME, HISTORY_FILENAME, SNIPPETS_FILENAME];
+        let data_files = [
+            CONNECTIONS_FILENAME,
+            HISTORY_FILENAME,
+            SNIPPETS_FILENAME,
+            WORKBENCH_DRAFTS_FILENAME,
+        ];
         let local_key_path = self.dir.join(crate::config::store::MASTER_KEY_FILENAME);
         let local_key = encryption::get_or_create_master_key(&local_key_path)?;
         let mut backed_up: Vec<PathBuf> = Vec::new();
@@ -424,6 +432,7 @@ impl SecurityManager {
             SECRETS_FILENAME,
             HISTORY_FILENAME,
             SNIPPETS_FILENAME,
+            WORKBENCH_DRAFTS_FILENAME,
             SECURITY_META_FILENAME,
         ] {
             let _ = std::fs::remove_file(self.dir.join(name));
@@ -571,6 +580,7 @@ fn recover_interrupted_migration(dir: &Path) {
         SECRETS_FILENAME,
         HISTORY_FILENAME,
         SNIPPETS_FILENAME,
+        WORKBENCH_DRAFTS_FILENAME,
     ] {
         let path = dir.join(name);
         let bak = backup_path(&path);
@@ -994,6 +1004,85 @@ mod tests {
             Some("sk-full-cycle")
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workbench_drafts_migrates_v1_v2_downgrades_and_resets_without_plaintext() {
+        let dir = temp_dir();
+        let manager = std::sync::Arc::new(SecurityManager::new(dir.clone()).unwrap());
+        let drafts =
+            crate::config::workbench_drafts::WorkbenchDraftStore::new(dir.clone(), manager.clone());
+        let sample_tab = crate::config::workbench_drafts::WorkbenchTabDraft {
+            id: "tab-1".to_string(),
+            title: "机密草稿".to_string(),
+            sql_text: "SELECT secret_token FROM audit_logs;".to_string(),
+            file_path: None,
+        };
+
+        // 1. Disabled 状态下写入 v1 密文，磁盘不可见明文
+        drafts
+            .save_for_connection("c1", Some("tab-1".to_string()), vec![sample_tab])
+            .unwrap();
+        let v1_raw = std::fs::read_to_string(dir.join(WORKBENCH_DRAFTS_FILENAME)).unwrap();
+        assert!(!encryption::is_v2_envelope(&v1_raw));
+        assert!(!v1_raw.contains("secret_token"));
+        assert!(!v1_raw.contains("机密草稿"));
+
+        // 2. 开启主密码：workbench_drafts.enc 迁移至 v2，仍无明文且 .bak 已清理
+        manager.setup_master_password("pw-draft").unwrap();
+        let v2_raw = std::fs::read_to_string(dir.join(WORKBENCH_DRAFTS_FILENAME)).unwrap();
+        assert!(encryption::is_v2_envelope(&v2_raw));
+        assert!(!v2_raw.contains("secret_token"));
+        assert!(!backup_path(&dir.join(WORKBENCH_DRAFTS_FILENAME)).exists());
+
+        // 3. 锁定状态下读写必须返回 error.security.locked
+        manager.lock();
+        assert_eq!(
+            drafts.load_for_connection("c1").unwrap_err(),
+            "error.security.locked"
+        );
+        assert_eq!(
+            drafts.clear_for_connection("c1").unwrap_err(),
+            "error.security.locked"
+        );
+
+        // 4. 关闭主密码：降级回 v1 并完整保留草稿
+        manager.disable_master_password("pw-draft").unwrap();
+        let downgraded = std::fs::read_to_string(dir.join(WORKBENCH_DRAFTS_FILENAME)).unwrap();
+        assert!(!encryption::is_v2_envelope(&downgraded));
+        assert!(!downgraded.contains("secret_token"));
+        let loaded = drafts.load_for_connection("c1").unwrap().unwrap();
+        assert_eq!(
+            loaded.tabs[0].sql_text,
+            "SELECT secret_token FROM audit_logs;"
+        );
+
+        // 5. reset_all 必须清理 workbench_drafts.enc
+        manager.reset_all().unwrap();
+        assert!(!dir.join(WORKBENCH_DRAFTS_FILENAME).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn interrupted_migration_recovers_workbench_drafts_from_bak() {
+        let dir = temp_dir();
+        let key_path = dir.join(crate::config::store::MASTER_KEY_FILENAME);
+        let local_key = encryption::get_or_create_master_key(&key_path).unwrap();
+        let v1_blob = encryption::encrypt_str(
+            &local_key,
+            r#"{"c1":{"connectionId":"c1","tabs":[],"updatedAt":"2026-01-01T00:00:00Z"}}"#,
+        )
+        .unwrap();
+        let drafts_path = dir.join(WORKBENCH_DRAFTS_FILENAME);
+        std::fs::write(&drafts_path, &v1_blob).unwrap();
+        std::fs::copy(&drafts_path, backup_path(&drafts_path)).unwrap();
+        std::fs::write(&drafts_path, "corrupted-v2-incomplete").unwrap();
+
+        let manager = SecurityManager::new(dir.clone()).unwrap();
+        assert_eq!(manager.status(), SecurityStatus::Disabled);
+        assert_eq!(std::fs::read_to_string(&drafts_path).unwrap(), v1_blob);
+        assert!(!backup_path(&drafts_path).exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

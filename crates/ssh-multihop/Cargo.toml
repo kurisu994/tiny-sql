@@ -13,3 +13,4 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 russh = { workspace = true }
+zeroize = "=1.8.1"

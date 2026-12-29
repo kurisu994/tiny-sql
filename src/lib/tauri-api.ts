@@ -15,7 +15,7 @@ export interface SshHopConfig {
   host: string;
   port: number;
   username: string;
-  authType: "password" | "privateKey" | "agent";
+  authType: "password" | "privateKey" | "agent" | "keyboardInteractive";
   password?: string | null;
   privateKeyPath?: string | null;
 }
@@ -153,12 +153,14 @@ export const ERROR_ZH: Record<string, string> = {
   "error.ssh.tunnel_lost": "SSH 隧道已断开（keepalive 超时）",
   "error.ssh.channel_dropped": "SSH 通道被对端关闭，请重连",
   "error.ssh.accept_loop_died": "SSH 隧道内部错误，请上报",
+  "error.ssh.auth_cancelled": "SSH 交互式认证已取消",
   "error.driver.connect_failed": "数据库连接失败",
   "error.driver.query_failed": "SQL 执行失败",
   "error.driver.invalid_sql": "SQL 不能为空或格式不合法",
   "error.driver.multiple_statements": "一次只能执行一条 SQL",
   "error.driver.write_requires_confirmation": "检测到写操作，需要二次确认",
   "error.driver.query_cancelled": "SQL 已取消",
+  "error.driver.query_timeout": "SQL 查询执行超时，已自动取消",
   "error.driver.invalid_identifier": "数据库名称或字符集配置不合法",
   "error.driver.database_switch_required": "需要先切换到目标 PostgreSQL 数据库",
   "error.driver.schema_required": "请选择 PostgreSQL Schema",
@@ -464,6 +466,14 @@ export interface ConstraintMeta {
   reference: string | null;
 }
 
+/** 触发器元信息（R5） */
+export interface TriggerMeta {
+  name: string;
+  event: string;
+  timing: string;
+  statement: string;
+}
+
 /** 单表结构概览（FR-263 ER 图用）：一次调用拿回整库的表 / 列 / 约束 */
 export interface TableOverview {
   name: string;
@@ -540,6 +550,32 @@ export const dbApi = {
       schema,
       table,
     }),
+  /** 获取服务端视图定义 DDL（R5） */
+  getViewDefinition: (
+    id: string,
+    database: string,
+    schema: string | null,
+    view: string,
+  ) =>
+    invoke<string | null>("db_get_view_definition", {
+      id,
+      database,
+      schema: schema ?? null,
+      view,
+    }),
+  /** 获取表级触发器元信息列表（R5） */
+  listTriggers: (
+    id: string,
+    database: string,
+    schema: string | null,
+    table: string,
+  ) =>
+    invoke<TriggerMeta[]>("db_list_triggers", {
+      id,
+      database,
+      schema: schema ?? null,
+      table,
+    }),
   schemaOverview: (id: string, database: string, schema: string | null) =>
     invoke<TableOverview[]>("db_schema_overview", { id, database, schema }),
   query: (id: string, sql: string, options: QueryOptions = {}) =>
@@ -561,6 +597,9 @@ export const dbApi = {
         schema: input.schema ?? null,
         table: input.table,
         filters: input.filters,
+        ...(input.rawWhere?.trim()
+          ? { rawWhere: input.rawWhere.trim() }
+          : {}),
         order: input.order ?? null,
         limit: input.limit ?? null,
         offset: input.offset ?? null,
@@ -663,7 +702,7 @@ export const dbApi = {
     }),
 };
 
-/** 浏览表数据的筛选操作符（FR-242；与后端 FilterOp 一致） */
+/** 浏览表数据的筛选操作符（FR-242 / R3；与后端 FilterOp 一致） */
 export type FilterOp =
   | "eq"
   | "notEq"
@@ -674,7 +713,9 @@ export type FilterOp =
   | "like"
   | "notLike"
   | "isNull"
-  | "isNotNull";
+  | "isNotNull"
+  | "in"
+  | "notIn";
 
 export interface TableFilter {
   column: string;
@@ -693,6 +734,7 @@ export interface BrowseTableInput {
   schema?: string | null;
   table: string;
   filters: TableFilter[];
+  rawWhere?: string | null;
   order?: TableOrder | null;
   limit?: number | null;
   offset?: number | null;
@@ -1069,3 +1111,9 @@ export {
   type AiColumnSchema,
   type AiTableSchema,
 } from "@/lib/api/ai";
+export {
+  workbenchDraftsApi,
+  type ConnectionWorkbenchDrafts,
+  type SaveWorkbenchDraftsInput,
+  type WorkbenchTabDraft,
+} from "@/lib/api/workbench-drafts";

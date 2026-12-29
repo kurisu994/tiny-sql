@@ -11,6 +11,7 @@ pub mod ai;
 pub mod commands;
 pub mod config;
 pub mod security;
+pub mod ssh_challenge;
 pub mod state;
 pub mod tofu;
 
@@ -82,9 +83,9 @@ pub fn run() {
                         .build(),
                 )?;
             }
-            // 初始化主密码安全管理、连接配置加密存储、SQL 历史、收藏夹与 SSH 信任库
+            // 初始化主密码安全管理、连接配置加密存储、SQL 历史、收藏夹、工作台草稿与 SSH 信任库
             // （security.json / master.key / connections.enc / history.enc /
-            // snippets.enc / known_hosts.json 都落在 app data 目录）
+            // snippets.enc / workbench_drafts.enc / known_hosts.json 都落在 app data 目录）
             let app_data_dir = app.path().app_data_dir()?;
             let security = std::sync::Arc::new(
                 security::SecurityManager::new(app_data_dir.clone())
@@ -96,6 +97,10 @@ pub fn run() {
                 config::history::HistoryStore::new(app_data_dir.clone(), security.clone());
             let snippets =
                 config::snippets::SnippetStore::new(app_data_dir.clone(), security.clone());
+            let workbench_drafts = config::workbench_drafts::WorkbenchDraftStore::new(
+                app_data_dir.clone(),
+                security.clone(),
+            );
             let recent_files = config::recent_files::RecentFilesStore::new(app_data_dir.clone());
             let known_hosts = config::ssh_known_hosts::SshKnownHostsStore::new(app_data_dir);
             app.manage(state::AppState::new(
@@ -104,6 +109,7 @@ pub fn run() {
                 security,
                 history,
                 snippets,
+                workbench_drafts,
                 recent_files,
             ));
             Ok(())
@@ -126,6 +132,8 @@ pub fn run() {
             commands::query::db_list_columns,
             commands::query::db_list_indexes,
             commands::query::db_list_constraints,
+            commands::query::db_get_view_definition,
+            commands::query::db_list_triggers,
             commands::query::db_schema_overview,
             commands::query::db_query,
             commands::query::db_query_cancel,
@@ -150,6 +158,7 @@ pub fn run() {
             commands::ssh::ssh_known_hosts_remove,
             commands::ssh::ssh_config_list_hosts,
             commands::ssh::ssh_config_resolve_host,
+            commands::ssh::ssh_keyboard_interactive_response,
             commands::security::security_status,
             commands::security::security_setup,
             commands::security::security_unlock,
@@ -162,6 +171,9 @@ pub fn run() {
             commands::snippets::snippet_list,
             commands::snippets::snippet_upsert,
             commands::snippets::snippet_delete,
+            commands::workbench_drafts::workbench_drafts_load,
+            commands::workbench_drafts::workbench_drafts_save,
+            commands::workbench_drafts::workbench_drafts_clear,
             commands::history::history_list,
             commands::history::history_clear,
             commands::export::db_export_query,
@@ -178,6 +190,8 @@ pub fn run() {
             commands::ai::ai_get_key_status,
             commands::ai::ai_set_api_key,
             commands::ai::ai_assist,
+            commands::ai::ai_list_models,
+            commands::ai::ai_test_connection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

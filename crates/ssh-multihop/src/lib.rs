@@ -17,7 +17,9 @@
 //! russh 0.54 的多跳实现移植自 redis-desktop-client 的 `ssh_tunnel.rs`，
 //! 剥离了 Tauri/known_hosts 耦合。
 
-use russh::client::{self, AuthResult, Config, DisconnectReason, Handle, Handler};
+use russh::client::{
+    self, AuthResult, Config, DisconnectReason, Handle, Handler, KeyboardInteractiveAuthResponse,
+};
 use russh::keys::{load_secret_key, ssh_key, PrivateKeyWithHashAlg};
 use russh::Channel;
 use std::future::Future;
@@ -33,6 +35,7 @@ use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
+use zeroize::Zeroizing;
 
 mod agent;
 pub mod ssh_config;
@@ -84,6 +87,8 @@ pub enum SshAuth {
     },
     /// 使用本机 SSH Agent 公钥签名握手（Unix 读 SSH_AUTH_SOCK；Windows 走 named pipe / Pageant）
     Agent,
+    /// RFC 4256 交互式认证（JumpServer / Teleport / PAM + TOTP 等多轮挑战）；不持久化任何凭据
+    KeyboardInteractive,
 }
 
 /// SSH keepalive 运行参数。
@@ -140,6 +145,9 @@ pub enum SshTunnelError {
     /// 认证失败（密码错 / 私钥无权限）
     #[error("error.ssh.auth_failed (hop {hop_index})")]
     AuthFailed { hop_index: usize },
+    /// 用户取消交互式认证（OTP / 2FA）或等待超时
+    #[error("error.ssh.auth_cancelled (hop {hop_index})")]
+    AuthCancelled { hop_index: usize },
     /// 私钥 passphrase 错
     #[error("error.ssh.invalid_passphrase (hop {hop_index})")]
     InvalidPassphrase { hop_index: usize },
@@ -186,6 +194,7 @@ impl SshTunnelError {
             Self::NoHops => "error.ssh.no_hops",
             Self::ConnectFailed { .. } => "error.ssh.connect_failed",
             Self::AuthFailed { .. } => "error.ssh.auth_failed",
+            Self::AuthCancelled { .. } => "error.ssh.auth_cancelled",
             Self::InvalidPassphrase { .. } => "error.ssh.invalid_passphrase",
             Self::KeyNotFound { .. } => "error.ssh.key_not_found",
             Self::ChannelOpenFailed { .. } => "error.ssh.channel_open_failed",
@@ -206,6 +215,7 @@ impl SshTunnelError {
             Self::NoHops | Self::LocalListenFailed => None,
             Self::ConnectFailed { hop_index, .. }
             | Self::AuthFailed { hop_index }
+            | Self::AuthCancelled { hop_index }
             | Self::InvalidPassphrase { hop_index }
             | Self::KeyNotFound { hop_index }
             | Self::ChannelOpenFailed { hop_index, .. }
@@ -288,8 +298,49 @@ pub type HostKeyVerifier = Arc<
     dyn Fn(HostKeyQuery) -> Pin<Box<dyn Future<Output = HostKeyDecision> + Send>> + Send + Sync,
 >;
 
+/// RFC 4256 交互式认证单条提示项
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardInteractivePrompt {
+    /// 服务端下发的提示文案（如 `"Verification code: "` / `"Password: "`）
+    pub prompt: String,
+    /// 是否允许回显明文；`false` 时前端应使用掩码输入框
+    pub echo: bool,
+}
+
+/// 交互式认证挑战请求 —— 传给上层注入的 [`KeyboardInteractiveCallback`]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardInteractiveRequest {
+    /// 触发挑战的跳板序号（从 0 开始）
+    pub hop_index: usize,
+    /// 跳板主机地址
+    pub host: String,
+    /// 跳板端口
+    pub port: u16,
+    /// 认证用户名
+    pub username: String,
+    /// 服务端提供的认证名称（可为空）
+    pub name: String,
+    /// 服务端提供的引导说明（可为空）
+    pub instructions: String,
+    /// 本轮待回答提示列表
+    pub prompts: Vec<KeyboardInteractivePrompt>,
+}
+
+/// 交互式认证回调响应：`None` 表示用户取消；`Some` 为各提示对应的内存清零敏感答案
+pub type KeyboardInteractiveResponse = Option<Vec<Zeroizing<String>>>;
+
+/// 交互式认证回调：由上层注入，内部弹出 OTP / 2FA 交互窗并等待用户输入。
+/// 返回 boxed future 以保持无 Tauri 耦合且不引入 async-trait 依赖。
+pub type KeyboardInteractiveCallback = Arc<
+    dyn Fn(
+            KeyboardInteractiveRequest,
+        ) -> Pin<Box<dyn Future<Output = KeyboardInteractiveResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// 建立 / 运行隧道所需的回调上下文。保持 ssh-multihop 不依赖 Tauri：
-/// 上层把「状态上报」「host key 校验」等以闭包注入。
+/// 上层把「状态上报」「host key 校验」「交互式认证」等以闭包注入。
 #[derive(Clone, Default)]
 pub struct TunnelContext {
     /// 跳状态回调（keepalive 断开等）；None = 不上报。
@@ -299,6 +350,8 @@ pub struct TunnelContext {
     /// host key 校验器；None = 接受任意 key，仅限自动化测试等受信环境，
     /// 应用内的连接路径（含测试连接）一律注入。
     pub verifier: Option<HostKeyVerifier>,
+    /// keyboard-interactive 挑战回调；None 时遇到非空提示直接返回 `AuthFailed`。
+    pub keyboard_interactive_cb: Option<KeyboardInteractiveCallback>,
     /// russh keepalive 参数；默认 60s / 连续 3 次。
     pub keepalive: KeepaliveConfig,
 }
@@ -668,6 +721,7 @@ pub async fn open(
         first,
         0,
         &ctx.verifier,
+        &ctx.keyboard_interactive_cb,
         first_reporter.clone(),
     )
     .await?;
@@ -692,6 +746,7 @@ pub async fn open(
             next_hop,
             hop_index,
             &ctx.verifier,
+            &ctx.keyboard_interactive_cb,
             runtime_reporter.clone(),
         )
         .await?;
@@ -874,6 +929,7 @@ async fn connect_and_auth<S>(
     hop: &SshHop,
     hop_index: usize,
     verifier: &Option<HostKeyVerifier>,
+    keyboard_interactive_cb: &Option<KeyboardInteractiveCallback>,
     runtime_reporter: SessionRuntimeReporter,
 ) -> Result<Handle<TunnelHandler>, SshTunnelError>
 where
@@ -900,14 +956,15 @@ where
             });
         }
     };
-    authenticate_hop(session, hop, hop_index).await
+    authenticate_hop(session, hop, hop_index, keyboard_interactive_cb).await
 }
 
-/// 对一个 SSH session 执行该跳的认证（密码 / 私钥 / Agent），`hop_index` 用于错误归因
+/// 对一个 SSH session 执行该跳的认证（密码 / 私钥 / Agent / 交互式），`hop_index` 用于错误归因
 async fn authenticate_hop(
     mut session: Handle<TunnelHandler>,
     hop: &SshHop,
     hop_index: usize,
+    keyboard_interactive_cb: &Option<KeyboardInteractiveCallback>,
 ) -> Result<Handle<TunnelHandler>, SshTunnelError> {
     let result: AuthResult = match &hop.auth {
         SshAuth::Password(pwd) => session
@@ -945,6 +1002,76 @@ async fn authenticate_hop(
         }
         SshAuth::Agent => {
             return agent::authenticate_with_agent(session, hop.username.clone(), hop_index).await;
+        }
+        SshAuth::KeyboardInteractive => {
+            let mut resp = session
+                .authenticate_keyboard_interactive_start(hop.username.clone(), None::<String>)
+                .await
+                .map_err(|_| SshTunnelError::AuthFailed { hop_index })?;
+
+            loop {
+                match resp {
+                    KeyboardInteractiveAuthResponse::Success => return Ok(session),
+                    KeyboardInteractiveAuthResponse::Failure { .. } => {
+                        return Err(SshTunnelError::AuthFailed { hop_index });
+                    }
+                    KeyboardInteractiveAuthResponse::InfoRequest {
+                        name,
+                        instructions,
+                        prompts,
+                    } => {
+                        if prompts.is_empty() {
+                            // RFC 4256 允许服务端发送空 prompts 轮次（如仅展示公告/横幅），
+                            // 此时直接回传空数组，不打扰用户。
+                            resp = session
+                                .authenticate_keyboard_interactive_respond(Vec::new())
+                                .await
+                                .map_err(|_| SshTunnelError::AuthFailed { hop_index })?;
+                            continue;
+                        }
+
+                        let Some(cb) = keyboard_interactive_cb else {
+                            return Err(SshTunnelError::AuthFailed { hop_index });
+                        };
+
+                        let expected_len = prompts.len();
+                        let req = KeyboardInteractiveRequest {
+                            hop_index,
+                            host: hop.host.clone(),
+                            port: hop.port,
+                            username: hop.username.clone(),
+                            name,
+                            instructions,
+                            prompts: prompts
+                                .into_iter()
+                                .map(|p| KeyboardInteractivePrompt {
+                                    prompt: p.prompt,
+                                    echo: p.echo,
+                                })
+                                .collect(),
+                        };
+
+                        let Some(mut answers) = cb(req).await else {
+                            return Err(SshTunnelError::AuthCancelled { hop_index });
+                        };
+                        if answers.len() != expected_len {
+                            return Err(SshTunnelError::AuthFailed { hop_index });
+                        }
+
+                        // 将 Zeroizing<String> 原地移出供 russh 发送，随后清零并释放原容器
+                        let plain_answers: Vec<String> = answers
+                            .iter_mut()
+                            .map(|z| std::mem::take(&mut **z))
+                            .collect();
+                        drop(answers);
+
+                        resp = session
+                            .authenticate_keyboard_interactive_respond(plain_answers)
+                            .await
+                            .map_err(|_| SshTunnelError::AuthFailed { hop_index })?;
+                    }
+                }
+            }
         }
     };
 
@@ -1019,6 +1146,10 @@ mod tests {
             SshTunnelError::AgentUnavailable { hop_index: 0 }.i18n_key(),
             "error.ssh.agent_unavailable"
         );
+        assert_eq!(
+            SshTunnelError::AuthCancelled { hop_index: 0 }.i18n_key(),
+            "error.ssh.auth_cancelled"
+        );
     }
 
     #[test]
@@ -1045,6 +1176,10 @@ mod tests {
         assert_eq!(
             SshTunnelError::AgentUnavailable { hop_index: 2 }.hop_index(),
             Some(2)
+        );
+        assert_eq!(
+            SshTunnelError::AuthCancelled { hop_index: 3 }.hop_index(),
+            Some(3)
         );
     }
 
@@ -1152,5 +1287,295 @@ mod tests {
         let hops: Vec<SshHop> = Vec::new();
         let ctx = TunnelContext::default();
         assert_send(call_open(&hops, "127.0.0.1", &ctx));
+    }
+
+    mod keyboard_interactive_tests {
+        use super::*;
+        use russh::keys::ssh_key::{rand_core::OsRng, Algorithm, PrivateKey};
+        use russh::server::{self, Auth, Msg, Response, Server as _, Session};
+        use russh::ChannelId;
+        use std::borrow::Cow;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Clone)]
+        struct MockKeyboardInteractiveServer {
+            round: Arc<AtomicUsize>,
+            captured_answers: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+            include_empty_round: bool,
+        }
+
+        impl server::Server for MockKeyboardInteractiveServer {
+            type Handler = Self;
+            fn new_client(&mut self, _: Option<SocketAddr>) -> Self {
+                Self {
+                    round: Arc::new(AtomicUsize::new(0)),
+                    captured_answers: self.captured_answers.clone(),
+                    include_empty_round: self.include_empty_round,
+                }
+            }
+        }
+
+        impl server::Handler for MockKeyboardInteractiveServer {
+            type Error = russh::Error;
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                _user: &str,
+                _submethods: &str,
+                response: Option<Response<'a>>,
+            ) -> Result<Auth, Self::Error> {
+                if let Some(resp) = response {
+                    let values: Vec<String> = resp
+                        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+                        .collect();
+                    self.captured_answers.lock().unwrap().push(values);
+                }
+
+                let step = self.round.fetch_add(1, AtomicOrdering::SeqCst);
+                match (self.include_empty_round, step) {
+                    (true, 0) => Ok(Auth::Partial {
+                        name: Cow::Borrowed("JumpServer"),
+                        instructions: Cow::Borrowed("Welcome banner"),
+                        prompts: Cow::Borrowed(&[]),
+                    }),
+                    (true, 1) | (false, 0) => Ok(Auth::Partial {
+                        name: Cow::Borrowed("2FA"),
+                        instructions: Cow::Borrowed("Enter OTP and confirm"),
+                        prompts: Cow::Borrowed(&[
+                            (Cow::Borrowed("Verification code: "), false),
+                            (Cow::Borrowed("Confirm reason: "), true),
+                        ]),
+                    }),
+                    (true, 2) | (false, 1) => {
+                        let answers = self.captured_answers.lock().unwrap();
+                        let last = answers.last().cloned().unwrap_or_default();
+                        if last == vec!["654321".to_string(), "deploy".to_string()] {
+                            Ok(Auth::Partial {
+                                name: Cow::Borrowed("Secondary PIN"),
+                                instructions: Cow::Borrowed("Input hardware PIN"),
+                                prompts: Cow::Borrowed(&[(Cow::Borrowed("PIN: "), false)]),
+                            })
+                        } else {
+                            Ok(Auth::reject())
+                        }
+                    }
+                    _ => {
+                        let answers = self.captured_answers.lock().unwrap();
+                        let last = answers.last().cloned().unwrap_or_default();
+                        if last == vec!["9988".to_string()] {
+                            Ok(Auth::Accept)
+                        } else {
+                            Ok(Auth::reject())
+                        }
+                    }
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<Msg>,
+                _session: &mut Session,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn channel_eof(
+                &mut self,
+                _channel: ChannelId,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        async fn spawn_ki_server(
+            include_empty_round: bool,
+        ) -> (
+            SocketAddr,
+            Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+            JoinHandle<()>,
+        ) {
+            let config = Arc::new(server::Config {
+                auth_rejection_time: Duration::from_millis(10),
+                keys: vec![PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap()],
+                ..Default::default()
+            });
+            let captured_answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut server = MockKeyboardInteractiveServer {
+                round: Arc::new(AtomicUsize::new(0)),
+                captured_answers: captured_answers.clone(),
+                include_empty_round,
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let task = tokio::spawn(async move {
+                while let Ok((stream, peer)) = listener.accept().await {
+                    let handler = server.new_client(Some(peer));
+                    let cfg = config.clone();
+                    tokio::spawn(async move {
+                        let _ = server::run_stream(cfg, stream, handler).await;
+                    });
+                }
+            });
+
+            (addr, captured_answers, task)
+        }
+
+        #[tokio::test]
+        async fn multi_round_echo_and_empty_prompt_round_succeed() {
+            let (addr, captured_answers, server_task) = spawn_ki_server(true).await;
+            let seen_requests = Arc::new(std::sync::Mutex::new(
+                Vec::<KeyboardInteractiveRequest>::new(),
+            ));
+            let seen_clone = seen_requests.clone();
+
+            let cb: KeyboardInteractiveCallback = Arc::new(move |req| {
+                seen_clone.lock().unwrap().push(req.clone());
+                Box::pin(async move {
+                    if req.prompts.len() == 2 {
+                        Some(vec![
+                            Zeroizing::new("654321".to_string()),
+                            Zeroizing::new("deploy".to_string()),
+                        ])
+                    } else {
+                        Some(vec![Zeroizing::new("9988".to_string())])
+                    }
+                })
+            });
+
+            let ctx = TunnelContext {
+                keyboard_interactive_cb: Some(cb),
+                ..Default::default()
+            };
+            let hop = SshHop {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: "ops".to_string(),
+                auth: SshAuth::KeyboardInteractive,
+            };
+            let tunnel = open(&[hop], "127.0.0.1", 3306, &ctx).await.unwrap();
+            assert_eq!(tunnel.local_addr().ip().to_string(), "127.0.0.1");
+
+            // 空 prompt 轮次不应触发前端回调，只触发了 2 个非空提示轮次
+            let reqs = seen_requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0].hop_index, 0);
+            assert_eq!(reqs[0].username, "ops");
+            assert_eq!(reqs[0].name, "2FA");
+            assert_eq!(reqs[0].instructions, "Enter OTP and confirm");
+            assert_eq!(
+                reqs[0].prompts,
+                vec![
+                    KeyboardInteractivePrompt {
+                        prompt: "Verification code: ".to_string(),
+                        echo: false,
+                    },
+                    KeyboardInteractivePrompt {
+                        prompt: "Confirm reason: ".to_string(),
+                        echo: true,
+                    },
+                ]
+            );
+            assert_eq!(reqs[1].prompts[0].prompt, "PIN: ");
+            assert!(!reqs[1].prompts[0].echo);
+
+            // 服务端应收到第 0 轮空回答以及后续两轮非空回答
+            let server_answers = captured_answers.lock().unwrap();
+            assert_eq!(server_answers.len(), 3);
+            assert!(server_answers[0].is_empty());
+            assert_eq!(server_answers[1], vec!["654321", "deploy"]);
+            assert_eq!(server_answers[2], vec!["9988"]);
+
+            drop(tunnel);
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn cancel_callback_returns_auth_cancelled() {
+            let (addr, _captured, server_task) = spawn_ki_server(false).await;
+            let cb: KeyboardInteractiveCallback = Arc::new(|_req| Box::pin(async { None }));
+            let ctx = TunnelContext {
+                keyboard_interactive_cb: Some(cb),
+                ..Default::default()
+            };
+            let hop = SshHop {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: "ops".to_string(),
+                auth: SshAuth::KeyboardInteractive,
+            };
+
+            let err = match open(&[hop], "127.0.0.1", 3306, &ctx).await {
+                Ok(_) => panic!("取消交互认证应返回 AuthCancelled"),
+                Err(e) => e,
+            };
+            assert!(matches!(
+                err,
+                SshTunnelError::AuthCancelled { hop_index: 0 }
+            ));
+            assert_eq!(err.i18n_key(), "error.ssh.auth_cancelled");
+
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn answer_count_mismatch_returns_auth_failed() {
+            let (addr, _captured, server_task) = spawn_ki_server(false).await;
+            // 服务端发 2 个提示，回调只回 1 个答案
+            let cb: KeyboardInteractiveCallback =
+                Arc::new(|_req| Box::pin(async { Some(vec![Zeroizing::new("only-one".into())]) }));
+            let ctx = TunnelContext {
+                keyboard_interactive_cb: Some(cb),
+                ..Default::default()
+            };
+            let hop = SshHop {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: "ops".to_string(),
+                auth: SshAuth::KeyboardInteractive,
+            };
+
+            let err = match open(&[hop], "127.0.0.1", 3306, &ctx).await {
+                Ok(_) => panic!("回答数量不匹配应返回 AuthFailed"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, SshTunnelError::AuthFailed { hop_index: 0 }));
+
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn missing_callback_returns_auth_failed() {
+            let (addr, _captured, server_task) = spawn_ki_server(false).await;
+            let hop = SshHop {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                username: "ops".to_string(),
+                auth: SshAuth::KeyboardInteractive,
+            };
+
+            let err = match open(&[hop], "127.0.0.1", 3306, &TunnelContext::default()).await {
+                Ok(_) => panic!("缺少回调应返回 AuthFailed"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, SshTunnelError::AuthFailed { hop_index: 0 }));
+
+            server_task.abort();
+        }
+
+        #[test]
+        fn keyboard_interactive_variant_carries_no_secret_fields() {
+            let hop = SshHop {
+                host: "bastion.internal".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth: SshAuth::KeyboardInteractive,
+            };
+            // SshAuth::KeyboardInteractive 为无字段变体，确保不会在配置或调试转储中持有 OTP/口令
+            let debug_repr = format!("{:?}", hop);
+            assert!(debug_repr.contains("KeyboardInteractive"));
+            assert!(!debug_repr.contains("Password("));
+        }
     }
 }

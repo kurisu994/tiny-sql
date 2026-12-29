@@ -166,21 +166,25 @@ export function ConnectionForm({
     setTest((prev) => (prev.kind === "idle" ? prev : { kind: "idle" }));
   };
 
-  const toInput = (): ConnectionInput => ({
-    name: form.name,
-    driver,
-    host: form.host,
-    port: Number(form.port),
-    user: form.user,
-    password: form.password,
-    database: form.database,
-    ssh,
-    ssl,
-    advanced,
-    readOnly,
-    env,
-    group: normalizeGroupName(group),
-  });
+  const toInput = (): ConnectionInput => {
+    const isFile = isFileBasedDriver(driver);
+    return {
+      name: form.name,
+      driver,
+      host: isFile ? "" : form.host,
+      port: isFile ? 0 : Number(form.port),
+      user: isFile ? "" : form.user,
+      password: isFile ? "" : form.password,
+      database: form.database,
+      // 文件型驱动（SQLite）不启用 SSH 与 SSL，避免切驱动前遗留的跳板/证书配置污染持久化与分享摘要
+      ssh: isFile ? DEFAULT_SSH : ssh,
+      ssl: isFile ? DEFAULT_SSL : ssl,
+      advanced,
+      readOnly,
+      env,
+      group: normalizeGroupName(group),
+    };
+  };
 
   const setField = <K extends keyof ConnectionGeneralFields>(
     key: K,

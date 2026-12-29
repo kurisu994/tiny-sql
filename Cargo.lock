@@ -4773,6 +4773,7 @@ dependencies = [
  "russh",
  "thiserror 2.0.19",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

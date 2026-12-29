@@ -18,7 +18,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";
-import type { SshConfigImportResponse } from "@/lib/api/ssh";
+import type {
+  ExtendedSshAuthType,
+  SshConfigImportResponse,
+} from "@/lib/api/ssh";
 import type { SshConfig, SshHopConfig } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
@@ -216,6 +219,7 @@ function HopEditor({
   onMove: (dir: -1 | 1) => void;
 }) {
   const keyInputId = useId();
+  const authType = hop.authType as ExtendedSshAuthType;
 
   async function pickPrivateKey() {
     try {
@@ -304,7 +308,7 @@ function HopEditor({
         <label className="flex flex-col gap-1.5 text-xs">
           <span className="font-medium text-foreground">认证方式</span>
           <NativeSelect
-            value={hop.authType}
+            value={authType}
             onChange={(e) =>
               onChange({ authType: e.target.value as SshHopConfig["authType"] })
             }
@@ -313,10 +317,11 @@ function HopEditor({
             <option value="password">密码</option>
             <option value="privateKey">私钥</option>
             <option value="agent">SSH Agent</option>
+            <option value="keyboardInteractive">交互式认证 (OTP / 2FA)</option>
           </NativeSelect>
         </label>
 
-        {hop.authType === "password" && (
+        {authType === "password" && (
           <div className="sm:col-span-2">
             <SshField
               label="SSH 密码"
@@ -327,7 +332,7 @@ function HopEditor({
           </div>
         )}
 
-        {hop.authType === "privateKey" && (
+        {authType === "privateKey" && (
           <div className="flex flex-col gap-1.5 text-xs sm:col-span-2">
             <label htmlFor={keyInputId} className="font-medium text-foreground">
               私钥路径（支持 ~）
@@ -356,9 +361,15 @@ function HopEditor({
           </div>
         )}
 
-        {hop.authType === "agent" && (
+        {authType === "agent" && (
           <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground sm:col-span-2">
             通过本机 SSH Agent 公钥签名认证（macOS / Linux 读取 SSH_AUTH_SOCK），无需密码或指定私钥路径。
+          </p>
+        )}
+
+        {authType === "keyboardInteractive" && (
+          <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground sm:col-span-2">
+            适用于 JumpServer / Teleport / PAM + TOTP 等多轮动态验证；连接或测试时将实时弹窗输入口令或验证码，凭据仅驻留内存且绝不落盘。
           </p>
         )}
       </div>

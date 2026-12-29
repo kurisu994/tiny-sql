@@ -55,6 +55,7 @@ pub async fn db_list_accounts(
                 QueryOptions {
                     row_limit: 2000,
                     allow_write: false,
+                    ..Default::default()
                 },
                 token,
             )
@@ -88,6 +89,7 @@ pub async fn db_list_accounts(
                 QueryOptions {
                     row_limit: 2000,
                     allow_write: false,
+                    ..Default::default()
                 },
                 token,
             )
@@ -147,6 +149,7 @@ pub async fn db_show_grants(
         QueryOptions {
             row_limit: 500,
             allow_write: false,
+            ..Default::default()
         },
         CancellationToken::new(),
     )

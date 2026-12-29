@@ -122,12 +122,16 @@ export function QueryActionBar({
             onClick={onRunCurrent}
             disabled={runDisabled}
             title={`执行光标所在语句或选区 (${runShortcut})`}
+            className="gap-1.5 px-2.5"
           >
-            <PlayIcon className="size-3 fill-current" strokeWidth={1.75} />
-            执行
-            <span className="ml-0.5 font-mono text-[10px] opacity-80">
+            <PlayIcon
+              className="size-3 fill-current stroke-none"
+              aria-hidden="true"
+            />
+            <span>执行</span>
+            <kbd className="inline-flex h-4 items-center rounded bg-primary-foreground/15 px-1 font-mono text-[10px] leading-none font-normal text-primary-foreground/90">
               {runShortcut}
-            </span>
+            </kbd>
           </Button>
         )}
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { listen } from "@tauri-apps/api/event";
 
@@ -77,6 +77,7 @@ export default function Home() {
   const securityStatus = useSecurityStore((s) => s.status);
   const securityInitialized = useSecurityStore((s) => s.initialized);
   const refreshSecurity = useSecurityStore((s) => s.refresh);
+  const prevSecurityStatusRef = useRef(securityStatus);
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -178,13 +179,22 @@ export default function Home() {
   }, [securityStatus, updateSettings]);
 
   useEffect(() => {
-    if (securityInitialized && securityStatus !== "locked") {
-      load();
-      void loadSnippets();
-    } else if (securityStatus === "locked") {
+    if (!securityInitialized) return;
+    const prevStatus = prevSecurityStatusRef.current;
+    prevSecurityStatusRef.current = securityStatus;
+    if (securityStatus === "locked") {
+      useSessionStore.getState().clearInMemoryDraftsForLock();
       resetSnippets();
       setPaletteOpen(false);
       setSecurityDialogOpen(false);
+      return;
+    }
+    load();
+    void loadSnippets();
+    if (prevStatus === "locked" && useSessionStore.getState().openId) {
+      void useSessionStore
+        .getState()
+        .restoreWorkbenchDraftsForOpenConnection();
     }
   }, [
     securityInitialized,

@@ -368,6 +368,60 @@ impl SqliteDriver {
         Ok(constraints)
     }
 
+    /// 获取视图定义 DDL（R5）：读取 `sqlite_master.sql`，不存在或非视图时返回 `None`。
+    pub async fn get_view_definition(
+        &self,
+        scope: &MetadataScope,
+        view: &str,
+    ) -> Result<Option<String>, DriverError> {
+        let database = scope_database(scope);
+        let sql = format!(
+            "SELECT sql FROM {}.sqlite_master WHERE type = 'view' AND name = ?",
+            quote_sqlite_ident(&database)
+        );
+        let definition: Option<Option<String>> = sqlx::query_scalar(&sql)
+            .bind(view)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(query_failed)?;
+        Ok(definition
+            .flatten()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty()))
+    }
+
+    /// 列出指定表挂载的触发器（R5）：读取 `sqlite_master` 并解析触发时机与事件。
+    pub async fn list_triggers(
+        &self,
+        scope: &MetadataScope,
+        table: &str,
+    ) -> Result<Vec<TriggerMeta>, DriverError> {
+        let database = scope_database(scope);
+        let sql = format!(
+            "SELECT name, sql FROM {}.sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = ? ORDER BY name",
+            quote_sqlite_ident(&database)
+        );
+        let rows = sqlx::query_as::<_, (String, Option<String>)>(&sql)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(query_failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, raw_sql)| {
+                let statement = raw_sql.unwrap_or_default();
+                let (timing, event) = parse_sqlite_trigger_header(&statement);
+                TriggerMeta {
+                    name,
+                    event,
+                    timing,
+                    statement,
+                }
+            })
+            .collect())
+    }
+
     /// 执行 SQL，默认使用编辑器 10 万行硬上限。
     pub async fn query(&self, sql: &str) -> Result<RowSet, DriverError> {
         self.query_with_options(sql, QueryOptions::default(), CancellationToken::new())
@@ -389,17 +443,42 @@ impl SqliteDriver {
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
         }
-        self.execute_prepared(&prepared, cancel_token).await
+        self.execute_prepared(&prepared, options.read_timeout, cancel_token)
+            .await
     }
 
     /// 从 pool 取连接执行已分类语句（`query` / `query_many` 共用）。
+    /// 仅对 `PreparedSqlKind::Read` 施加 `read_timeout`；写语句不启用读超时。
     async fn execute_prepared(
         &self,
         prepared: &PreparedSql,
+        read_timeout: Option<Duration>,
         cancel_token: CancellationToken,
     ) -> Result<RowSet, DriverError> {
-        let mut conn = self.pool.acquire().await.map_err(query_failed)?;
-        execute_prepared_on(&mut conn, prepared, cancel_token, DirtyConnPolicy::Discard).await
+        match prepared.kind {
+            PreparedSqlKind::Read { .. } => {
+                run_with_read_timeout(read_timeout, &cancel_token, |exec_token| async move {
+                    let mut conn = tokio::select! {
+                        biased;
+                        _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                        res = self.pool.acquire() => res.map_err(query_failed)?,
+                    };
+                    execute_prepared_on(&mut conn, prepared, exec_token, DirtyConnPolicy::Discard)
+                        .await
+                })
+                .await
+            }
+            PreparedSqlKind::Write => {
+                let mut conn = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(query_failed)?,
+                };
+                execute_prepared_on(&mut conn, prepared, cancel_token, DirtyConnPolicy::Discard)
+                    .await
+            }
+            PreparedSqlKind::TxControl(_) => unreachable!("TxControl 已在调用方分流"),
+        }
     }
 
     /// 执行多语句脚本（FR-243）：拆分 → 预检 → 顺序执行，首错 / 取消中止。
@@ -414,19 +493,22 @@ impl SqliteDriver {
         }
         let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::Sqlite)?;
         let driver = self.clone();
+        let read_timeout = options.read_timeout;
         query_many_with(
             statements,
             prepared_list,
             move |prepared, token| {
                 let driver = driver.clone();
-                Box::pin(async move { driver.execute_prepared(prepared, token).await })
+                Box::pin(
+                    async move { driver.execute_prepared(prepared, read_timeout, token).await },
+                )
             },
             cancel_token,
         )
         .await
     }
 
-    /// 浏览表数据（FR-242）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
+    /// 浏览表数据（FR-242 / R3 / R4）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
     pub async fn browse_table(
         &self,
         scope: &MetadataScope,
@@ -437,10 +519,13 @@ impl SqliteDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
+        let (where_sql, binds) = build_browse_where(
+            &query.filters,
+            query.raw_where.as_deref(),
+            SqlDialect::Sqlite,
+        )?;
         let database = scope_database(scope);
         let from = qualified_table(&database, table);
-        let (where_sql, binds) =
-            build_filter_clause(&query.filters, quote_sqlite_ident, |_| "?".to_string());
         let order_sql = query.order.as_ref().map_or(String::new(), |order| {
             format!(
                 " ORDER BY {} {}",
@@ -457,25 +542,42 @@ impl SqliteDriver {
         );
         let count_sql = format!("SELECT COUNT(*) FROM {from}{where_sql}");
 
-        let mut conn = self.pool.acquire().await.map_err(query_failed)?;
-        let data_future = async {
-            let columns = describe_columns(&mut conn, &data_sql)
-                .await
-                .unwrap_or_default();
-            fetch_rows(
-                &mut conn,
-                &data_sql,
-                &binds,
-                columns,
-                limit + 1,
-                cancel_token.clone(),
-                DirtyConnPolicy::Discard,
-            )
-            .await
-        };
-        let count_future = self.count_rows(&count_sql, &binds, &cancel_token);
-        let (data_result, total) = tokio::join!(data_future, count_future);
-        let row_set = data_result?;
+        let binds = &binds;
+        let data_sql = &data_sql;
+        let count_sql = &count_sql;
+        let (row_set, total) =
+            run_with_read_timeout(query.read_timeout, &cancel_token, |exec_token| async move {
+                let mut conn = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(query_failed)?,
+                };
+                let data_future = async {
+                    let columns = tokio::select! {
+                        biased;
+                        _ = exec_token.cancelled() => {
+                            conn.close_on_drop();
+                            return Err(DriverError::QueryCancelled);
+                        }
+                        res = describe_columns(&mut conn, data_sql) => res.unwrap_or_default(),
+                    };
+                    fetch_rows(
+                        &mut conn,
+                        data_sql,
+                        binds,
+                        columns,
+                        limit + 1,
+                        exec_token.clone(),
+                        DirtyConnPolicy::Discard,
+                    )
+                    .await
+                };
+                let count_future = self.count_rows(count_sql, binds, &exec_token);
+                let (data_result, total) = tokio::join!(data_future, count_future);
+                Ok((data_result?, total))
+            })
+            .await?;
+
         let mut data = row_set.rows;
 
         // 列头补空：0 行结果集也展示表头
@@ -505,30 +607,50 @@ impl SqliteDriver {
         })
     }
 
-    /// COUNT 查询：独立连接 + 5s 超时 + 可取消；超时/失败降级 None。
+    /// COUNT 查询：独立连接 + 5s 超时 + progress handler 中断；超时/取消时销毁连接降级 None。
     async fn count_rows(
         &self,
         sql: &str,
         binds: &[FilterValue],
         cancel_token: &CancellationToken,
     ) -> Option<u64> {
-        let work = async {
-            let mut conn = self.pool.acquire().await.ok()?;
-            bind_filter_values(sqlx::query_scalar::<_, i64>(sql), binds)
-                .fetch_one(&mut *conn)
-                .await
-                .ok()
+        let mut conn = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return None,
+            res = self.pool.acquire() => res.ok()?,
         };
-        let cancellable = async {
+        let count_token = cancel_token.child_token();
+        arm_cancel(&mut conn, count_token.clone()).await;
+
+        let mut timed_out_or_cancelled = false;
+        let count_opt = {
+            let query_fut =
+                bind_filter_values(sqlx::query_scalar::<_, i64>(sql), binds).fetch_one(&mut *conn);
+            tokio::pin!(query_fut);
+            let sleep = tokio::time::sleep(Duration::from_secs(5));
+            tokio::pin!(sleep);
             tokio::select! {
-                result = work => result,
-                _ = cancel_token.cancelled() => None,
+                biased;
+                _ = cancel_token.cancelled() => {
+                    count_token.cancel();
+                    timed_out_or_cancelled = true;
+                    None
+                }
+                _ = &mut sleep => {
+                    count_token.cancel();
+                    timed_out_or_cancelled = true;
+                    None
+                }
+                res = &mut query_fut => res.ok(),
             }
         };
-        match timeout(Duration::from_secs(5), cancellable).await {
-            Ok(value) => value.map(|count| count.max(0) as u64),
-            Err(_) => None,
+
+        if timed_out_or_cancelled {
+            conn.close_on_drop();
+            return None;
         }
+        disarm_cancel(&mut conn).await;
+        count_opt.map(|count| count.max(0) as u64)
     }
 
     /// 批量应用表编辑（FR-250）：短事务独占一条连接，逐条参数化 DML，
@@ -780,6 +902,22 @@ impl Driver for SqliteDriver {
         Box::pin(SqliteDriver::list_constraints(self, scope, table))
     }
 
+    fn get_view_definition<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        view: &'a str,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(SqliteDriver::get_view_definition(self, scope, view))
+    }
+
+    fn list_triggers<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        table: &'a str,
+    ) -> DriverFuture<'a, Vec<TriggerMeta>> {
+        Box::pin(SqliteDriver::list_triggers(self, scope, table))
+    }
+
     fn schema_overview<'a>(
         &'a self,
         scope: &'a MetadataScope,
@@ -968,7 +1106,14 @@ impl DriverSession for SqliteSession {
                     truncated: false,
                 });
             }
-            execute_prepared_on(conn, &prepared, cancel_token, DirtyConnPolicy::Keep).await
+            if matches!(prepared.kind, PreparedSqlKind::Read { .. }) {
+                run_with_read_timeout(options.read_timeout, &cancel_token, |exec_token| {
+                    execute_prepared_on(conn, &prepared, exec_token, DirtyConnPolicy::Keep)
+                })
+                .await
+            } else {
+                execute_prepared_on(conn, &prepared, cancel_token, DirtyConnPolicy::Keep).await
+            }
         })
     }
 
@@ -1146,9 +1291,21 @@ async fn execute_prepared_on(
     cancel_token: CancellationToken,
     dirty: DirtyConnPolicy,
 ) -> Result<RowSet, DriverError> {
+    if cancel_token.is_cancelled() {
+        return Err(DriverError::QueryCancelled);
+    }
     match prepared.kind {
         PreparedSqlKind::Read { limit, .. } => {
-            let columns = describe_columns(conn, &prepared.sql).await?;
+            let columns = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    if dirty == DirtyConnPolicy::Discard {
+                        conn.close_on_drop();
+                    }
+                    return Err(DriverError::QueryCancelled);
+                }
+                res = describe_columns(conn, &prepared.sql) => res?,
+            };
             fetch_rows(
                 conn,
                 &prepared.sql,
@@ -1161,7 +1318,16 @@ async fn execute_prepared_on(
             .await
         }
         PreparedSqlKind::Write => {
-            let columns = describe_columns(conn, &prepared.sql).await?;
+            let columns = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    if dirty == DirtyConnPolicy::Discard {
+                        conn.close_on_drop();
+                    }
+                    return Err(DriverError::QueryCancelled);
+                }
+                res = describe_columns(conn, &prepared.sql) => res?,
+            };
             if columns.is_empty() {
                 let affected = execute_dml(conn, &prepared.sql, &[], &cancel_token).await?;
                 Ok(RowSet {
@@ -1328,6 +1494,203 @@ fn decode_sqlite_bytes(row: &SqliteRow, index: usize) -> Option<String> {
         })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TriggerHeaderToken {
+    Word { upper: String, raw: String },
+    Quoted(String),
+    Punct(char),
+}
+
+impl TriggerHeaderToken {
+    fn is_keyword(&self, kw: &str) -> bool {
+        matches!(self, Self::Word { upper, .. } if upper == kw)
+    }
+
+    fn display_ident(&self) -> Option<&str> {
+        match self {
+            Self::Word { raw, .. } | Self::Quoted(raw) => Some(raw.as_str()),
+            Self::Punct(_) => None,
+        }
+    }
+}
+
+/// 词法扫描 SQLite `CREATE TRIGGER` 头部，跳过行注释与块注释。
+fn tokenize_sqlite_trigger_header(sql: &str) -> Vec<TriggerHeaderToken> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == '-' && next == Some('-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        if ch == '"' || ch == '`' {
+            let quote = ch;
+            i += 1;
+            let mut buf = String::new();
+            while i < chars.len() {
+                if chars[i] == quote {
+                    if chars.get(i + 1) == Some(&quote) {
+                        buf.push(quote);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                buf.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(TriggerHeaderToken::Quoted(buf));
+            continue;
+        }
+        if ch == '[' {
+            i += 1;
+            let mut buf = String::new();
+            while i < chars.len() {
+                if chars[i] == ']' {
+                    i += 1;
+                    break;
+                }
+                buf.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(TriggerHeaderToken::Quoted(buf));
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            let mut buf = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                buf.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(TriggerHeaderToken::Word {
+                upper: buf.to_ascii_uppercase(),
+                raw: buf,
+            });
+            continue;
+        }
+        if matches!(ch, '.' | ',') {
+            tokens.push(TriggerHeaderToken::Punct(ch));
+        }
+        i += 1;
+        // 头部解析到足够判断 timing + event + ON 即够用，避免扫描超长 BEGIN...END
+        if tokens.len() >= 32 {
+            break;
+        }
+    }
+    tokens
+}
+
+/// 解析 SQLite `CREATE TRIGGER` 语句头部，提取触发时机（缺省默认 `"BEFORE"`）与事件。
+///
+/// 跳过前置 SQL 注释与 `CREATE [TEMP|TEMPORARY] TRIGGER [IF NOT EXISTS] [schema.]<ident>`
+/// 后识别 `BEFORE` / `AFTER` / `INSTEAD OF` 与 `INSERT` / `UPDATE [OF col1, col2]` / `DELETE`。
+pub(crate) fn parse_sqlite_trigger_header(sql: &str) -> (String, String) {
+    let tokens = tokenize_sqlite_trigger_header(sql);
+    let mut pos = 0usize;
+
+    if tokens.get(pos).is_some_and(|t| t.is_keyword("CREATE")) {
+        pos += 1;
+    } else {
+        return ("BEFORE".to_string(), String::new());
+    }
+    if tokens
+        .get(pos)
+        .is_some_and(|t| t.is_keyword("TEMP") || t.is_keyword("TEMPORARY"))
+    {
+        pos += 1;
+    }
+    if tokens.get(pos).is_some_and(|t| t.is_keyword("TRIGGER")) {
+        pos += 1;
+    } else {
+        return ("BEFORE".to_string(), String::new());
+    }
+    if tokens.get(pos).is_some_and(|t| t.is_keyword("IF"))
+        && tokens.get(pos + 1).is_some_and(|t| t.is_keyword("NOT"))
+        && tokens.get(pos + 2).is_some_and(|t| t.is_keyword("EXISTS"))
+    {
+        pos += 3;
+    }
+    // 消费 `[schema.]<trigger_name>`
+    if tokens.get(pos).and_then(|t| t.display_ident()).is_some() {
+        pos += 1;
+        if matches!(tokens.get(pos), Some(TriggerHeaderToken::Punct('.')))
+            && tokens
+                .get(pos + 1)
+                .and_then(|t| t.display_ident())
+                .is_some()
+        {
+            pos += 2;
+        }
+    }
+
+    let timing = if tokens.get(pos).is_some_and(|t| t.is_keyword("BEFORE")) {
+        pos += 1;
+        "BEFORE"
+    } else if tokens.get(pos).is_some_and(|t| t.is_keyword("AFTER")) {
+        pos += 1;
+        "AFTER"
+    } else if tokens.get(pos).is_some_and(|t| t.is_keyword("INSTEAD"))
+        && tokens.get(pos + 1).is_some_and(|t| t.is_keyword("OF"))
+    {
+        pos += 2;
+        "INSTEAD OF"
+    } else {
+        "BEFORE"
+    }
+    .to_string();
+
+    let event = match tokens.get(pos) {
+        Some(t) if t.is_keyword("INSERT") => "INSERT".to_string(),
+        Some(t) if t.is_keyword("DELETE") => "DELETE".to_string(),
+        Some(t) if t.is_keyword("UPDATE") => {
+            pos += 1;
+            if tokens.get(pos).is_some_and(|t| t.is_keyword("OF")) {
+                pos += 1;
+                let mut cols = Vec::new();
+                while let Some(tok) = tokens.get(pos) {
+                    if tok.is_keyword("ON") {
+                        break;
+                    }
+                    if let Some(ident) = tok.display_ident() {
+                        cols.push(ident.to_string());
+                    }
+                    pos += 1;
+                }
+                if cols.is_empty() {
+                    "UPDATE".to_string()
+                } else {
+                    format!("UPDATE OF {}", cols.join(", "))
+                }
+            } else {
+                "UPDATE".to_string()
+            }
+        }
+        _ => String::new(),
+    };
+
+    (timing, event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,5 +1706,30 @@ mod tests {
         let attached = sqlite_database_meta("other".to_string());
         assert!(!attached.is_current);
         assert!(!attached.temporary);
+    }
+
+    #[test]
+    fn parse_sqlite_trigger_header_handles_comments_quoted_names_and_defaults() {
+        // 省略 timing 时 SQLite 默认 BEFORE
+        assert_eq!(
+            parse_sqlite_trigger_header(
+                "-- leading comment\n/* block */ CREATE TRIGGER tr_ins INSERT ON users BEGIN SELECT 1; END"
+            ),
+            ("BEFORE".to_string(), "INSERT".to_string())
+        );
+        // TEMP + IF NOT EXISTS + schema.quoted_name + AFTER + UPDATE OF
+        assert_eq!(
+            parse_sqlite_trigger_header(
+                "CREATE TEMPORARY TRIGGER IF NOT EXISTS main.\"tr \"\"upd\"\"\" AFTER UPDATE OF \"email\", age ON users BEGIN SELECT 1; END"
+            ),
+            ("AFTER".to_string(), "UPDATE OF email, age".to_string())
+        );
+        // INSTEAD OF + DELETE + 方括号标识符
+        assert_eq!(
+            parse_sqlite_trigger_header(
+                "CREATE TRIGGER [tr_view] INSTEAD OF DELETE ON active_users BEGIN SELECT 1; END"
+            ),
+            ("INSTEAD OF".to_string(), "DELETE".to_string())
+        );
     }
 }

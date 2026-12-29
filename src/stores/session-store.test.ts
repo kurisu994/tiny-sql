@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { metadataCache } from "@/lib/metadata-cache";
 import type { DriverKind, StoredConnection } from "@/lib/tauri-api";
+import { useSecurityStore } from "@/stores/security-store";
 import {
   isTabDirty,
   selectActiveTab,
@@ -96,8 +97,16 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  vi.useRealTimers();
   mockInvoke.mockReset();
   metadataCache.clear();
+  localStorage.clear();
+  sessionStorage.clear();
+  useSecurityStore.setState({
+    status: "disabled",
+    canPersistPassphrase: false,
+    initialized: true,
+  });
   useSessionStore.setState({
     openId: null,
     runtimeSessionId: null,
@@ -117,6 +126,9 @@ beforeEach(() => {
     expandedTable: null,
     tableColumns: [],
     columnsByTable: {},
+    indexesByTable: {},
+    constraintsByTable: {},
+    triggersByTable: {},
     loadingColumns: false,
     refreshingMetadata: false,
     loadingData: false,
@@ -2057,5 +2069,461 @@ describe("browse 跨库 / 跨 Schema 目标隔离（P0-01）", () => {
     await useSessionStore.getState().browseRefresh(tabId);
     expect(mockInvoke).not.toHaveBeenCalledWith("db_apply_table_edits", expect.anything());
     expect(mockInvoke).not.toHaveBeenCalledWith("db_browse_table", expect.anything());
+  });
+
+  it("open 恢复按连接持久化的查询草稿，回退 activeTabId 并推进 tabCounter，绝不写 localStorage/sessionStorage", async () => {
+    routeInvoke({
+      connection_open: "session-1",
+      db_list_databases: [{ name: "app", isCurrent: true }],
+      workbench_drafts_load: {
+        connectionId: "c1",
+        activeTabId: "missing-browse-tab",
+        updatedAt: "2026-12-29T00:00:00Z",
+        tabs: [
+          {
+            id: "draft-1",
+            title: "查询 999",
+            sqlText: "SELECT * FROM orders;",
+            filePath: null,
+          },
+          {
+            id: "draft-2",
+            title: "巡检脚本",
+            sqlText: "SELECT COUNT(*) FROM users;",
+            filePath: "/tmp/audit.sql",
+          },
+        ],
+      },
+    });
+
+    await useSessionStore.getState().open("c1");
+    const state = useSessionStore.getState();
+    expect(state.status).toBe("connected");
+    expect(state.tabs).toHaveLength(2);
+    expect(state.tabs[0]).toMatchObject({
+      id: "draft-1",
+      title: "查询 999",
+      sqlText: "SELECT * FROM orders;",
+      browse: null,
+    });
+    expect(state.tabs[1]).toMatchObject({
+      id: "draft-2",
+      title: "巡检脚本",
+      sqlText: "SELECT COUNT(*) FROM users;",
+      filePath: "/tmp/audit.sql",
+      browse: null,
+    });
+    // missing-browse-tab 不在恢复列表中，自动回退到首个查询 tab
+    expect(state.activeTabId).toBe("draft-1");
+
+    // tabCounter 已推进过「查询 999」，新建查询不再碰撞
+    useSessionStore.getState().newTab();
+    const newest = useSessionStore.getState().tabs.at(-1);
+    expect(newest?.title).toBe("查询 1000");
+
+    // 绝不将 SQL 草稿写入浏览器存储
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it("编辑 / 重命名查询 Tab 触发 400ms 防抖保存，且 close 与 reconnect 在复位前立即冲刷并取消待发定时器", async () => {
+    vi.useFakeTimers();
+    routeInvoke({
+      connection_open: "session-1",
+      connection_reconnect: "session-2",
+      db_list_databases: [{ name: "app", isCurrent: true }],
+    });
+    await useSessionStore.getState().open("c1");
+    const firstId = activeTab().id;
+
+    // setSqlText + renameTab 合并为一次 400ms 防抖保存
+    useSessionStore.getState().setSqlText("SELECT 42");
+    useSessionStore.getState().renameTab(firstId, "指标统计");
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "workbench_drafts_save",
+      expect.anything(),
+    );
+
+    await vi.advanceTimersByTimeAsync(450);
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_save", {
+      input: {
+        connectionId: "c1",
+        activeTabId: firstId,
+        tabs: [
+          {
+            id: firstId,
+            title: "指标统计",
+            sqlText: "SELECT 42",
+            filePath: null,
+          },
+        ],
+      },
+    });
+
+    // reconnect 前立即冲刷草稿
+    mockInvoke.mockClear();
+    useSessionStore.getState().setSqlText("SELECT 99");
+    await useSessionStore.getState().reconnect(sampleConnection("mysql"));
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_save", {
+      input: {
+        connectionId: "c1",
+        activeTabId: firstId,
+        tabs: [
+          {
+            id: firstId,
+            title: "指标统计",
+            sqlText: "SELECT 99",
+            filePath: null,
+          },
+        ],
+      },
+    });
+
+    // close 前立即冲刷当前草稿，且之后不再触发防抖回调
+    mockInvoke.mockClear();
+    useSessionStore.getState().setSqlText("SELECT 100");
+    await useSessionStore.getState().close();
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_save", {
+      input: {
+        connectionId: "c1",
+        activeTabId: firstId,
+        tabs: [
+          {
+            id: firstId,
+            title: "指标统计",
+            sqlText: "SELECT 100",
+            filePath: null,
+          },
+        ],
+      },
+    });
+    const saveCountAfterClose = mockInvoke.mock.calls.filter(
+      ([cmd]) => cmd === "workbench_drafts_save",
+    ).length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === "workbench_drafts_save"),
+    ).toHaveLength(saveCountAfterClose);
+  });
+
+  it("主密码锁定时 lock() 先冲刷再锁定并清空内存明文 SQL，锁定态 open 不读取草稿且旧定时器被取消", async () => {
+    vi.useFakeTimers();
+    const conn = sampleConnection("mysql");
+    useSecurityStore.setState({
+      status: "unlocked",
+      canPersistPassphrase: true,
+      initialized: true,
+    });
+    routeInvoke({
+      connection_open: "session-1",
+      db_list_databases: [{ name: "app", isCurrent: true }],
+      security_status: { status: "locked", canPersistPassphrase: false },
+    });
+    await useSessionStore.getState().open("c1", undefined, conn);
+    useSessionStore.getState().setSqlText("SELECT secret_token FROM vault");
+    const callOrder: string[] = [];
+    mockInvoke.mockImplementation((cmd: string) => {
+      callOrder.push(cmd);
+      if (cmd === "security_status") {
+        return Promise.resolve({
+          status: "locked",
+          canPersistPassphrase: false,
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    await useSecurityStore.getState().lock();
+
+    // lock 顺序：先 workbench_drafts_save，再 security_lock
+    expect(callOrder.indexOf("workbench_drafts_save")).toBeGreaterThanOrEqual(
+      0,
+    );
+    expect(callOrder.indexOf("workbench_drafts_save")).toBeLessThan(
+      callOrder.indexOf("security_lock"),
+    );
+    // 锁定后内存中不再保留明文 SQL 或文件路径
+    expect(activeTab().sqlText).toBe("");
+    expect(activeTab().initialSql).toBe("");
+    expect(activeTab().title).toBe("已锁定");
+
+    // 推进定时器，确认已取消的保存定时器不会再发出请求
+    mockInvoke.mockClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "workbench_drafts_save",
+      expect.anything(),
+    );
+
+    // 锁定状态下调用 open 不得触发 workbench_drafts_load
+    routeInvoke({
+      connection_open: "session-2",
+      db_list_databases: [{ name: "app", isCurrent: true }],
+      workbench_drafts_load: {
+        connectionId: "c1",
+        activeTabId: "x",
+        updatedAt: "2026-12-29T00:00:00Z",
+        tabs: [{ id: "x", title: "机密", sqlText: "SELECT secret", filePath: null }],
+      },
+    });
+    await useSessionStore.getState().open("c1", undefined, conn);
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "workbench_drafts_load",
+      expect.anything(),
+    );
+    expect(activeTab().sqlText).toBe("SELECT 1");
+  });
+
+  it("toggleTableColumns 并行加载并缓存 triggers，refreshMetadata 失效 viewDdl/triggers 并刷新 triggersByTable", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      activeConnection: sampleConnection("mysql"),
+      selectedDb: "app",
+    });
+    metadataCache.set(
+      {
+        connectionId: "c1",
+        driver: "mysql",
+        database: "app",
+        schema: null,
+        resource: "viewDdl",
+        table: "v_users",
+      },
+      "CREATE VIEW v_users AS SELECT 1",
+    );
+    routeInvoke({
+      db_list_databases: [{ name: "app", isCurrent: true }],
+      db_list_tables: [
+        { name: "users", tableType: "BASE TABLE", rows: 1, comment: null },
+      ],
+      db_list_columns: [
+        {
+          name: "id",
+          dataType: "bigint",
+          nullable: false,
+          columnKey: "PRI",
+          defaultValue: null,
+          comment: null,
+        },
+      ],
+      db_list_indexes: [],
+      db_list_constraints: [],
+      db_list_triggers: [
+        {
+          name: "trg_users_ai",
+          timing: "AFTER",
+          event: "INSERT",
+          statement: "BEGIN INSERT INTO audit VALUES (NEW.id); END",
+        },
+      ],
+    });
+
+    await useSessionStore.getState().toggleTableColumns("users");
+    expect(useSessionStore.getState().triggersByTable.users).toHaveLength(1);
+    expect(
+      metadataCache.get({
+        connectionId: "c1",
+        driver: "mysql",
+        database: "app",
+        schema: null,
+        resource: "triggers",
+        table: "users",
+      }),
+    ).toHaveLength(1);
+
+    // 刷新元数据：失效 viewDdl / triggers 缓存并重拉 triggersByTable
+    routeInvoke({
+      db_list_databases: [{ name: "app", isCurrent: true }],
+      db_list_tables: [
+        { name: "users", tableType: "BASE TABLE", rows: 1, comment: null },
+      ],
+      db_list_columns: [],
+      db_list_indexes: [],
+      db_list_constraints: [],
+      db_list_triggers: [
+        {
+          name: "trg_users_au",
+          timing: "AFTER",
+          event: "UPDATE",
+          statement: "BEGIN INSERT INTO audit VALUES (NEW.id); END",
+        },
+      ],
+    });
+    await useSessionStore.getState().refreshMetadata();
+    expect(
+      metadataCache.get({
+        connectionId: "c1",
+        driver: "mysql",
+        database: "app",
+        schema: null,
+        resource: "viewDdl",
+        table: "v_users",
+      }),
+    ).toBeUndefined();
+    expect(useSessionStore.getState().triggersByTable.users?.[0]?.name).toBe(
+      "trg_users_au",
+    );
+  });
+
+  it("browseSetFilters 透传 IN / NOT IN 与 rawWhere 参数", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      status: "connected",
+      selectedDb: "app",
+    });
+    routeInvoke({
+      db_browse_table: {
+        rowSet: { columns: ["id"], rows: [["1"]], truncated: false },
+        total: 1,
+        hasNextPage: false,
+      },
+    });
+    await useSessionStore.getState().selectTable("users");
+    const tabId = activeTab().id;
+
+    await useSessionStore
+      .getState()
+      .browseSetFilters(
+        tabId,
+        [{ column: "id", op: "in", value: "1\n2,3" }],
+        "status = 'active'",
+      );
+
+    expect(mockInvoke).toHaveBeenLastCalledWith("db_browse_table", {
+      id: "c1",
+      input: {
+        database: "app",
+        schema: null,
+        table: "users",
+        filters: [{ column: "id", op: "in", value: "1\n2,3" }],
+        rawWhere: "status = 'active'",
+        order: null,
+        limit: 1000,
+        offset: 0,
+      },
+    });
+    expect(activeTab().browse?.rawWhere).toBe("status = 'active'");
+  });
+
+  it("直接从连接 A 切换到连接 B（不调用 close）前立即冲刷 A 的待防抖草稿，且在加载 B 之前落盘", async () => {
+    vi.useFakeTimers();
+    const connA = sampleConnection("mysql");
+    const connB = { ...sampleConnection("postgresql"), id: "c2", name: "pg" };
+    routeInvoke({
+      connection_open: "session-a",
+      db_list_databases: [{ name: "app", isCurrent: true }],
+    });
+    await useSessionStore.getState().open("c1", undefined, connA);
+    const tabAId = activeTab().id;
+    useSessionStore.getState().setSqlText("SELECT * FROM orders_a;");
+    useSessionStore.getState().renameTab(tabAId, "A草稿");
+
+    // 400ms 防抖尚未到期，直接切换到连接 B
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    mockInvoke.mockImplementation((cmd: string, args: unknown) => {
+      calls.push({ cmd, args });
+      if (cmd === "connection_open") return Promise.resolve("session-b");
+      if (cmd === "db_list_databases") {
+        return Promise.resolve([{ name: "pgdb", isCurrent: true }]);
+      }
+      if (cmd === "workbench_drafts_load") {
+        return Promise.resolve({
+          connectionId: "c2",
+          activeTabId: "tab-b",
+          updatedAt: "2026-12-29T00:00:00Z",
+          tabs: [
+            {
+              id: "tab-b",
+              title: "B草稿",
+              sqlText: "SELECT * FROM pg_b;",
+              filePath: null,
+            },
+          ],
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    await useSessionStore.getState().open("c2", undefined, connB);
+
+    const saveIndex = calls.findIndex((c) => c.cmd === "workbench_drafts_save");
+    const loadIndex = calls.findIndex((c) => c.cmd === "workbench_drafts_load");
+    expect(saveIndex).toBeGreaterThanOrEqual(0);
+    expect(loadIndex).toBeGreaterThan(saveIndex);
+    expect(calls[saveIndex]?.args).toEqual({
+      input: {
+        connectionId: "c1",
+        activeTabId: tabAId,
+        tabs: [
+          {
+            id: tabAId,
+            title: "A草稿",
+            sqlText: "SELECT * FROM orders_a;",
+            filePath: null,
+          },
+        ],
+      },
+    });
+    expect(activeTab().title).toBe("B草稿");
+
+    // 推进定时器，确认 A 的旧防抖定时器已被取消不会重复保存
+    mockInvoke.mockClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "workbench_drafts_save",
+      expect.anything(),
+    );
+  });
+
+  it("browse 正在提交（submitting=true）时禁止 browseApplyCellEdit / browseAddRow / browseToggleDelete 修改 pendingEdits", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      status: "connected",
+      selectedDb: "app",
+    });
+    routeInvoke({
+      db_browse_table: {
+        rowSet: { columns: ["id", "name"], rows: [["1", "alice"]], truncated: false },
+        total: 1,
+        hasNextPage: false,
+      },
+      db_list_constraints: [
+        {
+          name: "PRIMARY",
+          constraintType: "PRIMARY KEY",
+          columns: ["id"],
+          reference: null,
+        },
+      ],
+    });
+    await useSessionStore.getState().selectTable("users");
+    await new Promise((done) => setTimeout(done, 0));
+    const tabId = activeTab().id;
+
+    useSessionStore.getState().browseSetEditMode(tabId, true);
+    useSessionStore.getState().browseApplyCellEdit(tabId, '"1"', "name", "bob");
+    expect(activeTab().browse?.pendingEdits).toHaveLength(1);
+
+    // 模拟处于 submitting 状态
+    useSessionStore.setState((s) => ({
+      tabs: s.tabs.map((t) =>
+        t.id === tabId && t.browse
+          ? { ...t, browse: { ...t.browse, submitting: true } }
+          : t,
+      ),
+    }));
+
+    useSessionStore.getState().browseApplyCellEdit(tabId, '"1"', "name", "hack");
+    useSessionStore.getState().browseAddRow(tabId);
+    useSessionStore.getState().browseToggleDelete(tabId, '"1"');
+
+    expect(activeTab().browse?.pendingEdits).toEqual([
+      {
+        rowKey: '"1"',
+        kind: "update",
+        original: { id: "1", name: "alice" },
+        values: { name: "bob" },
+      },
+    ]);
   });
 });

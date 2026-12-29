@@ -69,3 +69,14 @@
   - 异步与交互边界防护：SQL 历史脱敏需覆盖 PG `E'...'` 转义串与 `$$...$$` 美元引号；FIFO 确认弹窗加双击与 250ms 晋升防误触；`submitting` 在途提交期间强制阻断离开；连接测试/CSV 预览/克隆预览/权限查询均需单调请求序号防乱序回写；收藏参数字典改用 `Object.create(null)` 避开 `:constructor` 原型碰撞；拓扑画布平移边界须按实时缩放倍率计算并随缩放重算。
 - **Step 6 实机视觉 QA 与收口**：通过 Headless Chrome（`@2x`）实测 `1440×900` 浅/暗主题、`900×600` 紧凑视口及设置中心/新建连接/命令面板，确认零水平溢出、零 Emoji、Overlay 交通灯安全区与毛玻璃浮层正常；视觉检查捕获暗色模式下 `bg-primary-subtle` 上复用了按钮深蓝 `text-primary`（`#006CE0`）导致欢迎卡「新建」图标、设置中心「深色」选中文字及 Sheet 顶栏图标偏暗，统一微调为 `dark:text-[#409CFF]` 并给侧栏空态补 `text-balance` 后复拍确认通过。`just check` 全绿（Rust 221 + Vitest 48/48 文件 363 用例 = 584 通过，0 clippy warnings，Next.js 16.1.6 静态导出通过），同步更新 `CHANGELOG.md` 与记忆银行（`20-frontend.md` 7,362 字符 < 9,000 上限）。
 
+
+## 2026-12-29 — v0.10 开发后全量真机 CUA（Computer Use）页面与交互审查及缺陷修复
+
+在 `v0.9.0` 正式发版（`dff7b38`）及 `v0.10` Top-5 能力落地工作区后，针对用户反馈的 SQL 编辑器底部与 `QueryActionBar` 样式异常，实际拉起 `just dev` 原生 Tauri 窗口并通过 `cua-driver` 完成 10 大功能域、浅/深色、紧凑/标准密度及 `1440×900` / `960×640` / 对象树 `216px～420px` 全量逐像素 QA 审查，共捕获并修复 10 项真实缺陷：
+
+- **P0 多语句执行白屏崩溃（serde 坑）**：在真实点击「全部」执行多条 SQL 时触发 `TypeError: undefined is not an object (evaluating 'current.outcome.rowSet.truncated')`。根因是 `crates/db-driver/src/lib.rs` 中 `StatementOutcome` 仅写了 `#[serde(rename_all = "camelCase", tag = "status")]`，而 Serde 对枚举结构体变体字段必须额外声明 `rename_all_fields = "camelCase"`，否则仍按 `row_set` 序列化。全仓扫描确认仅此一处受影响，已修复并在 `src-tauri/src/commands/query.rs` 补充 JSON 序列化契约单测。
+- **用户反馈原发布局溢出**：`ObjectExplorer` 内层 `<aside>` 缺少 `w-full min-w-0 overflow-hidden`，在侧栏较窄时默认 `min-width: auto` 导致向右溢出遮挡右侧 `QueryActionBar` 左侧留白与蓝色 `执行` 按钮；同时 `SqlEditorResizeHandle` 独立占高形成双横线白缝。修复后经真机实测拖拽至 `216px`（最小）与 `420px`（最大）均严丝合缝零越界。
+- **原生 `WHERE` 幽灵草稿行互串**：`BrowseView` 首次点击「筛选」自动调用 `handleAddDraft()` 塞入 `{ column: columns[0], op: "eq", value: "" }`，导致用户仅输入原生 `WHERE (...)` 时被悄悄拼入 `id = ''`，出现 `筛选 2` 误计及空结果/类型报错。已改为纯切换面板展开态（显式列条件走 `+ 添加条件`），真机复验 `amount >= 300` 精准返回 4 行且徽章显示 `筛选 1`。
+- **WKWebView 渲染与跨模块卫生细节**：修复 macOS `WKWebView` 点击 `<button>` 不转移焦点导致 Segmented `Tabs` 残留旧焦点环、Settings 导览项 `transition-colors` 切页撕裂、SQLite 切换驱动残留 SSH 跳数/拓扑节点、单条 SQL 报错滞留顶栏全局 `errorMsg`、AI 设置下拉与 Base URL 截断、欢迎台断行与快捷键排布、窄窗 `ConnectionIdentityBadge` 越界及 `⌘K` 输入框系统自动拼写气泡。
+- **收尾与验证**：全程使用独立临时 SQLite 库（未触碰用户原有 4 条连接），清理还原并截图核验后，`just fmt && just check` 全绿通过（Rust 258 + Vitest 53 文件 400 用例 = 658 通过，0 warnings，Next.js 静态导出通过）。
+

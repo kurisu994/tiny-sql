@@ -10,6 +10,7 @@ import {
   securityApi,
   type SecurityStatus,
 } from "@/lib/tauri-api";
+import { useSessionStore } from "@/stores/session-store";
 
 interface SecurityState {
   status: SecurityStatus;
@@ -55,7 +56,11 @@ export const useSecurityStore = create<SecurityState>((set, get) => ({
   },
 
   lock: async () => {
+    // 锁定前趁仍处于解锁状态，立即将活跃查询草稿加密落盘
+    await useSessionStore.getState().flushWorkbenchDrafts();
     await securityApi.lock();
+    // 锁定后立即清空内存中的明文 SQL 草稿并取消待发定时器
+    useSessionStore.getState().clearInMemoryDraftsForLock();
     await get().refresh();
   },
 

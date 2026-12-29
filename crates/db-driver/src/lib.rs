@@ -16,6 +16,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -24,6 +25,7 @@ use sqlx::{Column, ConnectOptions, Executor, MySqlPool, Row, TypeInfo, ValueRef}
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+pub mod browse_filter;
 pub mod data_diff;
 mod postgres;
 mod postgres_edits;
@@ -31,6 +33,11 @@ pub mod postgres_ssl;
 mod session;
 mod sqlite;
 
+use browse_filter::{build_browse_where, parse_filter_value, FilterValue};
+pub use browse_filter::{
+    validate_raw_where, FilterOp, TableBrowseQuery, TableBrowseResult, TableFilter, TableOrder,
+    MAX_IN_FILTER_VALUES, TABLE_BROWSE_MAX_LIMIT,
+};
 pub use data_diff::{
     compare_table_data, ident_key, is_opaque_cell_marker, is_opaque_declared_type, DataDiffError,
     DataDiffKind, DataDiffResult, DataDiffRow, DATA_DIFF_MAX_ROWS,
@@ -92,6 +99,8 @@ pub enum DriverError {
     WriteRequiresConfirmation,
     #[error("error.driver.query_cancelled")]
     QueryCancelled,
+    #[error("error.driver.query_timeout")]
+    QueryTimeout,
     #[error("error.driver.invalid_identifier")]
     InvalidIdentifier,
     #[error("error.driver.database_switch_required")]
@@ -136,6 +145,7 @@ impl DriverError {
             Self::MultipleStatements => "error.driver.multiple_statements",
             Self::WriteRequiresConfirmation => "error.driver.write_requires_confirmation",
             Self::QueryCancelled => "error.driver.query_cancelled",
+            Self::QueryTimeout => "error.driver.query_timeout",
             Self::InvalidIdentifier => "error.driver.invalid_identifier",
             Self::DatabaseSwitchRequired => "error.driver.database_switch_required",
             Self::SchemaRequired => "error.driver.schema_required",
@@ -218,6 +228,8 @@ pub struct QueryOptions {
     pub row_limit: usize,
     /// 非 SELECT/CTE 语句是否已由前端完成二次确认。
     pub allow_write: bool,
+    /// 读查询语句级超时；`None` 表示不启用。仅作用于只读路径，不作用于写语句。
+    pub read_timeout: Option<Duration>,
 }
 
 impl Default for QueryOptions {
@@ -225,6 +237,7 @@ impl Default for QueryOptions {
         Self {
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: false,
+            read_timeout: None,
         }
     }
 }
@@ -234,11 +247,62 @@ impl QueryOptions {
         Self {
             row_limit: TABLE_PREVIEW_LIMIT,
             allow_write: false,
+            read_timeout: None,
         }
     }
 
     fn effective_limit(self) -> usize {
         self.row_limit.clamp(1, QUERY_RESULT_LIMIT)
+    }
+}
+
+/// 在给定只读超时窗口内执行异步查询；超时时触发 `child_token` 并等待内部完成
+/// 原生取消与连接清理，随后将 `QueryCancelled` 映射为 [`DriverError::QueryTimeout`]。
+///
+/// 若调用方主动取消了 `caller_cancel`，仍保持返回 [`DriverError::QueryCancelled`]。
+pub(crate) async fn run_with_read_timeout<T, F, Fut>(
+    read_timeout: Option<Duration>,
+    caller_cancel: &CancellationToken,
+    op: F,
+) -> Result<T, DriverError>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: Future<Output = Result<T, DriverError>>,
+{
+    if caller_cancel.is_cancelled() {
+        return Err(DriverError::QueryCancelled);
+    }
+    let Some(duration) = read_timeout else {
+        return op(caller_cancel.clone()).await;
+    };
+
+    let child_token = caller_cancel.child_token();
+    let timed_out = AtomicBool::new(false);
+    let fut = op(child_token.clone());
+    tokio::pin!(fut);
+    let sleep = tokio::time::sleep(duration);
+    tokio::pin!(sleep);
+
+    let outcome = tokio::select! {
+        res = &mut fut => res,
+        _ = &mut sleep => {
+            timed_out.store(true, Ordering::Release);
+            child_token.cancel();
+            // 等待执行分支完成原生取消与脏连接销毁，避免服务端遗留孤儿查询
+            match timeout(CONTROL_QUERY_TIMEOUT + Duration::from_secs(1), &mut fut).await {
+                Ok(res) => res,
+                Err(_) => Err(DriverError::QueryCancelled),
+            }
+        }
+    };
+
+    match outcome {
+        Err(DriverError::QueryCancelled)
+            if !caller_cancel.is_cancelled() && timed_out.load(Ordering::Acquire) =>
+        {
+            Err(DriverError::QueryTimeout)
+        }
+        other => other,
     }
 }
 
@@ -344,68 +408,14 @@ pub type DriverFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DriverError
 /// Driver 关闭操作返回值。关闭是幂等清理，不向 UI 暴露二次错误。
 pub type DriverCloseFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-/// 浏览查询每页行数上限（FR-242）：超出 clamp，防超大页拖垮隧道。
-pub const TABLE_BROWSE_MAX_LIMIT: usize = 10_000;
-
-/// 筛选操作符（FR-242）。枚举值即 SQL 语义，不允许拼接受用户文本。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FilterOp {
-    Eq,
-    NotEq,
-    Gt,
-    GtEq,
-    Lt,
-    LtEq,
-    Like,
-    NotLike,
-    IsNull,
-    IsNotNull,
-}
-
-/// 单条筛选条件：列名由应用层按已加载 metadata 白名单校验后传入（driver 只做
-/// 标识符引用转义），值全部参数化绑定，绝不拼接进 SQL 文本。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableFilter {
-    pub column: String,
-    pub op: FilterOp,
-    /// 统一按文本传输；IsNull / IsNotNull 时忽略。
-    pub value: String,
-}
-
-/// 单列排序（FR-242）。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TableOrder {
-    pub column: String,
-    pub descending: bool,
-}
-
-/// 表数据浏览查询（FR-242）：服务端 WHERE / ORDER BY / LIMIT / OFFSET。
-#[derive(Debug, Clone)]
-pub struct TableBrowseQuery {
-    pub filters: Vec<TableFilter>,
-    pub order: Option<TableOrder>,
-    pub limit: usize,
-    pub offset: usize,
-}
-
-impl TableBrowseQuery {
-    fn effective_limit(&self) -> usize {
-        self.limit.clamp(1, TABLE_BROWSE_MAX_LIMIT)
-    }
-}
-
-/// 浏览查询结果（FR-242）。
+/// 触发器元信息（R5）。
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TableBrowseResult {
-    pub row_set: RowSet,
-    /// 满足筛选条件的总行数；COUNT 超时或失败时为 None（前端降级为未知总数分页）。
-    pub total: Option<u64>,
-    /// 是否还有下一页（有 total 时精确计算，否则用 LIMIT+1 探测）。
-    pub has_next_page: bool,
+pub struct TriggerMeta {
+    pub name: String,
+    pub event: String,
+    pub timing: String,
+    pub statement: String,
 }
 
 /// 编辑单元格值（FR-250）：列名 + 文本值，`None` 表示 SQL NULL。
@@ -495,74 +505,7 @@ pub struct TableOverview {
     pub constraints: Vec<ConstraintMeta>,
 }
 
-/// 筛选值绑定（FR-242）：能解析为整数/浮点的按数值绑定（PostgreSQL 严格类型比较
-/// 需要），其余按文本（MySQL 隐式转换、PG 日期/布尔文本均可比较）。
-#[derive(Debug, Clone, PartialEq)]
-enum FilterValue {
-    Int(i64),
-    Float(f64),
-    Text(String),
-}
-
-fn parse_filter_value(raw: &str) -> FilterValue {
-    let trimmed = raw.trim();
-    if !trimmed.is_empty() {
-        if let Ok(value) = trimmed.parse::<i64>() {
-            return FilterValue::Int(value);
-        }
-        if let Ok(value) = trimmed.parse::<f64>() {
-            if value.is_finite() {
-                return FilterValue::Float(value);
-            }
-        }
-    }
-    FilterValue::Text(raw.to_string())
-}
-
-/// 由筛选条件生成 WHERE 子句与绑定值。`placeholder` 按方言生成（MySQL `?` / PG `$N`）。
-fn build_filter_clause(
-    filters: &[TableFilter],
-    quote: impl Fn(&str) -> String,
-    placeholder: impl Fn(usize) -> String,
-) -> (String, Vec<FilterValue>) {
-    let mut clauses: Vec<String> = Vec::new();
-    let mut binds: Vec<FilterValue> = Vec::new();
-    for filter in filters {
-        let column = quote(&filter.column);
-        let clause = match filter.op {
-            FilterOp::Eq
-            | FilterOp::NotEq
-            | FilterOp::Gt
-            | FilterOp::GtEq
-            | FilterOp::Lt
-            | FilterOp::LtEq
-            | FilterOp::Like
-            | FilterOp::NotLike => {
-                let op = match filter.op {
-                    FilterOp::Eq => "=",
-                    FilterOp::NotEq => "<>",
-                    FilterOp::Gt => ">",
-                    FilterOp::GtEq => ">=",
-                    FilterOp::Lt => "<",
-                    FilterOp::LtEq => "<=",
-                    FilterOp::Like => "LIKE",
-                    FilterOp::NotLike => "NOT LIKE",
-                    _ => unreachable!(),
-                };
-                binds.push(parse_filter_value(&filter.value));
-                format!("{column} {op} {}", placeholder(binds.len()))
-            }
-            FilterOp::IsNull => format!("{column} IS NULL"),
-            FilterOp::IsNotNull => format!("{column} IS NOT NULL"),
-        };
-        clauses.push(clause);
-    }
-    if clauses.is_empty() {
-        (String::new(), binds)
-    } else {
-        (format!(" WHERE {}", clauses.join(" AND ")), binds)
-    }
-}
+// 筛选值绑定（FR-242）已抽离至 `browse_filter.rs`。
 
 /// 按行值生成参数化 INSERT（FR-252）：列名按方言引用，None 写 NULL 字面量，
 /// 非 None 值参数化绑定（占位符编号按非 NULL 值递增）。
@@ -847,6 +790,20 @@ pub trait Driver: Send + Sync {
         scope: &'a MetadataScope,
         table: &'a str,
     ) -> DriverFuture<'a, Vec<ConstraintMeta>>;
+
+    /// 获取视图或物化视图的服务端定义 DDL（R5）；对象不存在或非视图时返回 `None`。
+    fn get_view_definition<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        view: &'a str,
+    ) -> DriverFuture<'a, Option<String>>;
+
+    /// 列出指定表挂载的触发器（R5）。
+    fn list_triggers<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        table: &'a str,
+    ) -> DriverFuture<'a, Vec<TriggerMeta>>;
 
     /// 一次性拉取整个作用域下所有表的列与约束（FR-263）。
     ///
@@ -1503,6 +1460,65 @@ impl MySqlDriver {
         Ok(overviews.into_values().collect())
     }
 
+    /// 获取视图定义 DDL（R5）：执行 `SHOW CREATE VIEW`，不存在或非视图时返回 `None`。
+    pub async fn get_view_definition(
+        &self,
+        database: &str,
+        view: &str,
+    ) -> Result<Option<String>, DriverError> {
+        let sql = format!(
+            "SHOW CREATE VIEW {}.{}",
+            quote_mysql_ident(database),
+            quote_mysql_ident(view)
+        );
+        match self.pool.fetch_optional(sqlx::raw_sql(&sql)).await {
+            Ok(Some(row)) => Ok(cell_to_string(&row, 1).filter(|s| !s.trim().is_empty())),
+            Ok(None) => Ok(None),
+            Err(sqlx::Error::Database(db_err))
+                if matches!(db_err.code().as_deref(), Some("1146" | "1347" | "42S02")) =>
+            {
+                Ok(None)
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("is not view") || lower.contains("doesn't exist") {
+                    Ok(None)
+                } else {
+                    Err(DriverError::QueryFailed(detail))
+                }
+            }
+        }
+    }
+
+    /// 列出表的触发器（R5）：从 `information_schema.triggers` 按触发器名与顺序读取。
+    pub async fn list_triggers(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<TriggerMeta>, DriverError> {
+        let rows = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT trigger_name, event_manipulation, action_timing, action_statement \
+             FROM information_schema.triggers \
+             WHERE event_object_schema = ? AND event_object_table = ? \
+             ORDER BY trigger_name, action_order",
+        )
+        .bind(database)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, event, timing, statement)| TriggerMeta {
+                name,
+                event,
+                timing,
+                statement,
+            })
+            .collect())
+    }
+
     /// 执行 SQL，支持顶层安全追加 LIMIT、10w 硬上限与 `KILL QUERY` 取消。
     pub async fn query_with_options(
         &self,
@@ -1519,42 +1535,69 @@ impl MySqlDriver {
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
         }
-        self.execute_prepared(&prepared, cancel_token).await
+        self.execute_prepared(&prepared, options.read_timeout, cancel_token)
+            .await
     }
 
     /// 按已分类语句在 pool 新连接上执行（`query` / `query_many` 共用）。
+    /// 仅对 `PreparedSqlKind::Read` 施加 `read_timeout`；写语句不启用读超时。
     async fn execute_prepared(
         &self,
         prepared: &PreparedSql,
+        read_timeout: Option<Duration>,
         cancel_token: CancellationToken,
     ) -> Result<RowSet, DriverError> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| DriverError::QueryFailed(e.to_string()))?;
-        let mysql_thread_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| DriverError::QueryFailed(e.to_string()))?;
-
         match prepared.kind {
             PreparedSqlKind::Read {
                 limit,
                 server_capped,
             } => {
-                self.fetch_read_rows(
-                    &prepared.sql,
-                    limit,
-                    server_capped,
-                    &mut conn,
-                    mysql_thread_id,
-                    cancel_token,
-                )
+                run_with_read_timeout(read_timeout, &cancel_token, |exec_token| async move {
+                    let mut conn = tokio::select! {
+                        biased;
+                        _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                        res = self.pool.acquire() => res.map_err(|e| DriverError::QueryFailed(e.to_string()))?,
+                    };
+                    let mysql_thread_id: u64 = tokio::select! {
+                        biased;
+                        _ = exec_token.cancelled() => {
+                            conn.close_on_drop();
+                            return Err(DriverError::QueryCancelled);
+                        }
+                        res = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn) => {
+                            res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+                        }
+                    };
+                    self.fetch_read_rows(
+                        &prepared.sql,
+                        limit,
+                        server_capped,
+                        &mut conn,
+                        mysql_thread_id,
+                        exec_token,
+                        true,
+                    )
+                    .await
+                })
                 .await
             }
             PreparedSqlKind::Write => {
-                self.execute_write(&prepared.sql, &mut conn, mysql_thread_id, cancel_token)
+                let mut conn = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(|e| DriverError::QueryFailed(e.to_string()))?,
+                };
+                let mysql_thread_id: u64 = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        conn.close_on_drop();
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    res = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn) => {
+                        res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+                    }
+                };
+                self.execute_write(&prepared.sql, &mut conn, mysql_thread_id, cancel_token, true)
                     .await
             }
             PreparedSqlKind::TxControl(_) => unreachable!("TxControl 已在 prepare 后拒绝"),
@@ -1573,19 +1616,22 @@ impl MySqlDriver {
         }
         let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::MySql)?;
         let driver = self.clone();
+        let read_timeout = options.read_timeout;
         query_many_with(
             statements,
             prepared_list,
             move |prepared, token| {
                 let driver = driver.clone();
-                Box::pin(async move { driver.execute_prepared(prepared, token).await })
+                Box::pin(
+                    async move { driver.execute_prepared(prepared, read_timeout, token).await },
+                )
             },
             cancel_token,
         )
         .await
     }
 
-    /// 浏览表数据（FR-242）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
+    /// 浏览表数据（FR-242 / R3 / R4）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
     pub async fn browse_table(
         &self,
         scope: &MetadataScope,
@@ -1596,13 +1642,16 @@ impl MySqlDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
+        let (where_sql, binds) = build_browse_where(
+            &query.filters,
+            query.raw_where.as_deref(),
+            SqlDialect::MySql,
+        )?;
         let from = format!(
             "{}.{}",
             quote_mysql_ident(&scope.database),
             quote_mysql_ident(table)
         );
-        let (where_sql, binds) =
-            build_filter_clause(&query.filters, quote_mysql_ident, |_| "?".to_string());
         let order_sql = query.order.as_ref().map_or(String::new(), |order| {
             format!(
                 " ORDER BY {} {}",
@@ -1619,85 +1668,129 @@ impl MySqlDriver {
         );
         let count_sql = format!("SELECT COUNT(*) FROM {from}{where_sql}");
 
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| DriverError::QueryFailed(e.to_string()))?;
-        let mysql_thread_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| DriverError::QueryFailed(e.to_string()))?;
+        let binds = &binds;
+        let data_sql = &data_sql;
+        let count_sql = &count_sql;
+        let offset = query.offset;
+        run_with_read_timeout(query.read_timeout, &cancel_token, |exec_token| async move {
+            let mut conn = tokio::select! {
+                biased;
+                _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                res = self.pool.acquire() => res.map_err(|e| DriverError::QueryFailed(e.to_string()))?,
+            };
+            let mysql_thread_id: u64 = tokio::select! {
+                biased;
+                _ = exec_token.cancelled() => {
+                    conn.close_on_drop();
+                    return Err(DriverError::QueryCancelled);
+                }
+                res = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn) => {
+                    res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+                }
+            };
 
-        let data_future = async {
-            // describe 拿列头（0 行结果集也需要表头；prepare 阶段不需要绑定值）
-            let mut columns: Vec<String> = (&mut *conn)
-                .describe(&data_sql)
-                .await
-                .map_err(|e| DriverError::QueryFailed(e.to_string()))?
-                .columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect();
-            let mut q = sqlx::query(&data_sql);
-            for value in &binds {
-                q = match value {
-                    FilterValue::Int(v) => q.bind(*v),
-                    FilterValue::Float(v) => q.bind(*v),
-                    FilterValue::Text(v) => q.bind(v.clone()),
-                };
-            }
-            let mut rows = q.fetch(&mut *conn);
-            let mut data: Vec<Vec<Option<String>>> = Vec::new();
-            loop {
-                tokio::select! {
-                    row = rows.try_next() => {
-                        let Some(row) = row.map_err(|e| DriverError::QueryFailed(e.to_string()))? else {
-                            break;
-                        };
-                        if columns.is_empty() {
-                            columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                        }
-                        data.push((0..row.columns().len()).map(|i| cell_to_string(&row, i)).collect());
-                    }
-                    _ = cancel_token.cancelled() => {
-                        drop(rows);
+            let data_future = async {
+                // describe 拿列头（0 行结果集也需要表头；prepare 阶段不需要绑定值）
+                let mut columns: Vec<String> = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => {
                         self.kill_query(mysql_thread_id).await;
+                        conn.close_on_drop();
                         return Err(DriverError::QueryCancelled);
                     }
+                    res = (&mut *conn).describe(data_sql) => {
+                        res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+                            .columns()
+                            .iter()
+                            .map(|c| c.name().to_string())
+                            .collect()
+                    }
+                };
+                let mut q = sqlx::query(data_sql);
+                for value in binds {
+                    q = match value {
+                        FilterValue::Int(v) => q.bind(*v),
+                        FilterValue::Float(v) => q.bind(*v),
+                        FilterValue::Text(v) => q.bind(v.clone()),
+                    };
                 }
-            }
-            Ok((columns, data))
-        };
-        let count_future = self.count_rows(&count_sql, &binds, &cancel_token);
-        let (data_result, total) = tokio::join!(data_future, count_future);
-        let (columns, mut data) = data_result?;
+                let mut rows = q.fetch(&mut *conn);
+                let mut data: Vec<Vec<Option<String>>> = Vec::new();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = exec_token.cancelled() => {
+                            drop(rows);
+                            self.kill_query(mysql_thread_id).await;
+                            conn.close_on_drop();
+                            return Err(DriverError::QueryCancelled);
+                        }
+                        row = rows.try_next() => {
+                            let row = match row {
+                                Ok(row) => row,
+                                Err(_) if exec_token.is_cancelled() => {
+                                    drop(rows);
+                                    conn.close_on_drop();
+                                    return Err(DriverError::QueryCancelled);
+                                }
+                                Err(e) => return Err(DriverError::QueryFailed(e.to_string())),
+                            };
+                            let Some(row) = row else {
+                                break;
+                            };
+                            if columns.is_empty() {
+                                columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                            }
+                            data.push((0..row.columns().len()).map(|i| cell_to_string(&row, i)).collect());
+                        }
+                    }
+                }
+                Ok((columns, data))
+            };
+            let count_future = self.count_rows(count_sql, binds, &exec_token);
+            let (data_result, total) = tokio::join!(data_future, count_future);
+            let (columns, mut data) = data_result?;
 
-        let has_next_page = match total {
-            Some(total) => query.offset + limit < total as usize,
-            None => data.len() > limit,
-        };
-        data.truncate(limit);
-        Ok(TableBrowseResult {
-            row_set: RowSet {
-                columns,
-                rows: data,
-                truncated: false,
-            },
-            total,
-            has_next_page,
+            let has_next_page = match total {
+                Some(total) => offset + limit < total as usize,
+                None => data.len() > limit,
+            };
+            data.truncate(limit);
+            Ok(TableBrowseResult {
+                row_set: RowSet {
+                    columns,
+                    rows: data,
+                    truncated: false,
+                },
+                total,
+                has_next_page,
+            })
         })
+        .await
     }
 
-    /// COUNT 查询：独立连接 + 5s 超时 + 可取消；超时/失败降级 None，不影响浏览主链路。
+    /// COUNT 查询：独立连接 + 5s 超时 + 可取消；超时/取消时主动 KILL 并销毁连接，降级 None。
     async fn count_rows(
         &self,
         sql: &str,
         binds: &[FilterValue],
         cancel_token: &CancellationToken,
     ) -> Option<u64> {
-        let work = async {
-            let mut conn = self.pool.acquire().await.ok()?;
+        let mut conn = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return None,
+            res = self.pool.acquire() => res.ok()?,
+        };
+        let count_thread_id: u64 = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                conn.close_on_drop();
+                return None;
+            }
+            res = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn) => res.ok()?,
+        };
+        let mut discard_conn = false;
+        let count_opt = {
             let mut q = sqlx::query_scalar::<_, i64>(sql);
             for value in binds {
                 q = match value {
@@ -1706,20 +1799,32 @@ impl MySqlDriver {
                     FilterValue::Text(v) => q.bind(v.clone()),
                 };
             }
-            q.fetch_one(&mut *conn).await.ok()
-        };
-        let cancellable = async {
+            let query_fut = q.fetch_one(&mut *conn);
+            tokio::pin!(query_fut);
+            let sleep = tokio::time::sleep(Duration::from_secs(5));
+            tokio::pin!(sleep);
             tokio::select! {
-                result = work => result,
-                _ = cancel_token.cancelled() => None,
+                biased;
+                _ = cancel_token.cancelled() => {
+                    discard_conn = true;
+                    None
+                }
+                _ = &mut sleep => {
+                    discard_conn = true;
+                    None
+                }
+                res = &mut query_fut => res.ok(),
             }
         };
-        match timeout(Duration::from_secs(5), cancellable).await {
-            Ok(value) => value.map(|count| count.max(0) as u64),
-            Err(_) => None,
+        if discard_conn {
+            self.kill_query(count_thread_id).await;
+            conn.close_on_drop();
+            return None;
         }
+        count_opt.map(|count| count.max(0) as u64)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_read_rows(
         &self,
         sql: &str,
@@ -1728,17 +1833,27 @@ impl MySqlDriver {
         conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
         mysql_thread_id: u64,
         cancel_token: CancellationToken,
+        discard_on_dirty: bool,
     ) -> Result<RowSet, DriverError> {
         // 用已持有的连接 describe，不从同一个 pool 再借第二个连接
         //（并发查询占满 pool 时会互相等 describe 的 acquire 造成整体卡死）
-        let mut columns: Vec<String> = (&mut **conn)
-            .describe(sql)
-            .await
-            .map_err(|e| DriverError::QueryFailed(e.to_string()))?
-            .columns()
-            .iter()
-            .map(|c| c.name().to_string())
-            .collect();
+        let mut columns: Vec<String> = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                self.kill_query(mysql_thread_id).await;
+                if discard_on_dirty {
+                    conn.close_on_drop();
+                }
+                return Err(DriverError::QueryCancelled);
+            }
+            res = (&mut **conn).describe(sql) => {
+                res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+                    .columns()
+                    .iter()
+                    .map(|c| c.name().to_string())
+                    .collect()
+            }
+        };
 
         let mut rows = sqlx::query(sql).fetch(&mut **conn);
         let mut data: Vec<Vec<Option<String>>> = Vec::new();
@@ -1746,8 +1861,28 @@ impl MySqlDriver {
 
         loop {
             tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    drop(rows);
+                    self.kill_query(mysql_thread_id).await;
+                    if discard_on_dirty {
+                        conn.close_on_drop();
+                    }
+                    return Err(DriverError::QueryCancelled);
+                }
                 row = rows.try_next() => {
-                    let Some(row) = row.map_err(|e| DriverError::QueryFailed(e.to_string()))? else {
+                    let row = match row {
+                        Ok(row) => row,
+                        Err(_) if cancel_token.is_cancelled() => {
+                            drop(rows);
+                            if discard_on_dirty {
+                                conn.close_on_drop();
+                            }
+                            return Err(DriverError::QueryCancelled);
+                        }
+                        Err(e) => return Err(DriverError::QueryFailed(e.to_string())),
+                    };
+                    let Some(row) = row else {
                         break;
                     };
                     // SHOW PROCESSLIST / EXPLAIN 等语句 prepare 阶段拿不到列元信息
@@ -1761,11 +1896,6 @@ impl MySqlDriver {
                     }
                     data.push((0..row.columns().len()).map(|i| cell_to_string(&row, i)).collect());
                 }
-                _ = cancel_token.cancelled() => {
-                    drop(rows);
-                    self.kill_query(mysql_thread_id).await;
-                    return Err(DriverError::QueryCancelled);
-                }
             }
         }
 
@@ -1774,6 +1904,9 @@ impl MySqlDriver {
         if truncated && !server_capped {
             drop(rows);
             self.kill_query(mysql_thread_id).await;
+            if discard_on_dirty {
+                conn.close_on_drop();
+            }
         }
 
         Ok(RowSet {
@@ -1789,10 +1922,28 @@ impl MySqlDriver {
         conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
         mysql_thread_id: u64,
         cancel_token: CancellationToken,
+        discard_on_dirty: bool,
     ) -> Result<RowSet, DriverError> {
         tokio::select! {
-            result = sqlx::query(sql).execute(&mut **conn) => {
-                let result = result.map_err(|e| DriverError::QueryFailed(e.to_string()))?;
+            biased;
+            _ = cancel_token.cancelled() => {
+                self.kill_query(mysql_thread_id).await;
+                if discard_on_dirty {
+                    conn.close_on_drop();
+                }
+                Err(DriverError::QueryCancelled)
+            }
+            result = conn.execute(sqlx::raw_sql(sql)) => {
+                let result = match result {
+                    Ok(res) => res,
+                    Err(_) if cancel_token.is_cancelled() => {
+                        if discard_on_dirty {
+                            conn.close_on_drop();
+                        }
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    Err(e) => return Err(DriverError::QueryFailed(e.to_string())),
+                };
                 Ok(RowSet {
                     columns: vec!["affected_rows".to_string(), "last_insert_id".to_string()],
                     rows: vec![vec![
@@ -1801,10 +1952,6 @@ impl MySqlDriver {
                     ]],
                     truncated: false,
                 })
-            }
-            _ = cancel_token.cancelled() => {
-                self.kill_query(mysql_thread_id).await;
-                Err(DriverError::QueryCancelled)
             }
         }
     }
@@ -2089,6 +2236,26 @@ impl Driver for MySqlDriver {
         Box::pin(MySqlDriver::list_constraints(self, &scope.database, table))
     }
 
+    fn get_view_definition<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        view: &'a str,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(MySqlDriver::get_view_definition(
+            self,
+            &scope.database,
+            view,
+        ))
+    }
+
+    fn list_triggers<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        table: &'a str,
+    ) -> DriverFuture<'a, Vec<TriggerMeta>> {
+        Box::pin(MySqlDriver::list_triggers(self, &scope.database, table))
+    }
+
     fn schema_overview<'a>(
         &'a self,
         scope: &'a MetadataScope,
@@ -2277,20 +2444,28 @@ impl DriverSession for MySqlSession {
                     limit,
                     server_capped,
                 } => {
-                    self.driver
-                        .fetch_read_rows(
+                    run_with_read_timeout(options.read_timeout, &cancel_token, |exec_token| {
+                        self.driver.fetch_read_rows(
                             &prepared.sql,
                             limit,
                             server_capped,
                             conn,
                             self.mysql_thread_id,
-                            cancel_token,
+                            exec_token,
+                            false,
                         )
-                        .await
+                    })
+                    .await
                 }
                 PreparedSqlKind::Write => {
                     self.driver
-                        .execute_write(&prepared.sql, conn, self.mysql_thread_id, cancel_token)
+                        .execute_write(
+                            &prepared.sql,
+                            conn,
+                            self.mysql_thread_id,
+                            cancel_token,
+                            false,
+                        )
                         .await
                 }
                 PreparedSqlKind::TxControl(tx) => {
@@ -2522,7 +2697,11 @@ pub struct StatementResult {
 
 /// 单条语句的执行结局（FR-243）。
 #[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase", tag = "status")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "status"
+)]
 pub enum StatementOutcome {
     #[serde(rename = "ok")]
     Ok { row_set: RowSet },
@@ -2555,12 +2734,25 @@ enum SplitState {
     DollarQuote,
 }
 
+/// 流式分句器中的 SQLite 触发器体跟踪状态（`CREATE TRIGGER ... BEGIN ... END`）。
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum SqliteTriggerStage {
+    /// 语句起始处：识别 `CREATE [TEMP|TEMPORARY] TRIGGER` 前缀。
+    ScanningHead { saw_create: bool, saw_temp: bool },
+    /// 已确认触发器前缀，等待触发器体关键字 `BEGIN`。
+    WaitBegin,
+    /// 已进入 `BEGIN ... END` 触发器体：内部分号不切分，追踪 `CASE ... END` 配对深度。
+    InBody { case_depth: usize },
+    /// 普通语句或触发器体已闭合，分号正常切分。
+    Done,
+}
+
 /// 流式 SQL 分句器（FR-252 dump 导入）：增量喂入文本块，产出完整语句。
 ///
 /// 状态机与 [`split_statements`] 一致：分号只在普通状态切分，字符串 / 标识符
-/// 引号 / 行块注释 / PG dollar-quoted body 内的分号不切。跨块边界的 lookahead
-/// （`--` / `/*` / `''` / `E'` / `$tag$`）通过字符队列挂起等待下一块；EOF 时处于
-/// 未闭合状态返回 `InvalidSql`（边界不确定即拒绝，绝不尽力执行）。
+/// 引号 / 行块注释 / PG dollar-quoted body 与 SQLite `CREATE TRIGGER ... BEGIN ... END`
+/// 内的分号不切。跨块边界的 lookahead（`--` / `/*` / `''` / `E'` / `$tag$`）通过字符队列
+/// 挂起等待下一块；EOF 时处于未闭合状态返回 `InvalidSql`（边界不确定即拒绝，绝不尽力执行）。
 ///
 /// 反斜杠转义严格按方言区分：
 /// - `MySql`：普通 `'...'` 内启用 `\` 转义；
@@ -2573,6 +2765,10 @@ pub struct StatementSplitter {
     dollar_tag: Vec<char>,
     /// Normal 状态下上一个刚消费的字符是否为标识符字符（用于区分 PG `E'...'` 与 `col_e'...'`）
     prev_is_ident: bool,
+    /// Normal 状态下正在累积的 ASCII 关键字（仅 SQLite 触发器体追踪使用）
+    normal_word: String,
+    /// SQLite `CREATE TRIGGER ... BEGIN ... END` 触发器体跟踪状态
+    sqlite_trigger: SqliteTriggerStage,
     /// 当前语句累积缓冲（分号产出后清空）
     current: String,
     /// 跨块字符队列：新块追加到尾部，lookahead 不足且非 EOF 时暂停消费
@@ -2586,9 +2782,74 @@ impl StatementSplitter {
             state: SplitState::Normal,
             dollar_tag: Vec::new(),
             prev_is_ident: false,
+            normal_word: String::new(),
+            sqlite_trigger: SqliteTriggerStage::ScanningHead {
+                saw_create: false,
+                saw_temp: false,
+            },
             current: String::new(),
             carry: std::collections::VecDeque::new(),
         }
+    }
+
+    fn flush_sqlite_trigger_word(&mut self) {
+        if self.dialect != SqlDialect::Sqlite || self.normal_word.is_empty() {
+            self.normal_word.clear();
+            return;
+        }
+        let word = self.normal_word.to_ascii_uppercase();
+        self.normal_word.clear();
+        self.sqlite_trigger = match self.sqlite_trigger {
+            SqliteTriggerStage::ScanningHead {
+                saw_create,
+                saw_temp,
+            } => {
+                if !saw_create {
+                    if word == "CREATE" {
+                        SqliteTriggerStage::ScanningHead {
+                            saw_create: true,
+                            saw_temp: false,
+                        }
+                    } else {
+                        SqliteTriggerStage::Done
+                    }
+                } else if !saw_temp && matches!(word.as_str(), "TEMP" | "TEMPORARY") {
+                    SqliteTriggerStage::ScanningHead {
+                        saw_create: true,
+                        saw_temp: true,
+                    }
+                } else if word == "TRIGGER" {
+                    SqliteTriggerStage::WaitBegin
+                } else {
+                    SqliteTriggerStage::Done
+                }
+            }
+            SqliteTriggerStage::WaitBegin => {
+                if word == "BEGIN" {
+                    SqliteTriggerStage::InBody { case_depth: 0 }
+                } else {
+                    SqliteTriggerStage::WaitBegin
+                }
+            }
+            SqliteTriggerStage::InBody { case_depth } => {
+                if word == "CASE" {
+                    SqliteTriggerStage::InBody {
+                        case_depth: case_depth + 1,
+                    }
+                } else if word == "END" {
+                    if case_depth > 0 {
+                        SqliteTriggerStage::InBody {
+                            case_depth: case_depth - 1,
+                        }
+                    } else {
+                        SqliteTriggerStage::Done
+                    }
+                } else {
+                    SqliteTriggerStage::InBody { case_depth }
+                }
+            }
+            SqliteTriggerStage::Done => SqliteTriggerStage::Done,
+        };
     }
 
     /// 喂入一块文本；`eof = true` 时冲刷尾部语句并校验闭合状态。
@@ -2622,6 +2883,7 @@ impl StatementSplitter {
                         if ch != '`'
                             || matches!(self.dialect, SqlDialect::MySql | SqlDialect::Sqlite) =>
                     {
+                        self.flush_sqlite_trigger_word();
                         self.current.push(ch);
                         self.carry.pop_front();
                         self.prev_is_ident = false;
@@ -2634,6 +2896,7 @@ impl StatementSplitter {
                         };
                     }
                     '#' if self.dialect == SqlDialect::MySql => {
+                        self.flush_sqlite_trigger_word();
                         self.current.push(ch);
                         self.carry.pop_front();
                         self.prev_is_ident = false;
@@ -2647,6 +2910,7 @@ impl StatementSplitter {
                         let second = self.carry.get(1).copied();
                         match (ch, second) {
                             ('-', Some('-')) | ('/', Some('*')) => {
+                                self.flush_sqlite_trigger_word();
                                 self.current.push(ch);
                                 self.current.push(second.unwrap());
                                 self.carry.pop_front();
@@ -2659,6 +2923,7 @@ impl StatementSplitter {
                                 };
                             }
                             _ => {
+                                self.flush_sqlite_trigger_word();
                                 self.current.push(ch);
                                 self.carry.pop_front();
                                 self.prev_is_ident = false;
@@ -2695,15 +2960,33 @@ impl StatementSplitter {
                         }
                     }
                     ';' => {
+                        self.flush_sqlite_trigger_word();
                         self.carry.pop_front();
                         self.prev_is_ident = false;
-                        let stmt = self.current.trim().to_string();
-                        if !stmt.is_empty() {
-                            out.push(stmt);
+                        if self.dialect == SqlDialect::Sqlite
+                            && matches!(self.sqlite_trigger, SqliteTriggerStage::InBody { .. })
+                        {
+                            self.current.push(';');
+                        } else {
+                            let stmt = self.current.trim().to_string();
+                            if !stmt.is_empty() {
+                                out.push(stmt);
+                            }
+                            self.current.clear();
+                            self.sqlite_trigger = SqliteTriggerStage::ScanningHead {
+                                saw_create: false,
+                                saw_temp: false,
+                            };
                         }
-                        self.current.clear();
                     }
                     _ => {
+                        if self.dialect == SqlDialect::Sqlite {
+                            if ch.is_ascii_alphanumeric() || ch == '_' {
+                                self.normal_word.push(ch);
+                            } else {
+                                self.flush_sqlite_trigger_word();
+                            }
+                        }
                         self.current.push(ch);
                         self.carry.pop_front();
                         self.prev_is_ident = ch.is_alphanumeric() || ch == '_';
@@ -2816,7 +3099,13 @@ impl StatementSplitter {
             }
         }
         if eof {
+            self.flush_sqlite_trigger_word();
             if self.state != SplitState::Normal {
+                return Err(DriverError::InvalidSql);
+            }
+            if self.dialect == SqlDialect::Sqlite
+                && matches!(self.sqlite_trigger, SqliteTriggerStage::InBody { .. })
+            {
                 return Err(DriverError::InvalidSql);
             }
             let tail = self.current.trim().to_string();
@@ -2825,6 +3114,10 @@ impl StatementSplitter {
             }
             self.current.clear();
             self.carry.clear();
+            self.sqlite_trigger = SqliteTriggerStage::ScanningHead {
+                saw_create: false,
+                saw_temp: false,
+            };
         }
         Ok(out)
     }
@@ -2945,9 +3238,10 @@ fn prepare_query_sql_for_dialect(
     dialect: SqlDialect,
 ) -> Result<PreparedSql, DriverError> {
     let sanitized = match dialect {
-        SqlDialect::MySql | SqlDialect::Sqlite => {
-            strip_literals_and_comments_for_dialect(sql, dialect)
-        }
+        SqlDialect::MySql => strip_literals_and_comments_for_dialect(sql, dialect),
+        SqlDialect::Sqlite => mask_sqlite_trigger_body_semicolons(
+            &strip_literals_and_comments_for_dialect(sql, dialect),
+        ),
         SqlDialect::PostgreSql => strip_literals_and_comments_for_dialect(
             &strip_postgres_dollar_quoted_literals(sql),
             dialect,
@@ -3175,6 +3469,91 @@ fn top_level_words(sanitized_stmt: &str) -> Vec<String> {
         }
     }
     words
+}
+
+/// 抹平 SQLite `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ... END` 触发器体内的分号，
+/// 使单条触发器 DDL 在 `prepare_query_sql_for_dialect` 中不被误判为多语句。
+fn mask_sqlite_trigger_body_semicolons(sanitized: &str) -> String {
+    let mut out = String::with_capacity(sanitized.len());
+    let mut stage = SqliteTriggerStage::ScanningHead {
+        saw_create: false,
+        saw_temp: false,
+    };
+    let mut word = String::new();
+
+    let advance_stage = |word: &mut String, stage: &mut SqliteTriggerStage| {
+        if word.is_empty() {
+            return;
+        }
+        let upper = word.to_ascii_uppercase();
+        word.clear();
+        *stage = match *stage {
+            SqliteTriggerStage::ScanningHead {
+                saw_create,
+                saw_temp,
+            } => {
+                if !saw_create {
+                    if upper == "CREATE" {
+                        SqliteTriggerStage::ScanningHead {
+                            saw_create: true,
+                            saw_temp: false,
+                        }
+                    } else {
+                        SqliteTriggerStage::Done
+                    }
+                } else if !saw_temp && matches!(upper.as_str(), "TEMP" | "TEMPORARY") {
+                    SqliteTriggerStage::ScanningHead {
+                        saw_create: true,
+                        saw_temp: true,
+                    }
+                } else if upper == "TRIGGER" {
+                    SqliteTriggerStage::WaitBegin
+                } else {
+                    SqliteTriggerStage::Done
+                }
+            }
+            SqliteTriggerStage::WaitBegin => {
+                if upper == "BEGIN" {
+                    SqliteTriggerStage::InBody { case_depth: 0 }
+                } else {
+                    SqliteTriggerStage::WaitBegin
+                }
+            }
+            SqliteTriggerStage::InBody { case_depth } => {
+                if upper == "CASE" {
+                    SqliteTriggerStage::InBody {
+                        case_depth: case_depth + 1,
+                    }
+                } else if upper == "END" {
+                    if case_depth > 0 {
+                        SqliteTriggerStage::InBody {
+                            case_depth: case_depth - 1,
+                        }
+                    } else {
+                        SqliteTriggerStage::Done
+                    }
+                } else {
+                    SqliteTriggerStage::InBody { case_depth }
+                }
+            }
+            SqliteTriggerStage::Done => SqliteTriggerStage::Done,
+        };
+    };
+
+    for ch in sanitized.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            out.push(ch);
+        } else {
+            advance_stage(&mut word, &mut stage);
+            if ch == ';' && matches!(stage, SqliteTriggerStage::InBody { .. }) {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
 }
 
 fn trim_trailing_terminators(sql: &str) -> String {
@@ -3505,7 +3884,7 @@ mod tests {
 
     #[test]
     fn filter_clause_escapes_identifiers_and_parameterizes_values() {
-        let (sql, binds) = build_filter_clause(
+        let (sql, binds) = browse_filter::build_filter_clause(
             &[
                 TableFilter {
                     column: "user`name".to_string(),
@@ -3525,7 +3904,8 @@ mod tests {
             ],
             quote_mysql_ident,
             |_| "?".to_string(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             sql,
             " WHERE `user``name` = ? AND `note` LIKE ? AND `deleted` IS NULL"
@@ -3536,7 +3916,7 @@ mod tests {
         );
 
         // 注入尝试：值绝不进入 SQL 文本
-        let (sql, binds) = build_filter_clause(
+        let (sql, binds) = browse_filter::build_filter_clause(
             &[TableFilter {
                 column: "id".to_string(),
                 op: FilterOp::Eq,
@@ -3544,14 +3924,15 @@ mod tests {
             }],
             quote_mysql_ident,
             |_| "?".to_string(),
-        );
+        )
+        .unwrap();
         assert!(!sql.contains("DROP"), "注入文本不得进入 SQL: {sql}");
         assert_eq!(binds.len(), 1);
     }
 
     #[test]
     fn pg_filter_clause_uses_numbered_placeholders() {
-        let (sql, binds) = build_filter_clause(
+        let (sql, binds) = browse_filter::build_filter_clause(
             &[
                 TableFilter {
                     column: "a".to_string(),
@@ -3566,9 +3947,44 @@ mod tests {
             ],
             quote_pg_ident,
             |n| format!("${n}"),
-        );
+        )
+        .unwrap();
         assert_eq!(sql, " WHERE \"a\" = $1 AND \"b\" <> $2");
         assert_eq!(binds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_with_read_timeout_distinguishes_timeout_from_user_cancel() {
+        // 超时触发：child_token 被取消且映射到 QueryTimeout
+        let caller = CancellationToken::new();
+        let err = run_with_read_timeout(
+            Some(Duration::from_millis(20)),
+            &caller,
+            |child| async move {
+                child.cancelled().await;
+                Err::<(), _>(DriverError::QueryCancelled)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.i18n_key(), "error.driver.query_timeout");
+        assert!(matches!(err, DriverError::QueryTimeout));
+
+        // 用户主动取消：即使启用了 read_timeout，也应保持返回 QueryCancelled
+        let caller = CancellationToken::new();
+        let trigger = caller.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            trigger.cancel();
+        });
+        let err =
+            run_with_read_timeout(Some(Duration::from_secs(5)), &caller, |child| async move {
+                child.cancelled().await;
+                Err::<(), _>(DriverError::QueryCancelled)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DriverError::QueryCancelled));
     }
 
     #[test]
@@ -3753,6 +4169,7 @@ mod tests {
         let options = QueryOptions {
             row_limit: 10,
             allow_write: false,
+            ..Default::default()
         };
 
         let read = prepare_query_sql_for_dialect("SELECT * FROM t", options, SqlDialect::Sqlite)
@@ -3880,6 +4297,15 @@ mod tests {
             split_statements("SELECT '$a$'; SELECT 2", SqlDialect::Sqlite).unwrap(),
             vec!["SELECT '$a$'".to_string(), "SELECT 2".to_string()]
         );
+        // SQLite CREATE TRIGGER ... BEGIN ... END 内的分号（含 CASE...END）不切分
+        let trig_script = "CREATE TRIGGER tr1 INSERT ON users BEGIN UPDATE users SET x = CASE WHEN 1 THEN 2 END; SELECT 1; END; CREATE TEMP TRIGGER tr2 AFTER DELETE ON users BEGIN SELECT 2; END;";
+        assert_eq!(
+            split_statements(trig_script, SqlDialect::Sqlite).unwrap(),
+            vec![
+                "CREATE TRIGGER tr1 INSERT ON users BEGIN UPDATE users SET x = CASE WHEN 1 THEN 2 END; SELECT 1; END".to_string(),
+                "CREATE TEMP TRIGGER tr2 AFTER DELETE ON users BEGIN SELECT 2; END".to_string(),
+            ]
+        );
         assert!(split_statements("SELECT 'abc", SqlDialect::Sqlite).is_err());
     }
 
@@ -3918,6 +4344,7 @@ mod tests {
         let options = QueryOptions {
             row_limit: 10,
             allow_write: true,
+            ..Default::default()
         };
         let error = prepare_statements("SELECT 1; BEGIN; SELECT 2", options, SqlDialect::MySql)
             .expect_err("脚本含事务语句必须整体拒绝");
@@ -4072,6 +4499,7 @@ mod tests {
             QueryOptions {
                 row_limit: 20,
                 allow_write: false,
+                ..Default::default()
             },
         )
         .expect("CTE SELECT 应通过");
@@ -4114,6 +4542,7 @@ mod tests {
                 QueryOptions {
                     row_limit: 10,
                     allow_write: false,
+                    ..Default::default()
                 },
                 SqlDialect::PostgreSql,
             )
@@ -4161,6 +4590,7 @@ mod tests {
             QueryOptions {
                 row_limit: 10,
                 allow_write: true,
+                ..Default::default()
             },
             SqlDialect::PostgreSql,
         )
@@ -4302,6 +4732,7 @@ mod tests {
             QueryOptions {
                 row_limit: 10,
                 allow_write: true,
+                ..Default::default()
             },
         )
         .expect("确认后允许执行单条写 SQL");

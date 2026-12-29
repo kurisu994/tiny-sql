@@ -32,6 +32,7 @@ import { connectionEnv, envLabel } from "@/lib/connection-meta";
 import {
   connectionApi,
   driverLabel,
+  isFileBasedDriver,
   translateError,
   type SharePreviewItem,
   type StoredConnection,
@@ -310,7 +311,8 @@ export function ShareDialog({
                             <Badge variant="muted" size="xs">
                               {driverLabel(connection.driver)}
                             </Badge>
-                            {connection.ssh.enabled && (
+                            {!isFileBasedDriver(connection.driver) &&
+                              connection.ssh.enabled && (
                               <Badge
                                 variant="muted"
                                 size="xs"

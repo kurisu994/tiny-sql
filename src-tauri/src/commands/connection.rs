@@ -19,7 +19,8 @@ use db_driver::{
 use serde::{Deserialize, Serialize};
 use ssh_multihop::{
     HopRttCallback, HopRttEvent, HopRttSample, HopStatusCallback, HopStatusEvent, HostKeyDecision,
-    HostKeyQuery, HostKeyVerifier, KeepaliveConfig, SshAuth, SshHop, TunnelContext,
+    HostKeyQuery, HostKeyVerifier, KeepaliveConfig, KeyboardInteractiveCallback,
+    KeyboardInteractiveRequest, SshAuth, SshHop, TunnelContext,
 };
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
@@ -114,23 +115,30 @@ pub async fn connection_create(
     Ok(conn)
 }
 
-/// 更新连接（前端传完整含 id 的记录）。
+/// 更新连接（前端传完整含 id 的记录）。若连接处于打开状态，同步刷新 `read_timeout`。
 #[tauri::command]
 pub async fn connection_update(
     state: State<'_, AppState>,
     mut connection: StoredConnection,
 ) -> Result<(), String> {
+    let conn_id = connection.id.clone();
+    let next_read_timeout = build_read_timeout(&connection.advanced);
     connection.env = store::normalize_env(&connection.env);
     connection.group = store::normalize_group(connection.group);
-    state.store.lock().unwrap().upsert(connection)
+    state.store.lock().unwrap().upsert(connection)?;
+    if let Some(open) = state.connections.lock().await.get_mut(&conn_id) {
+        open.read_timeout = next_read_timeout;
+    }
+    Ok(())
 }
 
-/// 删除连接，同时清理会话缓存与已持久化的 passphrase。
+/// 删除连接，同时清理会话缓存、已持久化的 passphrase 与查询工作台草稿。
 #[tauri::command]
 pub async fn connection_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.passphrases.lock().unwrap().remove(&id);
-    // secrets 清理失败不阻塞连接删除（例如当前处于锁定状态，解锁后可再清理）
+    // secrets 与草稿清理失败不阻塞连接删除（例如当前处于锁定状态，解锁后可再清理）
     let _ = state.security.remove_secret(&id);
+    let _ = state.workbench_drafts.clear_for_connection(&id);
     state.store.lock().unwrap().delete(&id)
 }
 
@@ -177,12 +185,17 @@ pub async fn connection_test(
         let ctx = TunnelContext {
             status_cb: None,
             rtt_cb: None,
-            verifier: Some(build_verifier(&app, &state, test_id)),
+            verifier: Some(build_verifier(&app, &state, test_id.clone())),
+            keyboard_interactive_cb: Some(build_keyboard_interactive_callback(
+                &app,
+                &state,
+                test_id.clone(),
+            )),
             keepalive: build_tunnel_keepalive(&input.advanced),
         };
-        let tunnel = ssh_multihop::open(&hops, &input.host, input.port, &ctx)
-            .await
-            .map_err(|e| e.i18n_key().to_string())?;
+        let tunnel_res = ssh_multihop::open(&hops, &input.host, input.port, &ctx).await;
+        state.ssh_challenge.cancel_connection(&test_id);
+        let tunnel = tunnel_res.map_err(|e| e.i18n_key().to_string())?;
         let tunnel_ms = elapsed_ms(tunnel_started);
         let addr = tunnel.local_addr();
         (
@@ -246,6 +259,7 @@ fn to_runtime_hop(hop: &store::SshHop, passphrase: Option<&str>) -> Result<SshHo
             passphrase: passphrase.map(|s| s.to_string()),
         },
         "agent" => SshAuth::Agent,
+        "keyboardInteractive" => SshAuth::KeyboardInteractive,
         _ => return Err("error.ssh.invalid_auth_type".to_string()),
     };
     Ok(SshHop {
@@ -304,6 +318,13 @@ fn build_connect_timeout(advanced: &AdvancedConfig) -> Option<Duration> {
     advanced
         .connect_timeout_enabled
         .then(|| Duration::from_secs(advanced.connect_timeout_seconds.max(1)))
+}
+
+/// 根据高级配置派生语句级读超时（至少 1 秒；未开启返回 `None`）。
+pub(crate) fn build_read_timeout(advanced: &AdvancedConfig) -> Option<Duration> {
+    advanced
+        .read_timeout_enabled
+        .then(|| Duration::from_secs(advanced.read_timeout_seconds.max(1)))
 }
 
 /// 把持久化高级设置转换成独立 SSH crate 的 keepalive 参数。
@@ -472,6 +493,16 @@ pub async fn connection_reconnect(
     passphrase: Option<String>,
     database_override: Option<String>,
 ) -> Result<String, String> {
+    if let Some(expected) = expected_session_id.as_deref() {
+        let connections = state.connections.lock().await;
+        if let Some(current) = connections.get(&id) {
+            if !expected_session_matches(&current.session_id, Some(expected)) {
+                return Ok(current.session_id.clone());
+            }
+        }
+    }
+    // 先唤醒可能正在等待交互式认证的挑战，避免与 lifecycle 锁互相等待
+    state.ssh_challenge.cancel_connection(&id);
     let lifecycle = state.connection_lifecycle(&id);
     let _lifecycle = lifecycle.lock().await;
     let old = {
@@ -485,6 +516,7 @@ pub async fn connection_reconnect(
         }
         connections.remove(&id)
     };
+    state.ssh_challenge.cancel_connection(&id);
     cancel_connection_queries(&state.queries, &id).await;
     close_connection_sessions(&state.sessions, &id).await;
     if let Some(old) = old {
@@ -548,11 +580,17 @@ async fn open_connection_locked(
                 session_id.clone(),
             )),
             verifier: Some(build_verifier(app, state, id.to_string())),
+            keyboard_interactive_cb: Some(build_keyboard_interactive_callback(
+                app,
+                state,
+                id.to_string(),
+            )),
             keepalive: build_tunnel_keepalive(&conn.advanced),
         };
         let tunnel = match ssh_multihop::open(&hops, &conn.host, conn.port, &ctx).await {
             Ok(tunnel) => tunnel,
             Err(e) => {
+                state.ssh_challenge.cancel_connection(id);
                 if let Some(hop_index) = e.hop_index() {
                     emit_hop_status(
                         app,
@@ -627,6 +665,7 @@ async fn open_connection_locked(
             tunnel,
             session_id: session_id.clone(),
             db_rtt_task: Some(db_rtt_task),
+            read_timeout: build_read_timeout(&conn.advanced),
         },
     );
     let now = chrono::Utc::now().to_rfc3339();
@@ -642,6 +681,15 @@ pub async fn connection_close(
     id: String,
     expected_session_id: Option<String>,
 ) -> Result<(), String> {
+    if let Some(expected) = expected_session_id.as_deref() {
+        let connections = state.connections.lock().await;
+        if let Some(current) = connections.get(&id) {
+            if !expected_session_matches(&current.session_id, Some(expected)) {
+                return Ok(());
+            }
+        }
+    }
+    state.ssh_challenge.cancel_connection(&id);
     let lifecycle = state.connection_lifecycle(&id);
     let _lifecycle = lifecycle.lock().await;
     let conn = {
@@ -655,6 +703,7 @@ pub async fn connection_close(
         }
         connections.remove(&id)
     };
+    state.ssh_challenge.cancel_connection(&id);
     cancel_connection_queries(&state.queries, &id).await;
     close_connection_sessions(&state.sessions, &id).await;
     if let Some(conn) = conn {
@@ -846,6 +895,22 @@ fn build_verifier(
     })
 }
 
+/// 构造 SSH keyboard-interactive 挑战回调：挂起等待前端 OTP / 2FA 弹窗回答。
+fn build_keyboard_interactive_callback(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    connection_id: String,
+) -> KeyboardInteractiveCallback {
+    let ssh_challenge = state.ssh_challenge.clone();
+    let app = app.clone();
+    Arc::new(move |req: KeyboardInteractiveRequest| {
+        let ssh_challenge = ssh_challenge.clone();
+        let app = app.clone();
+        let connection_id = connection_id.clone();
+        Box::pin(async move { ssh_challenge.request(&app, &connection_id, req).await })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,7 +938,9 @@ mod tests {
                 assert_eq!(path, "~/.ssh/id_ed25519");
                 assert_eq!(passphrase.as_deref(), Some("test-secret"));
             }
-            SshAuth::Password(_) | SshAuth::Agent => panic!("应构造私钥认证"),
+            SshAuth::Password(_) | SshAuth::Agent | SshAuth::KeyboardInteractive => {
+                panic!("应构造私钥认证")
+            }
         }
     }
 
@@ -998,7 +1065,9 @@ mod tests {
 
         match &hops[0].auth {
             SshAuth::PrivateKey { passphrase, .. } => assert!(passphrase.is_none()),
-            SshAuth::Password(_) | SshAuth::Agent => panic!("应构造私钥认证"),
+            SshAuth::Password(_) | SshAuth::Agent | SshAuth::KeyboardInteractive => {
+                panic!("应构造私钥认证")
+            }
         }
     }
 
@@ -1018,6 +1087,50 @@ mod tests {
 
         let hops = build_runtime_hops(&ssh, Some("ignored-passphrase")).unwrap();
         assert!(matches!(hops[0].auth, SshAuth::Agent));
+    }
+
+    #[test]
+    fn keyboard_interactive_auth_type_maps_correctly_and_ignores_secrets() {
+        let ssh = SshConfig {
+            enabled: true,
+            hops: vec![store::SshHop {
+                host: "bastion.example.com".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth_type: "keyboardInteractive".to_string(),
+                password: Some("should-be-ignored".to_string()),
+                private_key_path: Some("~/.ssh/id_ed25519".to_string()),
+            }],
+        };
+
+        let hops = build_runtime_hops(&ssh, Some("ignored-passphrase")).unwrap();
+        assert!(matches!(hops[0].auth, SshAuth::KeyboardInteractive));
+    }
+
+    #[test]
+    fn build_read_timeout_respects_enabled_flag_and_clamps_zero() {
+        let disabled = AdvancedConfig::default();
+        assert_eq!(build_read_timeout(&disabled), None);
+
+        let enabled_zero = AdvancedConfig {
+            read_timeout_enabled: true,
+            read_timeout_seconds: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_read_timeout(&enabled_zero),
+            Some(Duration::from_secs(1))
+        );
+
+        let enabled_custom = AdvancedConfig {
+            read_timeout_enabled: true,
+            read_timeout_seconds: 45,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_read_timeout(&enabled_custom),
+            Some(Duration::from_secs(45))
+        );
     }
 
     #[test]

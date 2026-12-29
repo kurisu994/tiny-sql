@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
+use crate::commands::query::driver_and_timeout_of;
 use crate::state::AppState;
 
 /// 支持的导出格式。
@@ -47,19 +48,14 @@ pub async fn db_export_query(
     format: ExportFormat,
     path: String,
 ) -> Result<ExportResult, String> {
-    let driver = {
-        let conns = state.connections.lock().await;
-        conns
-            .get(&id)
-            .map(|c| c.driver.clone())
-            .ok_or_else(|| "error.connection.not_open".to_string())?
-    };
+    let (driver, read_timeout) = driver_and_timeout_of(&state, &id).await?;
     let row_set = Driver::query(
         &driver,
         &sql,
         QueryOptions {
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: false,
+            read_timeout,
         },
         CancellationToken::new(),
     )

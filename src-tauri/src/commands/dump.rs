@@ -398,6 +398,7 @@ async fn run_export(
                     db_driver::QueryOptions {
                         row_limit: 10,
                         allow_write: false,
+                        ..Default::default()
                     },
                     token.clone(),
                 )
@@ -441,6 +442,7 @@ async fn run_export(
                     db_driver::QueryOptions {
                         row_limit: 1,
                         allow_write: false,
+                        ..Default::default()
                     },
                     token.clone(),
                 )
@@ -479,6 +481,7 @@ async fn run_export(
                     order: None,
                     limit: DUMP_PAGE_SIZE,
                     offset,
+                    ..Default::default()
                 },
                 token.clone(),
             )
@@ -627,6 +630,7 @@ async fn run_import_dump(
                 db_driver::QueryOptions {
                     row_limit: 1,
                     allow_write: true,
+                    ..Default::default()
                 },
                 token.clone(),
             )
@@ -843,6 +847,7 @@ mod tests {
                 db_driver::QueryOptions {
                     row_limit: 10,
                     allow_write: true,
+                    ..Default::default()
                 },
                 CancellationToken::new(),
             )
@@ -892,6 +897,7 @@ mod tests {
                 db_driver::QueryOptions {
                     row_limit: 10,
                     allow_write: true,
+                    ..Default::default()
                 },
                 CancellationToken::new(),
             )
@@ -951,6 +957,7 @@ mod tests {
             db_driver::QueryOptions {
                 row_limit: 10,
                 allow_write: true,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1018,6 +1025,7 @@ mod tests {
                 db_driver::QueryOptions {
                     row_limit: 10,
                     allow_write: true,
+                    ..Default::default()
                 },
                 CancellationToken::new(),
             )
@@ -1045,6 +1053,7 @@ mod tests {
             db_driver::QueryOptions {
                 row_limit: 10,
                 allow_write: true,
+                ..Default::default()
             },
             CancellationToken::new(),
         )

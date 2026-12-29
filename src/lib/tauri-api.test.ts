@@ -1,6 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { translateError } from "@/lib/tauri-api";
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "@tauri-apps/api/core";
+
+import { dbApi, translateError, workbenchDraftsApi } from "@/lib/tauri-api";
+
+const mockInvoke = vi.mocked(invoke);
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+});
 
 describe("translateError", () => {
   it("已知 i18n key 翻译成中文", () => {
@@ -44,5 +54,83 @@ describe("translateError", () => {
     expect(translateError({ key: "error.ai.request_failed" })).toBe(
       "AI 服务请求失败，请检查地址、密钥或本地服务状态",
     );
+  });
+
+  it("翻译 SSH 交互式认证取消与查询超时错误 key", () => {
+    expect(translateError("error.ssh.auth_cancelled")).toBe(
+      "SSH 交互式认证已取消",
+    );
+    expect(translateError({ key: "error.driver.query_timeout" })).toBe(
+      "SQL 查询执行超时，已自动取消",
+    );
+  });
+
+  it("封装 workbenchDraftsApi / getViewDefinition / listTriggers 与 rawWhere IPC 参数", async () => {
+    mockInvoke.mockResolvedValue(null);
+    await workbenchDraftsApi.load("c1");
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_load", {
+      connectionId: "c1",
+    });
+
+    await workbenchDraftsApi.save({
+      connectionId: "c1",
+      activeTabId: "t1",
+      tabs: [{ id: "t1", title: "日报", sqlText: "SELECT 1", filePath: null }],
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_save", {
+      input: {
+        connectionId: "c1",
+        activeTabId: "t1",
+        tabs: [
+          { id: "t1", title: "日报", sqlText: "SELECT 1", filePath: null },
+        ],
+      },
+    });
+
+    await workbenchDraftsApi.clear("c1");
+    expect(mockInvoke).toHaveBeenCalledWith("workbench_drafts_clear", {
+      connectionId: "c1",
+    });
+
+    await dbApi.getViewDefinition("c1", "app", null, "v_users");
+    expect(mockInvoke).toHaveBeenCalledWith("db_get_view_definition", {
+      id: "c1",
+      database: "app",
+      schema: null,
+      view: "v_users",
+    });
+
+    await dbApi.listTriggers("c1", "app", "public", "users");
+    expect(mockInvoke).toHaveBeenCalledWith("db_list_triggers", {
+      id: "c1",
+      database: "app",
+      schema: "public",
+      table: "users",
+    });
+
+    await dbApi.browseTable({
+      id: "c1",
+      database: "app",
+      schema: null,
+      table: "users",
+      filters: [{ column: "id", op: "in", value: "1,2" }],
+      rawWhere: "  status = 'active'  ",
+      order: null,
+      limit: 100,
+      offset: 0,
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("db_browse_table", {
+      id: "c1",
+      input: {
+        database: "app",
+        schema: null,
+        table: "users",
+        filters: [{ column: "id", op: "in", value: "1,2" }],
+        rawWhere: "status = 'active'",
+        order: null,
+        limit: 100,
+        offset: 0,
+      },
+    });
   });
 });

@@ -17,7 +17,7 @@ export interface ConnectionFormAdvancedProps {
 
 /**
  * 连接表单「高级」标签页组件（§6.1）：
- * 分组展示生效参数（保活 / 超时 / 自动连接）与规划中参数（读超时 / 写超时 / 压缩），
+ * 分组展示生效参数（保活 / 连接超时 / 读取超时 / 自动连接）与规划中参数（写超时 / 压缩），
  * 保留全部原生 checkbox / spinbutton 语义与表单单测契约。
  */
 export function ConnectionFormAdvanced({
@@ -57,6 +57,13 @@ export function ConnectionFormAdvanced({
             onEnabledChange={(checked) => set("connectTimeoutEnabled", checked)}
             onValueChange={(value) => set("connectTimeoutSeconds", value)}
           />
+          <AdvancedNumberOption
+            label="读取超时（秒）"
+            enabled={advanced.readTimeoutEnabled}
+            value={advanced.readTimeoutSeconds}
+            onEnabledChange={(checked) => set("readTimeoutEnabled", checked)}
+            onValueChange={(value) => set("readTimeoutSeconds", value)}
+          />
           <AdvancedToggle
             label="自动连接"
             checked={advanced.autoConnect}
@@ -71,14 +78,6 @@ export function ConnectionFormAdvanced({
           即将支持
         </div>
         <div className="space-y-3 px-4 py-3">
-          <AdvancedNumberOption
-            label="读取超时（秒）"
-            enabled={advanced.readTimeoutEnabled}
-            value={advanced.readTimeoutSeconds}
-            planned
-            onEnabledChange={(checked) => set("readTimeoutEnabled", checked)}
-            onValueChange={(value) => set("readTimeoutSeconds", value)}
-          />
           <AdvancedNumberOption
             label="写入超时（秒）"
             enabled={advanced.writeTimeoutEnabled}

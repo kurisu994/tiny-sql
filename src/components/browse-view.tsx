@@ -97,8 +97,11 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
 
   // 筛选草稿：本地编辑，点「应用」或按 Enter 才提交服务端生效
   const [drafts, setDrafts] = useState<TableFilter[]>(browse?.filters ?? []);
+  const [rawWhereDraft, setRawWhereDraft] = useState(browse?.rawWhere ?? "");
   const [filterBarOpen, setFilterBarOpen] = useState(
-    () => (browse?.filters.length ?? 0) > 0,
+    () =>
+      (browse?.filters.length ?? 0) > 0 ||
+      Boolean(browse?.rawWhere?.trim()),
   );
   // 子视图：数据 / 结构（FR-251）
   const [subView, setSubView] = useState<"data" | "structure">("data");
@@ -111,10 +114,14 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
 
   useEffect(() => {
     setDrafts(browse?.filters ?? []);
-    if ((browse?.filters.length ?? 0) > 0) {
+    setRawWhereDraft(browse?.rawWhere ?? "");
+    if (
+      (browse?.filters.length ?? 0) > 0 ||
+      Boolean(browse?.rawWhere?.trim())
+    ) {
       setFilterBarOpen(true);
     }
-  }, [tab.id, browse?.filters]);
+  }, [tab.id, browse?.filters, browse?.rawWhere]);
 
   // 异步拉取当前绑定表的外键约束（用于单元格检查器穿透跳转）
   useEffect(() => {
@@ -321,9 +328,10 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
       ? Math.max(1, Math.ceil(browse.total / browse.pageSize))
       : null;
 
-  const showFilterBar =
-    subView === "data" &&
-    (filterBarOpen || drafts.length > 0 || browse.filters.length > 0);
+  const activeFilterCount =
+    browse.filters.length + ((browse.rawWhere ?? "").trim() ? 1 : 0);
+
+  const showFilterBar = subView === "data" && filterBarOpen;
 
   return (
     <div data-slot="browse-view" className="flex h-full flex-col bg-background">
@@ -372,33 +380,24 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
               type="button"
               size="xs"
               variant={
-                showFilterBar || browse.filters.length > 0 ? "secondary" : "ghost"
+                showFilterBar || activeFilterCount > 0 ? "secondary" : "ghost"
               }
               onClick={() => {
-                if (
-                  showFilterBar &&
-                  drafts.length === 0 &&
-                  browse.filters.length === 0
-                ) {
-                  setFilterBarOpen(false);
-                } else if (drafts.length === 0) {
-                  handleAddDraft();
-                } else {
-                  setFilterBarOpen((open) => !open);
-                }
+                // 仅切换筛选栏展开态，不再预插未填写的列草稿行，避免直接写原生 WHERE 时混入空等值条件
+                setFilterBarOpen((open) => !open);
               }}
-              disabled={columns.length === 0 && drafts.length === 0}
+              disabled={columns.length === 0 && drafts.length === 0 && !showFilterBar}
               className="gap-1"
             >
               <FilterIcon className="size-3" strokeWidth={1.75} />
               筛选
-              {browse.filters.length > 0 && (
+              {activeFilterCount > 0 && (
                 <Badge
                   variant="default"
                   size="xs"
                   className="ml-0.5 tabular-nums"
                 >
-                  {browse.filters.length}
+                  {activeFilterCount}
                 </Badge>
               )}
             </Button>
@@ -512,22 +511,30 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
           columns={columns}
           drafts={drafts}
           appliedFilters={browse.filters}
+          rawWhere={rawWhereDraft}
+          appliedRawWhere={browse.rawWhere}
           running={running}
           onPatchDraft={patchDraft}
           onRemoveDraft={(idx) =>
             setDrafts((items) => items.filter((_, i) => i !== idx))
           }
           onAddDraft={handleAddDraft}
+          onRawWhereChange={setRawWhereDraft}
           onClearAll={() =>
             void runGuardedAction("清空筛选", async () => {
               setDrafts([]);
+              setRawWhereDraft("");
               setFilterBarOpen(false);
-              await browseSetFilters(tab.id, []);
+              await browseSetFilters(tab.id, [], "");
             })
           }
           onApply={() =>
             void runGuardedAction("应用筛选", () =>
-              browseSetFilters(tab.id, normalizeFilters(drafts)),
+              browseSetFilters(
+                tab.id,
+                normalizeFilters(drafts),
+                rawWhereDraft.trim(),
+              ),
             )
           }
         />
@@ -578,11 +585,22 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
               }
               onToggleDelete={(rowKey) => browseToggleDelete(tab.id, rowKey)}
               onAddRow={() => browseAddRow(tab.id)}
+              readOnly={readOnly}
+              submitting={browse.submitting}
+              constraints={constraintsByTable[browse.table] ?? []}
+              driver={driver}
+              tableName={browse.table}
+              database={targetDb}
+              schema={targetSchema}
             />
           ) : (
             <ResultTable
               rowSet={tab.rowSet}
               connectionId={targetConnId}
+              driver={driver}
+              tableName={browse.table}
+              database={targetDb}
+              schema={targetSchema}
               sort={browse.order}
               onSort={toggleSort}
               constraints={constraintsByTable[browse.table] ?? []}

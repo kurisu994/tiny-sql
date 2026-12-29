@@ -107,7 +107,7 @@ export function WelcomeStage({
             <h2 className="text-lg font-semibold tracking-tight text-foreground">
               欢迎使用 tiny-sql
             </h2>
-            <p className="max-w-md text-xs leading-relaxed text-muted-foreground">
+            <p className="max-w-md text-balance text-xs leading-relaxed text-muted-foreground">
               多级 SSH 跳板机友好的 MySQL / PostgreSQL / SQLite 桌面客户端。
               {connections.length > 0
                 ? "从左侧双击连接，或点击下方快捷入口直接开始。"
@@ -273,13 +273,13 @@ export function WelcomeStage({
             variant="ghost"
             size="xs"
             onClick={onOpenSettings}
-            className="h-6 gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+            className="h-6 gap-1.5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
           >
-            <SettingsIcon className="size-3" strokeWidth={1.75} />
-            应用设置
-            <kbd className="rounded border border-border bg-muted/70 px-1 py-0.5 font-mono text-[10px]">
+            <kbd className="rounded border border-border bg-muted/70 px-1.5 py-0.5 font-mono text-[10px]">
               {settingsKey}
             </kbd>
+            <SettingsIcon className="size-3" strokeWidth={1.75} />
+            应用设置
           </Button>
         </div>
       </div>

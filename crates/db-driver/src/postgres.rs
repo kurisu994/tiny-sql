@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
@@ -7,6 +8,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::browse_filter::build_pg_browse_where;
 
 /// PostgreSQL 连接参数，集中管理 SSL 模式、证书路径与建连超时。
 #[derive(Debug, Clone, Default)]
@@ -539,6 +541,86 @@ impl PostgresDriver {
             .collect())
     }
 
+    /// 获取视图或物化视图定义 DDL（R5）。不存在或非视图时返回 `None`。
+    pub async fn get_view_definition(
+        &self,
+        scope: &MetadataScope,
+        view: &str,
+    ) -> Result<Option<String>, DriverError> {
+        self.ensure_current_database(&scope.database).await?;
+        let schema = scope
+            .schema
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(DriverError::SchemaRequired)?;
+        let row = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT c.relkind::text, pg_get_viewdef(c.oid, true) \
+             FROM pg_class AS c \
+             JOIN pg_namespace AS n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v', 'm')",
+        )
+        .bind(schema)
+        .bind(view)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(query_failed)?;
+        let Some((relkind, Some(def))) = row else {
+            return Ok(None);
+        };
+        let body = def.trim().trim_end_matches(';').trim();
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let target = format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(view));
+        let ddl = if relkind == "m" {
+            format!("CREATE MATERIALIZED VIEW {target} AS\n{body};")
+        } else {
+            format!("CREATE OR REPLACE VIEW {target} AS\n{body};")
+        };
+        Ok(Some(ddl))
+    }
+
+    /// 列出表的非内部触发器（R5），从 `pg_trigger` 解码触发时机、事件集合与定义 DDL。
+    pub async fn list_triggers(
+        &self,
+        scope: &MetadataScope,
+        table: &str,
+    ) -> Result<Vec<TriggerMeta>, DriverError> {
+        self.ensure_current_database(&scope.database).await?;
+        let schema = scope
+            .schema
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or(DriverError::SchemaRequired)?;
+        let rows = sqlx::query_as::<_, (String, i32, String)>(
+            "SELECT t.tgname, t.tgtype::INT4, pg_get_triggerdef(t.oid, true) \
+             FROM pg_trigger AS t \
+             JOIN pg_class AS c ON c.oid = t.tgrelid \
+             JOIN pg_namespace AS n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 \
+               AND c.relname = $2 \
+               AND NOT t.tgisinternal \
+             ORDER BY t.tgname",
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, tgtype, statement)| {
+                let (timing, event) = decode_pg_trigger_type(tgtype);
+                TriggerMeta {
+                    name,
+                    event,
+                    timing,
+                    statement,
+                }
+            })
+            .collect())
+    }
+
     /// 执行 PostgreSQL SQL，默认使用编辑器 10 万行硬上限。
     pub async fn query(&self, sql: &str) -> Result<RowSet, DriverError> {
         self.query_with_options(sql, QueryOptions::default(), CancellationToken::new())
@@ -560,27 +642,47 @@ impl PostgresDriver {
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
         }
-        self.execute_prepared(&prepared, cancel_token).await
+        self.execute_prepared(&prepared, options.read_timeout, cancel_token)
+            .await
     }
 
     /// 按已分类语句在 pool 新连接上执行（`query` / `query_many` 共用）。
+    /// 仅对 `PreparedSqlKind::Read` 启用 `read_timeout`；写语句不启用。
     async fn execute_prepared(
         &self,
         prepared: &PreparedSql,
+        read_timeout: Option<Duration>,
         cancel_token: CancellationToken,
     ) -> Result<RowSet, DriverError> {
-        let mut conn = self.pool.acquire().await.map_err(query_failed)?;
-        let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(query_failed)?;
-
         match prepared.kind {
             PreparedSqlKind::Read {
                 limit,
                 server_capped,
-            } => {
-                let columns = describe_columns(&mut conn, &prepared.sql).await?;
+            } => run_with_read_timeout(read_timeout, &cancel_token, |exec_token| async move {
+                let mut conn = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(query_failed)?,
+                };
+                let backend_pid: i32 = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => {
+                        conn.close_on_drop();
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    res = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *conn) => {
+                        res.map_err(query_failed)?
+                    }
+                };
+                let columns = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => {
+                        self.cancel_backend(backend_pid).await;
+                        conn.close_on_drop();
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    res = describe_columns(&mut conn, &prepared.sql) => res?,
+                };
                 self.fetch_rows(
                     &prepared.sql,
                     columns,
@@ -591,13 +693,37 @@ impl PostgresDriver {
                     },
                     &mut conn,
                     backend_pid,
-                    cancel_token,
+                    exec_token,
                 )
                 .await
                 .map(|outcome| outcome.row_set)
-            }
+            })
+            .await,
             PreparedSqlKind::Write => {
-                let columns = describe_columns(&mut conn, &prepared.sql).await?;
+                let mut conn = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(query_failed)?,
+                };
+                let backend_pid: i32 = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        conn.close_on_drop();
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    res = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *conn) => {
+                        res.map_err(query_failed)?
+                    }
+                };
+                let columns = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        self.cancel_backend(backend_pid).await;
+                        conn.close_on_drop();
+                        return Err(DriverError::QueryCancelled);
+                    }
+                    res = describe_columns(&mut conn, &prepared.sql) => res?,
+                };
                 if columns.is_empty() {
                     self.execute_write(
                         &prepared.sql,
@@ -641,19 +767,22 @@ impl PostgresDriver {
         }
         let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::PostgreSql)?;
         let driver = self.clone();
+        let read_timeout = options.read_timeout;
         query_many_with(
             statements,
             prepared_list,
             move |prepared, token| {
                 let driver = driver.clone();
-                Box::pin(async move { driver.execute_prepared(prepared, token).await })
+                Box::pin(
+                    async move { driver.execute_prepared(prepared, read_timeout, token).await },
+                )
             },
             cancel_token,
         )
         .await
     }
 
-    /// 浏览表数据（FR-242）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
+    /// 浏览表数据（FR-242 / R3 / R4）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
     /// PostgreSQL 只能浏览当前 database，scope 校验沿用 metadata 语义。
     pub async fn browse_table(
         &self,
@@ -665,6 +794,8 @@ impl PostgresDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
+        // 尽早校验原生 WHERE，避免无效表达式占用连接或元数据查询
+        validate_raw_where(query.raw_where.as_deref(), SqlDialect::PostgreSql)?;
         self.ensure_current_database(&scope.database).await?;
         let schema = scope
             .schema
@@ -672,8 +803,24 @@ impl PostgresDriver {
             .filter(|value| !value.trim().is_empty())
             .ok_or(DriverError::SchemaRequired)?;
         let from = format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table));
+
+        // 存在结构化筛选条件时解析列类型，避免 `varchar_col IN (123)` 触发 PG 参数类型推断报错
+        let prefetched_columns = if query.filters.is_empty() {
+            None
+        } else {
+            Some(self.list_columns(scope, table).await?)
+        };
+        let column_types: HashMap<String, String> = prefetched_columns
+            .as_ref()
+            .map(|cols| {
+                cols.iter()
+                    .map(|col| (col.name.clone(), col.data_type.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let (where_sql, binds) =
-            build_filter_clause(&query.filters, quote_pg_ident, |n| format!("${n}"));
+            build_pg_browse_where(&query.filters, query.raw_where.as_deref(), &column_types)?;
+
         let order_sql = query.order.as_ref().map_or(String::new(), |order| {
             format!(
                 " ORDER BY {} {}",
@@ -690,65 +837,87 @@ impl PostgresDriver {
         );
         let count_sql = format!("SELECT COUNT(*) FROM {from}{where_sql}");
 
-        let mut conn = self.pool.acquire().await.map_err(query_failed)?;
-        let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(query_failed)?;
-
-        let data_future = async {
-            let mut q = sqlx::query(&data_sql);
-            for value in &binds {
-                q = match value {
-                    FilterValue::Int(v) => q.bind(*v),
-                    FilterValue::Float(v) => q.bind(*v),
-                    FilterValue::Text(v) => q.bind(v.clone()),
-                };
-            }
-            let mut rows = q.fetch(&mut *conn);
-            let mut columns: Vec<String> = Vec::new();
-            let mut data: Vec<Vec<Option<String>>> = Vec::new();
-            loop {
-                tokio::select! {
+        let binds = &binds;
+        let data_sql = &data_sql;
+        let count_sql = &count_sql;
+        let (columns, mut data, total) =
+            run_with_read_timeout(query.read_timeout, &cancel_token, |exec_token| async move {
+                let mut conn = tokio::select! {
                     biased;
-                    _ = cancel_token.cancelled() => {
-                        drop(rows);
-                        self.cancel_backend(backend_pid).await;
+                    _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                    res = self.pool.acquire() => res.map_err(query_failed)?,
+                };
+                let backend_pid: i32 = tokio::select! {
+                    biased;
+                    _ = exec_token.cancelled() => {
                         conn.close_on_drop();
                         return Err(DriverError::QueryCancelled);
                     }
-                    row = rows.try_next() => {
-                        let row = match row {
-                            Ok(row) => row,
-                            Err(_) if cancel_token.is_cancelled() => {
+                    res = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *conn) => {
+                        res.map_err(query_failed)?
+                    }
+                };
+
+                let data_future = async {
+                    let mut q = sqlx::query(data_sql);
+                    for value in binds {
+                        q = match value {
+                            FilterValue::Int(v) => q.bind(*v),
+                            FilterValue::Float(v) => q.bind(*v),
+                            FilterValue::Text(v) => q.bind(v.clone()),
+                        };
+                    }
+                    let mut rows = q.fetch(&mut *conn);
+                    let mut columns: Vec<String> = Vec::new();
+                    let mut data: Vec<Vec<Option<String>>> = Vec::new();
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = exec_token.cancelled() => {
                                 drop(rows);
+                                self.cancel_backend(backend_pid).await;
                                 conn.close_on_drop();
                                 return Err(DriverError::QueryCancelled);
                             }
-                            Err(error) => return Err(query_failed(error)),
-                        };
-                        let Some(row) = row else { break; };
-                        if columns.is_empty() {
-                            columns = row.columns().iter().map(|column| column.name().to_string()).collect();
+                            row = rows.try_next() => {
+                                let row = match row {
+                                    Ok(row) => row,
+                                    Err(_) if exec_token.is_cancelled() => {
+                                        drop(rows);
+                                        conn.close_on_drop();
+                                        return Err(DriverError::QueryCancelled);
+                                    }
+                                    Err(error) => return Err(query_failed(error)),
+                                };
+                                let Some(row) = row else { break; };
+                                if columns.is_empty() {
+                                    columns = row.columns().iter().map(|column| column.name().to_string()).collect();
+                                }
+                                data.push((0..row.columns().len()).map(|index| postgres_cell_to_string(&row, index)).collect());
+                            }
                         }
-                        data.push((0..row.columns().len()).map(|index| postgres_cell_to_string(&row, index)).collect());
                     }
-                }
-            }
-            Ok((columns, data))
-        };
-        let count_future = self.count_rows(&count_sql, &binds, &cancel_token);
-        let (data_result, total) = tokio::join!(data_future, count_future);
-        let (columns, mut data) = data_result?;
+                    Ok((columns, data))
+                };
+                let count_future = self.count_rows(count_sql, binds, &exec_token);
+                let (data_result, total) = tokio::join!(data_future, count_future);
+                let (columns, data) = data_result?;
+                Ok((columns, data, total))
+            })
+            .await?;
 
         // 列头补空：0 行结果集也展示表头。从 metadata 取（PG describe 带 $N 参数
         // 的语句可能推断不出参数类型；list_columns 顺序与 SELECT * 一致）
         let columns = if columns.is_empty() {
-            self.list_columns(scope, table)
-                .await?
-                .into_iter()
-                .map(|column| column.name)
-                .collect()
+            match prefetched_columns {
+                Some(cols) => cols.into_iter().map(|column| column.name).collect(),
+                None => self
+                    .list_columns(scope, table)
+                    .await?
+                    .into_iter()
+                    .map(|column| column.name)
+                    .collect(),
+            }
         } else {
             columns
         };
@@ -769,15 +938,28 @@ impl PostgresDriver {
         })
     }
 
-    /// COUNT 查询：独立连接 + 5s 超时 + 可取消；超时/失败降级 None，不影响浏览主链路。
+    /// COUNT 查询：独立连接 + 5s 超时 + 可取消；超时/取消时主动 cancel_backend 并销毁连接，降级 None。
     async fn count_rows(
         &self,
         sql: &str,
         binds: &[FilterValue],
         cancel_token: &CancellationToken,
     ) -> Option<u64> {
-        let work = async {
-            let mut conn = self.pool.acquire().await.ok()?;
+        let mut conn = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return None,
+            res = self.pool.acquire() => res.ok()?,
+        };
+        let count_pid: i32 = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                conn.close_on_drop();
+                return None;
+            }
+            res = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *conn) => res.ok()?,
+        };
+        let mut discard_conn = false;
+        let count_opt = {
             let mut q = sqlx::query_scalar::<_, i64>(sql);
             for value in binds {
                 q = match value {
@@ -786,18 +968,29 @@ impl PostgresDriver {
                     FilterValue::Text(v) => q.bind(v.clone()),
                 };
             }
-            q.fetch_one(&mut *conn).await.ok()
-        };
-        let cancellable = async {
+            let query_fut = q.fetch_one(&mut *conn);
+            tokio::pin!(query_fut);
+            let sleep = tokio::time::sleep(Duration::from_secs(5));
+            tokio::pin!(sleep);
             tokio::select! {
-                result = work => result,
-                _ = cancel_token.cancelled() => None,
+                biased;
+                _ = cancel_token.cancelled() => {
+                    discard_conn = true;
+                    None
+                }
+                _ = &mut sleep => {
+                    discard_conn = true;
+                    None
+                }
+                res = &mut query_fut => res.ok(),
             }
         };
-        match timeout(Duration::from_secs(5), cancellable).await {
-            Ok(value) => value.map(|count| count.max(0) as u64),
-            Err(_) => None,
+        if discard_conn {
+            self.cancel_backend(count_pid).await;
+            conn.close_on_drop();
+            return None;
         }
+        count_opt.map(|count| count.max(0) as u64)
     }
 
     async fn fetch_rows(
@@ -1175,6 +1368,22 @@ impl Driver for PostgresDriver {
         Box::pin(PostgresDriver::list_constraints(self, scope, table))
     }
 
+    fn get_view_definition<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        view: &'a str,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(PostgresDriver::get_view_definition(self, scope, view))
+    }
+
+    fn list_triggers<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        table: &'a str,
+    ) -> DriverFuture<'a, Vec<TriggerMeta>> {
+        Box::pin(PostgresDriver::list_triggers(self, scope, table))
+    }
+
     fn schema_overview<'a>(
         &'a self,
         scope: &'a MetadataScope,
@@ -1389,22 +1598,29 @@ impl DriverSession for PostgresSession {
                     limit,
                     server_capped,
                 } => {
-                    let columns = describe_columns(conn, &prepared.sql).await?;
-                    self.driver
-                        .fetch_rows(
-                            &prepared.sql,
-                            columns,
-                            FetchPolicy {
-                                limit,
-                                server_capped,
-                                dirty: DirtyConnPolicy::Keep,
-                            },
-                            conn,
-                            self.backend_pid,
-                            cancel_token,
-                        )
-                        .await
-                        .map(|outcome| (outcome.row_set, outcome.conn_dirty))
+                    run_with_read_timeout(options.read_timeout, &cancel_token, |exec_token| async {
+                        let columns = tokio::select! {
+                            biased;
+                            _ = exec_token.cancelled() => return Err(DriverError::QueryCancelled),
+                            res = describe_columns(conn, &prepared.sql) => res?,
+                        };
+                        self.driver
+                            .fetch_rows(
+                                &prepared.sql,
+                                columns,
+                                FetchPolicy {
+                                    limit,
+                                    server_capped,
+                                    dirty: DirtyConnPolicy::Keep,
+                                },
+                                conn,
+                                self.backend_pid,
+                                exec_token,
+                            )
+                            .await
+                            .map(|outcome| (outcome.row_set, outcome.conn_dirty))
+                    })
+                    .await
                 }
                 PreparedSqlKind::Write => {
                     let columns = describe_columns(conn, &prepared.sql).await?;
@@ -1459,10 +1675,10 @@ impl DriverSession for PostgresSession {
                     ))
                 }
             };
-            // 取消（Err(QueryCancelled)）或客户端截断（conn_dirty）后验证协议干净
+            // 取消（Err(QueryCancelled) / Err(QueryTimeout)）或客户端截断（conn_dirty）后验证协议干净
             let dirty = match &result {
                 Ok((_, dirty)) => *dirty,
-                Err(DriverError::QueryCancelled) => true,
+                Err(DriverError::QueryCancelled | DriverError::QueryTimeout) => true,
                 Err(_) => false,
             };
             if dirty {
@@ -1616,6 +1832,32 @@ fn decode_postgres_uuid(row: &PgRow, index: usize) -> Option<String> {
             ))
         }
     }
+}
+
+fn decode_pg_trigger_type(tgtype: i32) -> (String, String) {
+    let timing = if (tgtype & 64) != 0 {
+        "INSTEAD OF"
+    } else if (tgtype & 2) != 0 {
+        "BEFORE"
+    } else {
+        "AFTER"
+    }
+    .to_string();
+
+    let mut events = Vec::new();
+    if (tgtype & 4) != 0 {
+        events.push("INSERT");
+    }
+    if (tgtype & 16) != 0 {
+        events.push("UPDATE");
+    }
+    if (tgtype & 8) != 0 {
+        events.push("DELETE");
+    }
+    if (tgtype & 32) != 0 {
+        events.push("TRUNCATE");
+    }
+    (timing, events.join(" / "))
 }
 
 fn decode_postgres_bytes(row: &PgRow, index: usize) -> Option<String> {

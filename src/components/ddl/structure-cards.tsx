@@ -10,6 +10,7 @@ import {
   ListTreeIcon,
   ShieldCheckIcon,
   Trash2Icon,
+  ZapIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
@@ -20,6 +21,7 @@ import type {
   ConstraintMeta,
   DriverKind,
   IndexMeta,
+  TriggerMeta,
 } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 
@@ -353,13 +355,15 @@ export function ConstraintsStructureCard({
   );
 }
 
-/** 建表 DDL 卡片（右上角提供一键复制 DDL 与 1.5s 已复制反馈） */
+/** 建表 / 视图定义 DDL 卡片（右上角提供一键复制 DDL 与 1.5s 已复制反馈） */
 export function DdlStructureCard({
+  title = "建表 DDL",
   ddl,
   ddlIsRebuild,
   copied,
   onCopy,
 }: {
+  title?: string;
   ddl: string;
   ddlIsRebuild: boolean;
   copied: boolean;
@@ -368,7 +372,7 @@ export function DdlStructureCard({
   return (
     <StructureCard
       icon={Code2Icon}
-      title="建表 DDL"
+      title={title}
       action={
         <Button
           type="button"
@@ -405,6 +409,64 @@ export function DdlStructureCard({
           {ddl || "-- 暂无 DDL"}
         </pre>
       </div>
+    </StructureCard>
+  );
+}
+
+/** 表级触发器结构卡片（R5）：展示名称、时机、事件与定义 SQL */
+export function TriggersStructureCard({
+  triggers,
+}: {
+  triggers: TriggerMeta[];
+}) {
+  return (
+    <StructureCard icon={ZapIcon} title="触发器" count={triggers.length}>
+      {triggers.length === 0 ? (
+        <p className="px-3.5 py-3 text-xs text-muted-foreground">暂无触发器</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full table-fixed border-collapse">
+            <thead>
+              <tr className="border-b border-border bg-sidebar/55 text-left text-[11px] font-medium text-muted-foreground">
+                <Th className="w-[24%]">名称</Th>
+                <Th className="w-[14%]">时机</Th>
+                <Th className="w-[18%]">事件</Th>
+                <Th className="w-[44%]">定义 SQL</Th>
+              </tr>
+            </thead>
+            <tbody>
+              {triggers.map((trigger, idx) => (
+                <tr
+                  key={`${trigger.name}-${trigger.timing}-${trigger.event}`}
+                  className={cn(
+                    "border-b border-grid-border last:border-b-0",
+                    idx % 2 === 1 && "bg-muted/20",
+                  )}
+                >
+                  <Td className="truncate align-top font-mono font-medium text-foreground">
+                    <span title={trigger.name}>{trigger.name}</span>
+                  </Td>
+                  <Td className="align-top">
+                    <Badge variant="outline" size="xs" className="font-mono">
+                      {trigger.timing}
+                    </Badge>
+                  </Td>
+                  <Td className="align-top">
+                    <Badge variant="secondary" size="xs" className="font-mono">
+                      {trigger.event}
+                    </Badge>
+                  </Td>
+                  <Td className="align-top">
+                    <pre className="max-h-36 overflow-auto rounded-md border border-border bg-sidebar/60 px-2 py-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground select-text">
+                      {trigger.statement || "—"}
+                    </pre>
+                  </Td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </StructureCard>
   );
 }

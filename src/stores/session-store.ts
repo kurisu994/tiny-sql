@@ -17,6 +17,8 @@ import {
   dbApi,
   transactionApi,
   translateError,
+  workbenchDraftsApi,
+  type ConnectionWorkbenchDrafts,
   type CreateDatabaseInput,
   type ColumnMeta,
   type ConstraintMeta,
@@ -27,6 +29,7 @@ import {
   type DbRttPayload,
   type IndexMeta,
   type RowSet,
+  type SaveWorkbenchDraftsInput,
   type SchemaMeta,
   type StatementResult,
   type StoredConnection,
@@ -34,8 +37,10 @@ import {
   type TableFilter,
   type TableMeta,
   type TableOrder,
+  type TriggerMeta,
   sqlFileApi,
 } from "@/lib/tauri-api";
+import { useSecurityStore } from "@/stores/security-store";
 import { useSettingsStore } from "@/stores/settings-store";
 
 /** 新建浏览 tab 的初始每页行数，取自设置（默认 1000）。 */
@@ -116,6 +121,8 @@ export interface BrowseState {
   schema: string | null;
   table: string;
   filters: TableFilter[];
+  /** 单行原生 WHERE 快捷过滤表达式（R3） */
+  rawWhere?: string;
   order: TableOrder | null;
   /** 0 起页码 */
   page: number;
@@ -161,6 +168,16 @@ function createQueryId(): string {
 let tabSerial = 0;
 let tabCounter = 0;
 
+/** 根据已有「查询 N」标题推进 tabCounter，避免恢复草稿后新建标签重名。 */
+function advanceTabCounterFromTitle(title: string): void {
+  const match = /^查询\s+(\d+)$/.exec(title.trim());
+  if (!match) return;
+  const num = Number(match[1]);
+  if (Number.isInteger(num) && num > tabCounter) {
+    tabCounter = num;
+  }
+}
+
 function createTab(title?: string, sql = "SELECT 1"): QueryTab {
   tabCounter += 1;
   return {
@@ -187,6 +204,41 @@ function createTab(title?: string, sql = "SELECT 1"): QueryTab {
 function initialTabs(): { tabs: QueryTab[]; activeTabId: string } {
   const tab = createTab();
   return { tabs: [tab], activeTabId: tab.id };
+}
+
+/** 从后端草稿列表恢复查询标签页（browse 恒为 null），并同步推进 tabCounter。 */
+function restoreTabsFromDrafts(
+  saved: ConnectionWorkbenchDrafts | null | undefined,
+): { tabs: QueryTab[]; activeTabId: string } {
+  if (!saved || saved.tabs.length === 0) {
+    return initialTabs();
+  }
+  const tabs: QueryTab[] = saved.tabs.map((draft) => {
+    advanceTabCounterFromTitle(draft.title);
+    return {
+      id: draft.id || createQueryId(),
+      title: draft.title || "查询",
+      sqlText: draft.sqlText,
+      initialSql: draft.sqlText,
+      rowSet: null,
+      loadingData: false,
+      queryRunning: false,
+      currentQueryId: null,
+      queryErrorMsg: null,
+      selectedTable: null,
+      transaction: null,
+      browse: null,
+      multiResults: null,
+      activeResultIndex: 0,
+      lastErrorKey: null,
+      filePath: draft.filePath ?? null,
+    };
+  });
+  const activeTabId =
+    saved.activeTabId && tabs.some((t) => t.id === saved.activeTabId)
+      ? saved.activeTabId
+      : tabs[0].id;
+  return { tabs, activeTabId };
 }
 
 /** 重连 / 建库后保留各 tab 的 SQL 文本，只复位执行态与结果（v0.1 行为延续）。
@@ -250,6 +302,87 @@ function invalidateMetadataRequests(): void {
 
 function isCurrentMetadataRequest(epoch: number): boolean {
   return epoch === metadataRequestEpoch;
+}
+
+const DRAFT_SAVE_DEBOUNCE_MS = 400;
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDraftContext: { connectionId: string; sessionEpoch: number } | null =
+  null;
+
+/** 取消尚未触发的防抖草稿保存定时器，防止旧连接或锁定后陈旧回调覆盖新状态。 */
+function cancelPendingDraftSave(): void {
+  if (draftSaveTimer !== null) {
+    clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  pendingDraftContext = null;
+}
+
+/** 构造当前连接可落盘的非浏览查询 Tab 草稿载荷；锁定或未连接态返回 null。 */
+function buildDraftSaveInput(
+  state: SessionState,
+): SaveWorkbenchDraftsInput | null {
+  if (!state.openId || state.status !== "connected") return null;
+  if (useSecurityStore.getState().status === "locked") return null;
+  const queryTabs = state.tabs
+    .filter((tab) => tab.browse === null)
+    .map((tab) => ({
+      id: tab.id,
+      title: tab.title,
+      sqlText: tab.sqlText,
+      filePath: tab.filePath ?? null,
+    }));
+  const activeTabId =
+    state.activeTabId && queryTabs.some((tab) => tab.id === state.activeTabId)
+      ? state.activeTabId
+      : (queryTabs[0]?.id ?? null);
+  return {
+    connectionId: state.openId,
+    activeTabId,
+    tabs: queryTabs,
+  };
+}
+
+/** 调度 400ms 防抖草稿保存；回调执行前二次校验连接 ID、session 代次与锁状态。 */
+function scheduleWorkbenchDraftSave(get: Get): void {
+  const state = get();
+  if (
+    !state.openId ||
+    state.status !== "connected" ||
+    useSecurityStore.getState().status === "locked"
+  ) {
+    return;
+  }
+  const expectedOpenId = state.openId;
+  const expectedEpoch = sessionRequestEpoch;
+  if (draftSaveTimer !== null) {
+    clearTimeout(draftSaveTimer);
+  }
+  pendingDraftContext = {
+    connectionId: expectedOpenId,
+    sessionEpoch: expectedEpoch,
+  };
+  draftSaveTimer = setTimeout(() => {
+    draftSaveTimer = null;
+    const ctx = pendingDraftContext;
+    pendingDraftContext = null;
+    if (!ctx) return;
+    const current = get();
+    if (
+      !current.openId ||
+      current.openId !== ctx.connectionId ||
+      current.status !== "connected" ||
+      !isCurrentSessionRequest(ctx.sessionEpoch) ||
+      useSecurityStore.getState().status === "locked"
+    ) {
+      return;
+    }
+    const payload = buildDraftSaveInput(current);
+    if (!payload) return;
+    void workbenchDraftsApi.save(payload).catch(() => {
+      // 后台自动保存失败不打断前台编辑
+    });
+  }, DRAFT_SAVE_DEBOUNCE_MS);
 }
 
 /** 提取后端返回的 i18n 错误 key，用于识别需要特殊引导的错误。 */
@@ -337,6 +470,7 @@ async function browseTabData(get: Get, set: Set, tabId: string): Promise<void> {
       schema,
       table: browse.table,
       filters: browse.filters,
+      rawWhere: browse.rawWhere,
       order: browse.order,
       limit: browse.pageSize,
       offset: browse.page * browse.pageSize,
@@ -607,6 +741,8 @@ interface SessionState {
   indexesByTable: Record<string, IndexMeta[]>;
   /** 已加载的各表约束（FR-241） */
   constraintsByTable: Record<string, ConstraintMeta[]>;
+  /** 已加载的各表触发器（R5） */
+  triggersByTable: Record<string, TriggerMeta[]>;
   loadingColumns: boolean;
   refreshingMetadata: boolean;
   /** schema 树加载（selectDb/selectSchema/createDatabase）指示 */
@@ -656,6 +792,14 @@ interface SessionState {
   ) => Promise<void>;
   /** 新建查询 tab 并激活 */
   newTab: (sql?: string) => void;
+  /** 重命名非浏览查询 tab */
+  renameTab: (tabId: string, title: string) => void;
+  /** 立即冲刷当前连接的查询草稿到后端加密存储 */
+  flushWorkbenchDrafts: () => Promise<void>;
+  /** 主密码锁定时立刻清除内存中明文 SQL 草稿并取消待发定时器 */
+  clearInMemoryDraftsForLock: () => void;
+  /** 主密码解锁后为当前已打开连接恢复已保存的工作台草稿 */
+  restoreWorkbenchDraftsForOpenConnection: () => Promise<void>;
   /** 关闭 tab；正在执行的查询会先取消。dirty 确认由 UI 层完成 */
   closeTab: (id: string) => Promise<void>;
   setActiveTab: (id: string) => void;
@@ -673,8 +817,12 @@ interface SessionState {
   rollbackTransaction: () => Promise<void>;
   /** 结束当前 tab 事务 session（未提交自动回滚），回到普通查询模式 */
   endTransaction: () => Promise<void>;
-  /** 浏览 tab：更新筛选并回到第一页（FR-242） */
-  browseSetFilters: (tabId: string, filters: TableFilter[]) => Promise<void>;
+  /** 浏览 tab：更新筛选（可选更新原生 WHERE）并回到第一页（FR-242 / R3） */
+  browseSetFilters: (
+    tabId: string,
+    filters: TableFilter[],
+    rawWhere?: string,
+  ) => Promise<void>;
   /** 浏览 tab：切换列排序 */
   browseSetOrder: (tabId: string, order: TableOrder | null) => Promise<void>;
   /** 浏览 tab：翻到指定页（0 起） */
@@ -751,7 +899,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   tables: [],
   expandedTable: null,
   tableColumns: [],
-  columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+  columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
   loadingColumns: false,
   refreshingMetadata: false,
   loadingData: false,
@@ -763,6 +911,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   workspace: "browse",
 
   open: async (id, passphrase, connection, rememberPassphrase) => {
+    const prevOpenId = get().openId;
+    const previousDraftPayload =
+      prevOpenId && prevOpenId !== id ? buildDraftSaveInput(get()) : null;
+    cancelPendingDraftSave();
     const requestEpoch = beginSessionRequest();
     invalidateMetadataRequests();
     set({
@@ -782,13 +934,31 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
     let openedSessionId: string | null = null;
     try {
+      if (previousDraftPayload) {
+        try {
+          await workbenchDraftsApi.save(previousDraftPayload);
+        } catch {
+          // 切连接前冲刷上一连接的草稿失败时不阻塞打开新连接
+        }
+        if (!isCurrentSessionRequest(requestEpoch)) return;
+      }
       // FR-220：切换焦点不关闭旧连接，对比台需要两侧同时在线
       openedSessionId = await connectionApi.open(id, passphrase, rememberPassphrase);
       if (!isCurrentSessionRequest(requestEpoch)) return;
       set({ openId: id, runtimeSessionId: openedSessionId });
       metadataCache.clearConnection(id);
-      const databases = await dbApi.listDatabases(id);
+      const isLocked = useSecurityStore.getState().status === "locked";
+      const [databases, savedDrafts] = await Promise.all([
+        dbApi.listDatabases(id),
+        isLocked
+          ? Promise.resolve(null)
+          : workbenchDraftsApi.load(id).catch(() => null),
+      ]);
       if (!isCurrentSessionRequest(requestEpoch)) return;
+      const restoredTabs =
+        useSecurityStore.getState().status === "locked"
+          ? initialTabs()
+          : restoreTabsFromDrafts(savedDrafts);
       const focused = connection ?? get().activeConnection;
       set({
         openId: id,
@@ -812,11 +982,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         tables: [],
         expandedTable: null,
         tableColumns: [],
-        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
         loadingColumns: false,
         refreshingMetadata: false,
         loadingData: false,
-        ...initialTabs(),
+        ...restoredTabs,
         hopStatuses: connectedHopStatuses(
           connection ?? get().activeConnection,
           get().hopStatuses,
@@ -848,6 +1018,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const current = connection ?? get().activeConnection;
     const id = current?.id ?? get().openId;
     if (!id || !current) return;
+    const draftPayload = buildDraftSaveInput(get());
+    cancelPendingDraftSave();
     const expectedSessionId = get().runtimeSessionId;
     const requestEpoch = beginSessionRequest();
     invalidateMetadataRequests();
@@ -869,7 +1041,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       tables: [],
       expandedTable: null,
       tableColumns: [],
-      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
       loadingColumns: false,
       refreshingMetadata: false,
       loadingData: false,
@@ -878,6 +1050,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       databaseRtt: idleRttMetric(),
       lostHops: [],
     });
+    if (draftPayload) {
+      try {
+        await workbenchDraftsApi.save(draftPayload);
+      } catch {
+        // 落盘失败不阻塞重连流程
+      }
+      if (!isCurrentSessionRequest(requestEpoch)) return;
+    }
     let openedSessionId: string | null = null;
     try {
       openedSessionId = await connectionApi.reconnect(
@@ -935,6 +1115,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   close: async () => {
+    // 关闭前立即冲刷未落盘的查询草稿，然后再复位 openId / tabs
+    await get().flushWorkbenchDrafts();
+    cancelPendingDraftSave();
     invalidateSessionRequests();
     invalidateMetadataRequests();
     const { openId, runtimeSessionId } = get();
@@ -957,7 +1140,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       tables: [],
       expandedTable: null,
       tableColumns: [],
-      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
       loadingColumns: false,
       refreshingMetadata: false,
       loadingData: false,
@@ -1001,7 +1184,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       tables: [],
       expandedTable: null,
       tableColumns: [],
-      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
       loadingColumns: false,
       refreshingMetadata: false,
       loadingData: true,
@@ -1070,7 +1253,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       tables: [],
       expandedTable: null,
       tableColumns: [],
-      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+      columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
       loadingColumns: false,
       refreshingMetadata: false,
       loadingData: true,
@@ -1166,10 +1349,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     try {
       const indexKey = metadataKey(openId, driver, selectedDb, schema, "indexes", table);
       const constraintKey = metadataKey(openId, driver, selectedDb, schema, "constraints", table);
+      const triggerKey = metadataKey(openId, driver, selectedDb, schema, "triggers", table);
       const cachedColumns = metadataCache.get<ColumnMeta[]>(key);
       const cachedIndexes = metadataCache.get<IndexMeta[]>(indexKey);
       const cachedConstraints = metadataCache.get<ConstraintMeta[]>(constraintKey);
-      if (cachedColumns && cachedIndexes && cachedConstraints) {
+      const cachedTriggers = metadataCache.get<TriggerMeta[]>(triggerKey);
+      if (
+        cachedColumns &&
+        cachedIndexes &&
+        cachedConstraints &&
+        cachedTriggers !== undefined
+      ) {
         if (
           !isCurrentMetadataRequest(requestEpoch) ||
           get().expandedTable !== table
@@ -1183,16 +1373,27 @@ export const useSessionStore = create<SessionState>((set, get) => ({
             ...state.constraintsByTable,
             [table]: cachedConstraints,
           },
+          triggersByTable: {
+            ...state.triggersByTable,
+            [table]: cachedTriggers,
+          },
           loadingColumns: false,
         }));
         return;
       }
-      // 列 / 索引 / 约束并行加载（FR-241），任一失败整体报错重试
-      const [tableColumns, tableIndexes, tableConstraints] = await Promise.all([
-        dbApi.listColumns(openId, selectedDb, schema, table),
-        dbApi.listIndexes(openId, selectedDb, schema, table),
-        dbApi.listConstraints(openId, selectedDb, schema, table),
-      ]);
+      // 列 / 索引 / 约束 / 触发器并行加载（FR-241 / R5），任一失败整体报错重试
+      const [tableColumns, rawIndexes, rawConstraints, rawTriggers] =
+        await Promise.all([
+          dbApi.listColumns(openId, selectedDb, schema, table),
+          dbApi.listIndexes(openId, selectedDb, schema, table),
+          dbApi.listConstraints(openId, selectedDb, schema, table),
+          dbApi.listTriggers(openId, selectedDb, schema, table),
+        ]);
+      const tableIndexes = Array.isArray(rawIndexes) ? rawIndexes : [];
+      const tableConstraints = Array.isArray(rawConstraints)
+        ? rawConstraints
+        : [];
+      const tableTriggers = Array.isArray(rawTriggers) ? rawTriggers : [];
       const current = get();
       if (
         !isCurrentMetadataRequest(requestEpoch) ||
@@ -1206,6 +1407,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       metadataCache.set(key, tableColumns);
       metadataCache.set(indexKey, tableIndexes);
       metadataCache.set(constraintKey, tableConstraints);
+      metadataCache.set(triggerKey, tableTriggers);
       set((state) => ({
         tableColumns,
         columnsByTable: { ...state.columnsByTable, [table]: tableColumns },
@@ -1213,6 +1415,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         constraintsByTable: {
           ...state.constraintsByTable,
           [table]: tableConstraints,
+        },
+        triggersByTable: {
+          ...state.triggersByTable,
+          [table]: tableTriggers,
         },
         loadingColumns: false,
       }));
@@ -1291,15 +1497,40 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         driver !== "postgresql" || schema
           ? dbApi.listTables(openId, selectedDb, schema)
           : Promise.resolve<TableMeta[] | null>(null);
+      const shouldLoadExpanded =
+        Boolean(expandedTable) && (driver !== "postgresql" || Boolean(schema));
       const columnsPromise =
-        expandedTable && (driver !== "postgresql" || schema)
+        shouldLoadExpanded && expandedTable
           ? dbApi.listColumns(openId, selectedDb, schema, expandedTable)
           : Promise.resolve<ColumnMeta[] | null>(null);
-      const [databases, schemas, tables, tableColumns] = await Promise.all([
+      const indexesPromise =
+        shouldLoadExpanded && expandedTable
+          ? dbApi.listIndexes(openId, selectedDb, schema, expandedTable)
+          : Promise.resolve<IndexMeta[] | null>(null);
+      const constraintsPromise =
+        shouldLoadExpanded && expandedTable
+          ? dbApi.listConstraints(openId, selectedDb, schema, expandedTable)
+          : Promise.resolve<ConstraintMeta[] | null>(null);
+      const triggersPromise =
+        shouldLoadExpanded && expandedTable
+          ? dbApi.listTriggers(openId, selectedDb, schema, expandedTable)
+          : Promise.resolve<TriggerMeta[] | null>(null);
+      const [
+        databases,
+        schemas,
+        tables,
+        tableColumns,
+        rawIndexes,
+        rawConstraints,
+        rawTriggers,
+      ] = await Promise.all([
         databasesPromise,
         schemasPromise,
         tablesPromise,
         columnsPromise,
+        indexesPromise,
+        constraintsPromise,
+        triggersPromise,
       ]);
       const current = get();
       if (
@@ -1323,6 +1554,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           tables,
         );
       }
+      const tableIndexes = Array.isArray(rawIndexes) ? rawIndexes : null;
+      const tableConstraints = Array.isArray(rawConstraints)
+        ? rawConstraints
+        : null;
+      const tableTriggers = Array.isArray(rawTriggers) ? rawTriggers : null;
       if (tableColumns && expandedTable) {
         metadataCache.set(
           metadataKey(
@@ -1336,6 +1572,45 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           tableColumns,
         );
       }
+      if (tableIndexes && expandedTable) {
+        metadataCache.set(
+          metadataKey(
+            openId,
+            driver,
+            selectedDb,
+            schema,
+            "indexes",
+            expandedTable,
+          ),
+          tableIndexes,
+        );
+      }
+      if (tableConstraints && expandedTable) {
+        metadataCache.set(
+          metadataKey(
+            openId,
+            driver,
+            selectedDb,
+            schema,
+            "constraints",
+            expandedTable,
+          ),
+          tableConstraints,
+        );
+      }
+      if (tableTriggers && expandedTable) {
+        metadataCache.set(
+          metadataKey(
+            openId,
+            driver,
+            selectedDb,
+            schema,
+            "triggers",
+            expandedTable,
+          ),
+          tableTriggers,
+        );
+      }
       set({
         databases,
         ...(schemas ? { schemas } : {}),
@@ -1344,6 +1619,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         columnsByTable:
           tableColumns && expandedTable
             ? { [expandedTable]: tableColumns }
+            : {},
+        indexesByTable:
+          tableIndexes && expandedTable
+            ? { [expandedTable]: tableIndexes }
+            : {},
+        constraintsByTable:
+          tableConstraints && expandedTable
+            ? { [expandedTable]: tableConstraints }
+            : {},
+        triggersByTable:
+          tableTriggers && expandedTable
+            ? { [expandedTable]: tableTriggers }
             : {},
         refreshingMetadata: false,
         loadingColumns: false,
@@ -1402,7 +1689,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         tables: [],
         expandedTable: null,
         tableColumns: [],
-        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
         loadingColumns: false,
         refreshingMetadata: false,
         loadingData: false,
@@ -1447,6 +1734,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       schema,
       table,
       filters: [],
+      rawWhere: "",
       order: null,
       page: 0,
       pageSize: defaultBrowsePageSize(),
@@ -1485,6 +1773,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       schema,
       table,
       filters,
+      rawWhere: "",
       order: null,
       page: 0,
       pageSize: defaultBrowsePageSize(),
@@ -1504,6 +1793,90 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   newTab: (sql) => {
     const tab = createTab(undefined, sql);
     set((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.id }));
+    scheduleWorkbenchDraftSave(get);
+  },
+
+  renameTab: (tabId, title) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const target = get().tabs.find((t) => t.id === tabId);
+    if (!target || target.browse !== null || target.title === trimmed) return;
+    advanceTabCounterFromTitle(trimmed);
+    set((s) => ({
+      tabs: patchTab(s.tabs, tabId, { title: trimmed }),
+    }));
+    scheduleWorkbenchDraftSave(get);
+  },
+
+  flushWorkbenchDrafts: async () => {
+    cancelPendingDraftSave();
+    const payload = buildDraftSaveInput(get());
+    if (!payload) return;
+    try {
+      await workbenchDraftsApi.save(payload);
+    } catch {
+      // 落盘失败不阻塞关闭/重连/锁定流程
+    }
+  },
+
+  clearInMemoryDraftsForLock: () => {
+    cancelPendingDraftSave();
+    set((s) => ({
+      tabs: s.tabs.map((tab) =>
+        tab.browse
+          ? tab
+          : {
+              ...tab,
+              title: "已锁定",
+              sqlText: "",
+              initialSql: "",
+              rowSet: null,
+              multiResults: null,
+              queryErrorMsg: null,
+              filePath: null,
+            },
+      ),
+    }));
+  },
+
+  restoreWorkbenchDraftsForOpenConnection: async () => {
+    const { openId, status } = get();
+    if (
+      !openId ||
+      status !== "connected" ||
+      useSecurityStore.getState().status === "locked"
+    ) {
+      return;
+    }
+    const requestEpoch = sessionRequestEpoch;
+    let saved: ConnectionWorkbenchDrafts | null = null;
+    try {
+      saved = await workbenchDraftsApi.load(openId);
+    } catch {
+      return;
+    }
+    const current = get();
+    if (
+      !isCurrentSessionRequest(requestEpoch) ||
+      current.openId !== openId ||
+      current.status !== "connected" ||
+      useSecurityStore.getState().status === "locked"
+    ) {
+      return;
+    }
+    if (!saved || saved.tabs.length === 0) return;
+    const restored = restoreTabsFromDrafts(saved);
+    const browseTabs = current.tabs.filter((tab) => tab.browse !== null);
+    const nextTabs = [...restored.tabs, ...browseTabs];
+    const activeStillBrowse =
+      current.activeTabId &&
+      browseTabs.some((tab) => tab.id === current.activeTabId);
+    set({
+      tabs: nextTabs,
+      activeTabId: activeStillBrowse
+        ? current.activeTabId
+        : restored.activeTabId,
+    });
   },
 
   closeTab: async (id) => {
@@ -1538,11 +1911,15 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       }
       return { tabs, activeTabId };
     });
+    if (tab.browse === null) {
+      scheduleWorkbenchDraftSave(get);
+    }
   },
 
   setActiveTab: (id) => {
     if (get().tabs.some((t) => t.id === id)) {
       set({ activeTabId: id });
+      scheduleWorkbenchDraftSave(get);
     }
   },
 
@@ -1550,6 +1927,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const { activeTabId } = get();
     if (!activeTabId) return;
     set((s) => ({ tabs: patchTab(s.tabs, activeTabId, { sqlText: sql }) }));
+    scheduleWorkbenchDraftSave(get);
   },
 
   executeSql: async (sql, options) => {
@@ -1671,8 +2049,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }));
   },
 
-  browseSetFilters: async (tabId, filters) => {
-    await browsePatchAndRefresh(get, set, tabId, { filters, page: 0 });
+  browseSetFilters: async (tabId, filters, rawWhere) => {
+    await browsePatchAndRefresh(
+      get,
+      set,
+      tabId,
+      rawWhere !== undefined ? { filters, rawWhere, page: 0 } : { filters, page: 0 },
+    );
   },
 
   browseSetOrder: async (tabId, order) => {
@@ -1709,7 +2092,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   browseApplyCellEdit: (tabId, rowKey, column, value) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     const browse = tab?.browse;
-    if (!tab || !browse || !browse.editMode) return;
+    if (!tab || !browse || !browse.editMode || browse.submitting) return;
     const rowSet = tab.rowSet;
     const columns = rowSet?.columns ?? [];
     const rowIndex = rowSet?.rows.findIndex(
@@ -1743,7 +2126,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   browseAddRow: (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
-    if (!tab?.browse || !tab.browse.editMode) return;
+    if (!tab?.browse || !tab.browse.editMode || tab.browse.submitting) return;
     const browse = tab.browse;
     const rowKey = `__new_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     set((s) => ({
@@ -1767,7 +2150,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   browseToggleDelete: (tabId, rowKey) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     const browse = tab?.browse;
-    if (!tab || !browse || !browse.editMode) return;
+    if (!tab || !browse || !browse.editMode || browse.submitting) return;
     const existing = browse.pendingEdits.find((e) => e.rowKey === rowKey);
     set((s) => {
       let pending: PendingEdit[];
@@ -1915,6 +2298,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const tab = createTab(name, content);
     tab.filePath = path;
     set((s) => ({ tabs: [...s.tabs, tab], activeTabId: tab.id }));
+    scheduleWorkbenchDraftSave(get);
     try {
       await sqlFileApi.recentTouch(path);
     } catch {
@@ -1950,6 +2334,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         title: path.split("/").pop() ?? tab.title,
       }),
     }));
+    scheduleWorkbenchDraftSave(get);
     try {
       await sqlFileApi.recentTouch(path);
     } catch {
@@ -2099,6 +2484,7 @@ async function runTabQuery(
     ? (get().tabs.find((tab) => tab.id === tabId)?.sqlText ?? sql)
     : sql;
   set((s) => ({
+    errorMsg: null,
     tabs: patchTab(s.tabs, tabId, {
       sqlText: editorSql,
       selectedTable,
@@ -2151,7 +2537,7 @@ async function runTabQuery(
           set((s) => ({
             expandedTable: null,
             tableColumns: [],
-            columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+            columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
             loadingColumns: false,
           }));
         }
@@ -2185,7 +2571,7 @@ async function runTabQuery(
       set((s) => ({
         expandedTable: null,
         tableColumns: [],
-        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {},
+        columnsByTable: {}, indexesByTable: {}, constraintsByTable: {}, triggersByTable: {},
         loadingColumns: false,
       }));
     }
@@ -2206,6 +2592,7 @@ async function runTabQuery(
   } catch (e) {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab || tab.currentQueryId !== queryId) return;
+    const sessionBroken = isSessionBrokenError(e);
     set((s) => ({
       tabs: patchTab(s.tabs, tabId, {
         queryErrorMsg: translateError(e),
@@ -2216,9 +2603,10 @@ async function runTabQuery(
         multiResults: null,
         lastErrorKey: commandErrorKey(e),
         // session 失效（断链等）：清除事务状态，未提交已由服务端回滚
-        transaction: isSessionBrokenError(e) ? null : tab.transaction,
+        transaction: sessionBroken ? null : tab.transaction,
       }),
-      errorMsg: translateError(e),
+      // 单条 SQL 报错由当前 Tab 内 queryErrorMsg 展示，仅会话级断链错误才上升到全局顶栏告警
+      ...(sessionBroken ? { errorMsg: translateError(e) } : {}),
     }));
   }
 }

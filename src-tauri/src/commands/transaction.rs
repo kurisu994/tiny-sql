@@ -12,7 +12,7 @@ use tauri::State;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::query::{driver_of, record_history, QueryCommandError};
+use super::query::{driver_of, read_timeout_of, record_history, QueryCommandError};
 use crate::state::{ActiveQuery, ActiveSession, AppState};
 
 /// 事务内查询的返回：结果集 + 最新事务状态（用户手写 COMMIT/ROLLBACK 后前端同步）。
@@ -113,6 +113,7 @@ pub async fn transaction_query(
             cancel_token: token.clone(),
         },
     );
+    let read_timeout = read_timeout_of(&state, &id).await;
     let mut guard = session.session.lock().await;
     let result = guard
         .query(
@@ -120,6 +121,7 @@ pub async fn transaction_query(
             QueryOptions {
                 row_limit: row_limit.map(|v| v as usize).unwrap_or(QUERY_RESULT_LIMIT),
                 allow_write: allow_write.unwrap_or(false),
+                read_timeout,
             },
             token,
         )

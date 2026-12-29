@@ -61,6 +61,31 @@ pub(crate) async fn driver_of(
         .ok_or_else(|| "error.connection.not_open".to_string())
 }
 
+/// 从注册表取出指定连接的 driver 句柄与语句级读超时配置（brief lock）。
+pub(crate) async fn driver_and_timeout_of(
+    state: &State<'_, AppState>,
+    id: &str,
+) -> Result<(ActiveDriver, Option<std::time::Duration>), String> {
+    let conns = state.connections.lock().await;
+    conns
+        .get(id)
+        .map(|c| (c.driver.clone(), c.read_timeout))
+        .ok_or_else(|| "error.connection.not_open".to_string())
+}
+
+/// 读取指定活跃连接的语句级读超时配置；连接未打开返回 `None`。
+pub(crate) async fn read_timeout_of(
+    state: &State<'_, AppState>,
+    id: &str,
+) -> Option<std::time::Duration> {
+    state
+        .connections
+        .lock()
+        .await
+        .get(id)
+        .and_then(|c| c.read_timeout)
+}
+
 /// 连接是否标记应用层只读（FR-270）。配置不存在视为非只读。
 pub(crate) fn connection_is_read_only(state: &AppState, id: &str) -> Result<bool, String> {
     let conns = state
@@ -247,6 +272,38 @@ pub async fn db_list_constraints(
         .map_err(|e| e.i18n_key().to_string())
 }
 
+/// 获取视图或物化视图的服务端定义 DDL（R5）；对象不存在或非视图时返回 `None`。
+#[tauri::command]
+pub async fn db_get_view_definition(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: Option<String>,
+    view: String,
+) -> Result<Option<String>, String> {
+    let driver = driver_of(&state, &id).await?;
+    let scope = metadata_scope(Driver::kind(&driver), database, schema)?;
+    Driver::get_view_definition(&driver, &scope, &view)
+        .await
+        .map_err(|e| e.i18n_key().to_string())
+}
+
+/// 列出指定表挂载的触发器（R5）。
+#[tauri::command]
+pub async fn db_list_triggers(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: Option<String>,
+    table: String,
+) -> Result<Vec<db_driver::TriggerMeta>, String> {
+    let driver = driver_of(&state, &id).await?;
+    let scope = metadata_scope(Driver::kind(&driver), database, schema)?;
+    Driver::list_triggers(&driver, &scope, &table)
+        .await
+        .map_err(|e| e.i18n_key().to_string())
+}
+
 /// 一次性拉取整个作用域下所有表的列与约束（FR-263 ER 图用）。
 ///
 /// 关系图逐表查要 3N 次往返，几百张表走隧道时首屏要等十几秒，这里收敛成一次调用。
@@ -283,10 +340,10 @@ pub async fn db_query(
     let query_id = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     // 与 close/reconnect 串行化“取 driver + 注册 token”：这样重连要么能看到并
     // 取消本查询，要么查询取得的就是新 session driver，不会落进两个阶段之间。
-    let (driver, token) = {
+    let (driver, read_timeout, token) = {
         let lifecycle = state.connection_lifecycle(&id);
         let _lifecycle = lifecycle.lock().await;
-        let driver = driver_of(&state, &id)
+        let (driver, read_timeout) = driver_and_timeout_of(&state, &id)
             .await
             .map_err(QueryCommandError::from_key)?;
         let token = CancellationToken::new();
@@ -297,7 +354,7 @@ pub async fn db_query(
                 cancel_token: token.clone(),
             },
         );
-        (driver, token)
+        (driver, read_timeout, token)
     };
 
     let result = Driver::query(
@@ -306,6 +363,7 @@ pub async fn db_query(
         QueryOptions {
             row_limit: row_limit.map(|v| v as usize).unwrap_or(QUERY_RESULT_LIMIT),
             allow_write: allow_write.unwrap_or(false),
+            read_timeout,
         },
         token,
     )
@@ -369,7 +427,7 @@ pub(crate) fn record_history(
     let _ = state.history.record(entry);
 }
 
-/// 浏览查询输入（FR-242）：列筛选 / 排序 / 分页。打包结构以满足 command 参数约束。
+/// 浏览查询输入（FR-242 / R3）：列筛选 / 原生 WHERE / 排序 / 分页。打包结构以满足 command 参数约束。
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseTableInput {
@@ -377,6 +435,8 @@ pub struct BrowseTableInput {
     pub schema: Option<String>,
     pub table: String,
     pub filters: Vec<TableFilter>,
+    #[serde(default)]
+    pub raw_where: Option<String>,
     pub order: Option<TableOrder>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -398,15 +458,16 @@ pub async fn db_browse_table(
         schema,
         table,
         filters,
+        raw_where,
         order,
         limit,
         offset,
     } = input;
     // 与 close/reconnect 串行化「取 driver + 注册 token」（同 db_query）
-    let (driver, token) = {
+    let (driver, read_timeout, token) = {
         let lifecycle = state.connection_lifecycle(&id);
         let _lifecycle = lifecycle.lock().await;
-        let driver = driver_of(&state, &id)
+        let (driver, read_timeout) = driver_and_timeout_of(&state, &id)
             .await
             .map_err(QueryCommandError::from_key)?;
         let token = CancellationToken::new();
@@ -417,7 +478,7 @@ pub async fn db_browse_table(
                 cancel_token: token.clone(),
             },
         );
-        (driver, token)
+        (driver, read_timeout, token)
     };
     let scope = metadata_scope(Driver::kind(&driver), database, schema)
         .map_err(QueryCommandError::from_key)?;
@@ -444,11 +505,13 @@ pub async fn db_browse_table(
             &table,
             &TableBrowseQuery {
                 filters,
+                raw_where,
                 order,
                 limit: limit
                     .map(|value| value as usize)
                     .unwrap_or(TABLE_PREVIEW_LIMIT),
                 offset: offset.map(|value| value as usize).unwrap_or(0),
+                read_timeout,
             },
             token,
         )
@@ -554,10 +617,10 @@ pub async fn db_query_many(
 ) -> Result<db_driver::MultiQueryResult, QueryCommandError> {
     reject_query_if_read_only(&state, &id, &sql, allow_write.unwrap_or(false))?;
     let query_id = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    let (driver, token) = {
+    let (driver, read_timeout, token) = {
         let lifecycle = state.connection_lifecycle(&id);
         let _lifecycle = lifecycle.lock().await;
-        let driver = driver_of(&state, &id)
+        let (driver, read_timeout) = driver_and_timeout_of(&state, &id)
             .await
             .map_err(QueryCommandError::from_key)?;
         let token = CancellationToken::new();
@@ -568,7 +631,7 @@ pub async fn db_query_many(
                 cancel_token: token.clone(),
             },
         );
-        (driver, token)
+        (driver, read_timeout, token)
     };
     let result = Driver::query_many(
         &driver,
@@ -576,6 +639,7 @@ pub async fn db_query_many(
         QueryOptions {
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: allow_write.unwrap_or(false),
+            read_timeout,
         },
         token,
     )
@@ -655,5 +719,81 @@ mod tests {
         assert!(!sql_is_explain_analyze("EXPLAIN SELECT 1"));
         assert!(!sql_is_explain_analyze("EXPLAIN SELECT analyze_col FROM t"));
         assert!(!sql_is_explain_analyze("SELECT 1"));
+    }
+
+    #[test]
+    fn browse_table_input_supports_optional_raw_where() {
+        let without_raw: BrowseTableInput = serde_json::from_value(serde_json::json!({
+            "database": "app",
+            "schema": null,
+            "table": "orders",
+            "filters": [],
+            "order": null,
+            "limit": 100,
+            "offset": 0
+        }))
+        .unwrap();
+        assert_eq!(without_raw.raw_where, None);
+
+        let with_raw: BrowseTableInput = serde_json::from_value(serde_json::json!({
+            "database": "app",
+            "schema": "public",
+            "table": "orders",
+            "filters": [],
+            "rawWhere": "status = 'paid' AND total > 10",
+            "order": null,
+            "limit": 50,
+            "offset": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            with_raw.raw_where.as_deref(),
+            Some("status = 'paid' AND total > 10")
+        );
+    }
+
+    #[test]
+    fn multi_query_result_serializes_ok_row_set_in_camel_case() {
+        let multi = db_driver::MultiQueryResult {
+            statements: vec![
+                db_driver::StatementResult {
+                    sql: "SELECT 1".to_string(),
+                    outcome: db_driver::StatementOutcome::Ok {
+                        row_set: db_driver::RowSet {
+                            columns: vec!["n".to_string()],
+                            rows: vec![vec![Some("1".to_string())]],
+                            truncated: false,
+                        },
+                    },
+                },
+                db_driver::StatementResult {
+                    sql: "SELECT * FROM missing".to_string(),
+                    outcome: db_driver::StatementOutcome::Error {
+                        key: "error.driver.query_failed".to_string(),
+                        line: Some(2),
+                    },
+                },
+                db_driver::StatementResult {
+                    sql: "SELECT 2".to_string(),
+                    outcome: db_driver::StatementOutcome::Skipped,
+                },
+            ],
+        };
+
+        let value = serde_json::to_value(&multi).expect("MultiQueryResult 序列化失败");
+        let stmts = value["statements"]
+            .as_array()
+            .expect("应包含 statements 数组");
+        assert_eq!(stmts[0]["outcome"]["status"], "ok");
+        assert!(
+            stmts[0]["outcome"].get("rowSet").is_some(),
+            "前端契约要求 camelCase 字段 rowSet，实际输出：{}",
+            stmts[0]["outcome"]
+        );
+        assert!(stmts[0]["outcome"].get("row_set").is_none());
+        assert_eq!(stmts[0]["outcome"]["rowSet"]["truncated"], false);
+        assert_eq!(stmts[1]["outcome"]["status"], "error");
+        assert_eq!(stmts[1]["outcome"]["line"], 2);
+        assert_eq!(stmts[2]["outcome"]["status"], "skipped");
     }
 }

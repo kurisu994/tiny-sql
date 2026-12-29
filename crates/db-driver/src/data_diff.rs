@@ -404,21 +404,25 @@ pub async fn compare_table_data(
 
     let source_query = TableBrowseQuery {
         filters: Vec::new(),
+        raw_where: None,
         order: Some(TableOrder {
             column: aligned.source_pk_columns[0].clone(),
             descending: false,
         }),
         limit: DATA_DIFF_MAX_ROWS,
         offset: 0,
+        read_timeout: None,
     };
     let dest_query = TableBrowseQuery {
         filters: Vec::new(),
+        raw_where: None,
         order: Some(TableOrder {
             column: aligned.dest_pk_columns[0].clone(),
             descending: false,
         }),
         limit: DATA_DIFF_MAX_ROWS,
         offset: 0,
+        read_timeout: None,
     };
 
     let (source_page, dest_page) = tokio::try_join!(
@@ -475,7 +479,7 @@ mod tests {
     use crate::{
         ApplyEditsResult, BulkInsertResult, DatabaseMeta, DriverCloseFuture, DriverFuture,
         DriverSession, IndexMeta, MultiQueryResult, QueryOptions, RowSet, SchemaMeta,
-        TableBrowseResult, TableEdit, TableMeta, TableOverview,
+        TableBrowseResult, TableEdit, TableMeta, TableOverview, TriggerMeta,
     };
 
     struct MockDriver {
@@ -542,6 +546,20 @@ mod tests {
         ) -> DriverFuture<'a, Vec<ConstraintMeta>> {
             let cons = self.constraints.clone();
             Box::pin(async move { Ok(cons) })
+        }
+        fn get_view_definition<'a>(
+            &'a self,
+            _scope: &'a MetadataScope,
+            _view: &'a str,
+        ) -> DriverFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn list_triggers<'a>(
+            &'a self,
+            _scope: &'a MetadataScope,
+            _table: &'a str,
+        ) -> DriverFuture<'a, Vec<TriggerMeta>> {
+            Box::pin(async { Ok(vec![]) })
         }
         fn schema_overview<'a>(
             &'a self,

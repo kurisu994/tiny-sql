@@ -232,6 +232,9 @@ export function CommandPalette({
               aria-activedescendant={activeOptionId}
               aria-autocomplete="list"
               autoFocus
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleKeyDown}

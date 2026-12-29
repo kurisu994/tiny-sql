@@ -12,13 +12,17 @@ import {
 
 import { ResultTable } from "@/components/result-table";
 import { Badge } from "@/components/ui/badge";
-import { translateError } from "@/lib/tauri-api";
+import { extractTargetTableFromSql } from "@/lib/grid-copy";
+import { translateError, type DriverKind } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 import { useSessionStore, type QueryTab } from "@/stores/session-store";
 
 export interface MultiResultViewProps {
   tab: QueryTab;
   connectionId: string;
+  driver?: DriverKind;
+  database?: string | null;
+  schema?: string | null;
 }
 
 /**
@@ -26,7 +30,13 @@ export interface MultiResultViewProps {
  * - 使用 Lucide 状态图标与清晰 Tooltip 替代裸符号；
  * - 底部展示当前结果集对应的子 SQL 并支持一键复制。
  */
-export function MultiResultView({ tab, connectionId }: MultiResultViewProps) {
+export function MultiResultView({
+  tab,
+  connectionId,
+  driver = "mysql",
+  database = null,
+  schema = null,
+}: MultiResultViewProps) {
   const setActiveResultIndex = useSessionStore((s) => s.setActiveResultIndex);
   const [copied, setCopied] = useState(false);
 
@@ -111,6 +121,10 @@ export function MultiResultView({ tab, connectionId }: MultiResultViewProps) {
             connectionId={connectionId}
             truncated={current.outcome.rowSet.truncated}
             showChartToggle={true}
+            driver={driver}
+            database={database}
+            schema={schema}
+            tableName={extractTargetTableFromSql(current.sql)}
           />
         ) : current.outcome.status === "error" ? (
           <div className="p-4">

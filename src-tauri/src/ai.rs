@@ -6,12 +6,16 @@
 //! - 默认关闭（`enabled == false` 时立即返回 `error.ai.disabled` 且不发起任何网络请求）；
 //! - 仅构造并发送 OpenAI 兼容 `/chat/completions` 请求，不自动执行任何返回的 SQL。
 
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 /// AI HTTP 请求超时时间（秒）
 const AI_REQUEST_TIMEOUT_SECS: u64 = 45;
+
+/// AI 连通性探测与模型列表请求超时时间（秒）
+const AI_PROBE_TIMEOUT_SECS: u64 = 15;
 
 /// 传给 AI 的单列表结构摘要（仅 DDL 元数据，不含任何业务行数据）
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -95,6 +99,57 @@ pub struct AiAssistResult {
     pub explanation: String,
 }
 
+/// AI 连通性测试 / 模型列表探测入参（绝不含业务表或行数据）
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProbeInput {
+    /// 服务提供方：`"openai_compatible"` | `"ollama"`
+    pub provider: String,
+    /// 接口基础地址（仅允许 `http://` 或 `https://`）
+    pub base_url: String,
+    /// 待探测的目标模型名称（可为空）
+    #[serde(default)]
+    pub model: String,
+    /// 可选的表单临时 API Key；为空时回退读取后端已保存密钥
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// AI 连通性测试结果
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConnectionTestResult {
+    /// 服务端是否可达且鉴权通过
+    pub ok: bool,
+    /// 探测往返耗时（毫秒）
+    pub latency_ms: u64,
+    /// 探测到的模型 ID 列表（已去重并排序）
+    pub models: Vec<String>,
+    /// 当 `model` 非空且服务端返回模型列表时，指示是否匹配；未传模型或回退探测时为 `None`
+    pub model_matched: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsListResponse {
+    #[serde(default)]
+    data: Vec<OpenAiModelEntry>,
+    #[serde(default)]
+    models: Vec<OllamaModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaModelEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    model: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     #[serde(default)]
@@ -111,15 +166,8 @@ struct ChatMessage {
     content: Option<String>,
 }
 
-/// 校验并规范化 OpenAI 兼容 Chat Completions 接口地址。
-///
-/// 规则：
-/// - 必须以 `http://` 或 `https://` 开头且包含有效主机部分；
-/// - 去除末尾 `/` 后：
-///   - 若已以 `/chat/completions` 结尾则原样保留；
-///   - 若以 `/v1` 结尾则拼接 `/chat/completions`；
-///   - 否则拼接 `/v1/chat/completions`。
-pub fn normalize_chat_completions_url(base_url: &str) -> Result<String, String> {
+/// 校验基础 URL 合法性（禁止 userinfo `@`、query `?`、fragment `#` 与空白），返回去除末尾 `/` 的 URL。
+fn validate_and_trim_base_url(base_url: &str) -> Result<String, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let after_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
         rest
@@ -129,19 +177,66 @@ pub fn normalize_chat_completions_url(base_url: &str) -> Result<String, String> 
         return Err("error.ai.invalid_config".to_string());
     };
 
+    // 拒绝空主机、路径前导斜杠、空白、userinfo(@)、query(?) 与 fragment(#)，防止 SSRF / 凭据注入
     if after_scheme.is_empty()
         || after_scheme.starts_with('/')
+        || after_scheme.starts_with(':')
         || after_scheme.chars().any(char::is_whitespace)
+        || after_scheme.contains('@')
+        || after_scheme.contains('?')
+        || after_scheme.contains('#')
     {
         return Err("error.ai.invalid_config".to_string());
     }
 
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("error.ai.invalid_config".to_string());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// 校验并规范化 OpenAI 兼容 Chat Completions 接口地址。
+///
+/// 规则：
+/// - 必须以 `http://` 或 `https://` 开头且包含有效主机部分（拒绝 `@` / `?` / `#`）；
+/// - 去除末尾 `/` 后：
+///   - 若已以 `/chat/completions` 结尾则原样保留；
+///   - 若以 `/v1` 结尾则拼接 `/chat/completions`；
+///   - 否则拼接 `/v1/chat/completions`。
+pub fn normalize_chat_completions_url(base_url: &str) -> Result<String, String> {
+    let trimmed = validate_and_trim_base_url(base_url)?;
+
     if trimmed.ends_with("/chat/completions") {
-        Ok(trimmed.to_string())
+        Ok(trimmed)
     } else if trimmed.ends_with("/v1") {
         Ok(format!("{trimmed}/chat/completions"))
     } else {
         Ok(format!("{trimmed}/v1/chat/completions"))
+    }
+}
+
+/// 校验并规范化 OpenAI 兼容 `/v1/models` 接口地址。
+///
+/// 规则：
+/// - 必须满足 [`validate_and_trim_base_url`] 校验；
+/// - 去除末尾 `/` 后：
+///   - 若以 `/chat/completions` 结尾，替换为 `/models`；
+///   - 若已以 `/models` 结尾，原样保留；
+///   - 若以 `/v1` 结尾，拼接 `/models`；
+///   - 否则拼接 `/v1/models`。
+pub fn normalize_models_url(base_url: &str) -> Result<String, String> {
+    let trimmed = validate_and_trim_base_url(base_url)?;
+
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        Ok(format!("{prefix}/models"))
+    } else if trimmed.ends_with("/models") {
+        Ok(trimmed)
+    } else if trimmed.ends_with("/v1") {
+        Ok(format!("{trimmed}/models"))
+    } else {
+        Ok(format!("{trimmed}/v1/models"))
     }
 }
 
@@ -336,6 +431,7 @@ pub async fn request_assist(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "error.ai.request_failed".to_string())?;
 
@@ -367,6 +463,170 @@ pub async fn request_assist(
         .ok_or_else(|| "error.ai.request_failed".to_string())?;
 
     Ok(parse_ai_response_content(&content))
+}
+
+/// 校验探测请求入参并解析有效 API Key（优先使用请求中的非空临时 Key，否则回退已存密钥）。
+fn resolve_probe_auth<'a>(
+    input: &'a AiProbeInput,
+    stored_key: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let provider = input.provider.trim();
+    if provider != "openai_compatible" && provider != "ollama" {
+        return Err("error.ai.invalid_config".to_string());
+    }
+
+    let draft_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let saved_key = stored_key.map(str::trim).filter(|k| !k.is_empty());
+    let effective_key = draft_key.or(saved_key);
+
+    if provider == "openai_compatible" && effective_key.is_none() {
+        return Err("error.ai.missing_key".to_string());
+    }
+
+    Ok(effective_key)
+}
+
+/// 构造带超时与禁用重定向策略的探测客户端（防重定向 SSRF 与 Bearer 密钥泄漏）。
+fn build_probe_client() -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(AI_PROBE_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "error.ai.request_failed".to_string())
+}
+
+/// 解析 `/v1/models`（OpenAI `{ data: [{ id }] }`）或 Ollama `{ models: [{ name }] }` 响应，去重排序。
+fn parse_models_payload(payload: ModelsListResponse) -> Vec<String> {
+    let mut unique = BTreeSet::new();
+    for item in payload.data {
+        let id = item.id.trim();
+        if !id.is_empty() {
+            unique.insert(id.to_string());
+        }
+    }
+    for item in payload.models {
+        let name = if !item.name.trim().is_empty() {
+            item.name.trim()
+        } else {
+            item.model.trim()
+        };
+        if !name.is_empty() {
+            unique.insert(name.to_string());
+        }
+    }
+    unique.into_iter().collect()
+}
+
+/// 拉取 AI 服务端可用模型列表（仅元数据枚举，绝不触碰数据库或业务行数据）。
+pub async fn list_models(
+    input: &AiProbeInput,
+    stored_key: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let effective_key = resolve_probe_auth(input, stored_key)?;
+    let models_url = normalize_models_url(&input.base_url)?;
+    let client = build_probe_client()?;
+
+    let mut req = client.get(&models_url);
+    if let Some(key) = effective_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "error.ai.request_failed".to_string())?;
+    if !resp.status().is_success() {
+        return Err("error.ai.request_failed".to_string());
+    }
+
+    let parsed: ModelsListResponse = resp
+        .json()
+        .await
+        .map_err(|_| "error.ai.request_failed".to_string())?;
+    Ok(parse_models_payload(parsed))
+}
+
+/// 测试 AI 服务连通性与模型可用性：
+/// - 优先探测 `GET <models_url>`；
+/// - 若服务返回 404/405 且配置了非空 `model`，则回退发送最小 `POST <chat_completions_url>` (`max_tokens: 1`)。
+pub async fn test_connection(
+    input: &AiProbeInput,
+    stored_key: Option<&str>,
+) -> Result<AiConnectionTestResult, String> {
+    let effective_key = resolve_probe_auth(input, stored_key)?;
+    let models_url = normalize_models_url(&input.base_url)?;
+    let chat_url = normalize_chat_completions_url(&input.base_url)?;
+    let client = build_probe_client()?;
+
+    let started = Instant::now();
+    let mut req = client.get(&models_url);
+    if let Some(key) = effective_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "error.ai.request_failed".to_string())?;
+    let status = resp.status();
+    let trimmed_model = input.model.trim();
+
+    if status.is_success() {
+        let parsed: ModelsListResponse = resp
+            .json()
+            .await
+            .map_err(|_| "error.ai.request_failed".to_string())?;
+        let models = parse_models_payload(parsed);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let model_matched =
+            (!trimmed_model.is_empty()).then(|| models.iter().any(|m| m == trimmed_model));
+        return Ok(AiConnectionTestResult {
+            ok: true,
+            latency_ms,
+            models,
+            model_matched,
+        });
+    }
+
+    if (status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED)
+        && !trimmed_model.is_empty()
+    {
+        let body = serde_json::json!({
+            "model": trimmed_model,
+            "max_tokens": 1,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "ping"
+                }
+            ]
+        });
+        let mut fallback_req = client.post(&chat_url).json(&body);
+        if let Some(key) = effective_key {
+            fallback_req = fallback_req.bearer_auth(key);
+        }
+        let fallback_resp = fallback_req
+            .send()
+            .await
+            .map_err(|_| "error.ai.request_failed".to_string())?;
+        if fallback_resp.status().is_success() {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            return Ok(AiConnectionTestResult {
+                ok: true,
+                latency_ms,
+                models: Vec::new(),
+                model_matched: None,
+            });
+        }
+    }
+
+    Err("error.ai.request_failed".to_string())
 }
 
 #[cfg(test)]
@@ -672,5 +932,251 @@ mod tests {
         let res = parse_ai_response_content("当前索引已覆盖该查询，无需新增索引。");
         assert_eq!(res.sql, None);
         assert_eq!(res.explanation, "当前索引已覆盖该查询，无需新增索引。");
+    }
+
+    #[test]
+    fn url_validation_rejects_userinfo_query_fragment_and_normalizes_models_url() {
+        for bad in [
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?foo=bar",
+            "https://api.openai.com/v1#frag",
+            "http://:8080/v1",
+            "https://api.openai.com/v1 bad",
+        ] {
+            assert_eq!(
+                normalize_chat_completions_url(bad).unwrap_err(),
+                "error.ai.invalid_config",
+                "chat url 应拒绝非法地址: {bad}"
+            );
+            assert_eq!(
+                normalize_models_url(bad).unwrap_err(),
+                "error.ai.invalid_config",
+                "models url 应拒绝非法地址: {bad}"
+            );
+        }
+
+        assert_eq!(
+            normalize_models_url("http://127.0.0.1:11434").unwrap(),
+            "http://127.0.0.1:11434/v1/models"
+        );
+        assert_eq!(
+            normalize_models_url("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            normalize_models_url("https://api.openai.com/v1/chat/completions").unwrap(),
+            "https://api.openai.com/v1/models"
+        );
+        assert_eq!(
+            normalize_models_url("https://proxy.example.com/custom/models/").unwrap(),
+            "https://proxy.example.com/custom/models"
+        );
+    }
+
+    fn spawn_scripted_http_server(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (String, mpsc::Receiver<CapturedHttpRequest>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            for (status, reason, response_json) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos;
+                        break;
+                    }
+                }
+
+                let header_text = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                let mut lines = header_text.split("\r\n");
+                let request_line = lines.next().unwrap_or_default().to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let content_length = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+
+                let body_start = header_end + 4;
+                while buffer.len() < body_start + content_length {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..n]);
+                }
+                let body =
+                    String::from_utf8_lossy(&buffer[body_start..body_start + content_length])
+                        .to_string();
+
+                let _ = tx.send(CapturedHttpRequest {
+                    request_line,
+                    headers,
+                    body,
+                });
+
+                let extra_header = if status == 302 {
+                    "Location: http://127.0.0.1:9/secret\r\n"
+                } else {
+                    ""
+                };
+                let http_response = format!(
+                    "HTTP/1.1 {status} {reason}\r\n{extra_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(http_response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), rx)
+    }
+
+    #[tokio::test]
+    async fn list_models_supports_openai_and_ollama_and_deduplicates_sorted() {
+        let (base_url, rx) = spawn_scripted_http_server(vec![(
+            200,
+            "OK",
+            serde_json::json!({
+                "data": [
+                    { "id": "gpt-4o" },
+                    { "id": "gpt-4o-mini" },
+                    { "id": "gpt-4o" },
+                    { "id": "  " }
+                ]
+            })
+            .to_string(),
+        )]);
+
+        let input = AiProbeInput {
+            provider: "openai_compatible".to_string(),
+            base_url: base_url.clone(),
+            model: "gpt-4o-mini".to_string(),
+            api_key: Some("sk-draft".to_string()),
+        };
+        let models = list_models(&input, Some("sk-stored")).await.unwrap();
+        assert_eq!(models, vec!["gpt-4o", "gpt-4o-mini"]);
+
+        let captured = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(captured.request_line, "GET /v1/models HTTP/1.1");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-draft")
+        );
+
+        let (ollama_url, rx_ollama) = spawn_scripted_http_server(vec![(
+            200,
+            "OK",
+            serde_json::json!({
+                "models": [
+                    { "name": "qwen2.5-coder:7b" },
+                    { "name": "llama3.2:3b" }
+                ]
+            })
+            .to_string(),
+        )]);
+        let ollama_input = AiProbeInput {
+            provider: "ollama".to_string(),
+            base_url: ollama_url,
+            model: String::new(),
+            api_key: None,
+        };
+        let ollama_models = list_models(&ollama_input, None).await.unwrap();
+        assert_eq!(ollama_models, vec!["llama3.2:3b", "qwen2.5-coder:7b"]);
+        let captured_ollama = rx_ollama.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!captured_ollama.headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn test_connection_checks_model_match_and_falls_back_on_404_405() {
+        let (base_url, _rx) = spawn_scripted_http_server(vec![(
+            200,
+            "OK",
+            serde_json::json!({
+                "data": [{ "id": "gpt-4o-mini" }]
+            })
+            .to_string(),
+        )]);
+        let res = test_connection(
+            &AiProbeInput {
+                provider: "openai_compatible".to_string(),
+                base_url,
+                model: "gpt-4o".to_string(),
+                api_key: None,
+            },
+            Some("sk-stored"),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.models, vec!["gpt-4o-mini"]);
+        assert_eq!(res.model_matched, Some(false));
+
+        // 404 时在非空模型场景回退到 POST /chat/completions
+        let (fallback_url, rx_fallback) = spawn_scripted_http_server(vec![
+            (404, "Not Found", "{}".to_string()),
+            (
+                200,
+                "OK",
+                serde_json::json!({
+                    "choices": [{ "message": { "content": "pong" } }]
+                })
+                .to_string(),
+            ),
+        ]);
+        let fallback_res = test_connection(
+            &AiProbeInput {
+                provider: "openai_compatible".to_string(),
+                base_url: fallback_url,
+                model: "custom-model".to_string(),
+                api_key: Some("sk-test".to_string()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(fallback_res.ok);
+        assert!(fallback_res.models.is_empty());
+        assert_eq!(fallback_res.model_matched, None);
+
+        let first = rx_fallback.recv_timeout(Duration::from_secs(3)).unwrap();
+        let second = rx_fallback.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(first.request_line, "GET /v1/models HTTP/1.1");
+        assert_eq!(second.request_line, "POST /v1/chat/completions HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_follow_redirects() {
+        let (base_url, _rx) = spawn_scripted_http_server(vec![(302, "Found", "{}".to_string())]);
+        let err = list_models(
+            &AiProbeInput {
+                provider: "ollama".to_string(),
+                base_url,
+                model: String::new(),
+                api_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "error.ai.request_failed");
     }
 }

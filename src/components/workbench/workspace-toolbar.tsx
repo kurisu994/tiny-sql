@@ -22,7 +22,11 @@ import {
   formatShortcut,
 } from "@/components/shared/shortcut-manager";
 import { Button } from "@/components/ui/button";
-import { translateError, type StoredConnection } from "@/lib/tauri-api";
+import {
+  isFileBasedDriver,
+  translateError,
+  type StoredConnection,
+} from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 import type { TopologyRttMetric, WorkspaceView } from "@/stores/session-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -91,7 +95,10 @@ export function WorkspaceToolbar({
 
   const connected = status === "connected";
   const connecting = status === "connecting";
-  const sshHopCount = connection.ssh.enabled ? connection.ssh.hops.length : 0;
+  const sshHopCount =
+    !isFileBasedDriver(connection.driver) && connection.ssh.enabled
+      ? connection.ssh.hops.length
+      : 0;
   const rttMs =
     databaseRtt.rttState === "measured" ? databaseRtt.rttMs : null;
 

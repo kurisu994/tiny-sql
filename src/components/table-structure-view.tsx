@@ -17,6 +17,7 @@ import {
   ConstraintsStructureCard,
   DdlStructureCard,
   IndexesStructureCard,
+  TriggersStructureCard,
 } from "@/components/ddl/structure-cards";
 import { IndexDesignerDialog } from "@/components/index-designer-dialog";
 import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
@@ -36,15 +37,17 @@ import {
   type ConstraintMeta,
   type DriverKind,
   type IndexMeta,
+  type TriggerMeta,
 } from "@/lib/tauri-api";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useSessionStore } from "@/stores/session-store";
 
-/** 表结构数据：列定义 + 索引 + 约束 + DDL 预览文本 */
+/** 表结构数据：列定义 + 索引 + 约束 + 触发器 + DDL 预览文本 */
 interface StructureData {
   columns: ColumnMeta[];
   indexes: IndexMeta[];
   constraints: ConstraintMeta[];
+  triggers: TriggerMeta[];
   ddl: string;
   /** PostgreSQL 的 DDL 是元数据拼装预览，需要向用户明示 */
   ddlIsRebuild: boolean;
@@ -160,13 +163,25 @@ export function TableStructureView({
     setError(null);
     void (async () => {
       try {
-        const [columns, indexes, constraints] = await Promise.all([
+        const [columns, indexes, constraints, rawTriggers] = await Promise.all([
           dbApi.listColumns(connectionId, database, schema, table),
           dbApi.listIndexes(connectionId, database, schema, table),
           dbApi.listConstraints(connectionId, database, schema, table),
+          dbApi.listTriggers(connectionId, database, schema, table),
         ]);
+        const triggers = Array.isArray(rawTriggers) ? rawTriggers : [];
         let ddl: string;
-        if (driver === "mysql") {
+        let ddlIsRebuild = false;
+        if (isView) {
+          ddl =
+            (await dbApi.getViewDefinition(
+              connectionId,
+              database,
+              schema,
+              table,
+            )) ?? "";
+          ddlIsRebuild = false;
+        } else if (driver === "mysql") {
           const quoted = `\`${database.replace(/`/g, "``")}\`.\`${table.replace(/`/g, "``")}\``;
           const result = await dbApi.query(
             connectionId,
@@ -191,14 +206,16 @@ export function TableStructureView({
             constraints,
             indexes,
           );
+          ddlIsRebuild = true;
         }
         if (!cancelled) {
           setData({
             columns,
             indexes,
             constraints,
+            triggers,
             ddl,
-            ddlIsRebuild: driver === "postgresql",
+            ddlIsRebuild,
           });
         }
       } catch (e) {
@@ -208,7 +225,7 @@ export function TableStructureView({
     return () => {
       cancelled = true;
     };
-  }, [connectionId, driver, database, schema, table, reloadToken]);
+  }, [connectionId, driver, database, schema, table, isView, reloadToken]);
 
   if (error) {
     return (
@@ -328,7 +345,11 @@ export function TableStructureView({
           isDroppable={isConstraintDroppable}
           onDropConstraint={(constraint) => void dropConstraint(constraint)}
         />
+        {(!isView || data.triggers.length > 0) && (
+          <TriggersStructureCard triggers={data.triggers} />
+        )}
         <DdlStructureCard
+          title={isView ? "视图定义 DDL" : "建表 DDL"}
           ddl={data.ddl}
           ddlIsRebuild={data.ddlIsRebuild}
           copied={ddlCopied}

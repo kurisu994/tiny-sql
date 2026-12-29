@@ -1,17 +1,25 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AlertCircleIcon,
   ArrowUpRightIcon,
+  BracesIcon,
+  CheckCircle2Icon,
   CheckIcon,
   CopyIcon,
   Link2Icon,
+  LockIcon,
   XIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { formatCellDisplay } from "@/lib/cell-inspect";
+import {
+  beautifyJsonDraft,
+  formatCellDisplay,
+  inspectJsonDraft,
+} from "@/lib/cell-inspect";
 import { parseForeignKey } from "@/lib/schema-er";
 import type { ConstraintMeta } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
@@ -26,6 +34,14 @@ export interface CellInspectorProps {
   constraints: ConstraintMeta[];
   /** 主区宽度 < 480px 时自动切换为覆盖式抽屉，避免挤压表格列宽 */
   overlay?: boolean;
+  /** 是否允许在检查器中直接编辑并写回 dirty 暂存区 */
+  editable?: boolean;
+  /** 只读态原因说明（如主键列不可修改、已标记删除、正在提交等） */
+  readOnlyReason?: string | null;
+  /** 当前单元格唯一键（如 `${rowKey}:${column}`），切换单元格时重置本地草稿 */
+  cellKey?: string;
+  /** 编辑态写回回调 */
+  onApplyValue?: (value: string | null) => void;
   onClose: () => void;
   onOpenForeignKey?: (
     table: string,
@@ -54,10 +70,11 @@ function resolveTypeMeta(
 }
 
 /**
- * 响应式右侧单元格检查器抽屉（Apple HIG §4.2）：
+ * 响应式右侧单元格检查器抽屉（Apple HIG §4.2 / R2）：
  * - 宽主区：内联右侧 `w-80` 面板；
  * - 窄主区（< 480px）：毛玻璃覆盖式抽屉，不挤占数据列宽；
- * - 支持一键复制单元格原文、JSON 格式化预览与单列/复合外键穿透跳转。
+ * - 只读模式：展示格式化预览、一键复制与外键穿透跳转；
+ * - 编辑模式：提供多行 `<textarea>`、实时 JSON 语法校验、一键格式化美化与 `置为 NULL`，同步写回 dirty 暂存区。
  */
 export function CellInspector({
   column,
@@ -66,19 +83,47 @@ export function CellInspector({
   columns,
   constraints,
   overlay = false,
+  editable = false,
+  readOnlyReason = null,
+  cellKey,
+  onApplyValue,
   onClose,
   onOpenForeignKey,
 }: CellInspectorProps) {
+  const canEdit = Boolean(editable && onApplyValue);
   const [copied, setCopied] = useState(false);
+
+  // 本地草稿状态，保证连续输入不丢光标且能区分 SQL NULL 与 ""
+  const [draftText, setDraftText] = useState<string>(() => value ?? "");
+  const [isNullDraft, setIsNullDraft] = useState<boolean>(() => value === null);
+  const lastCellKeyRef = useRef<string | undefined>(cellKey);
+  const lastSyncedValueRef = useRef<string | null>(value);
+
+  // 切换单元格或外部值与本地同步快照不一致（如放弃所有草稿）时重同步草稿
+  useEffect(() => {
+    const keyChanged = lastCellKeyRef.current !== cellKey;
+    const externalDiverged = value !== lastSyncedValueRef.current;
+    if (keyChanged || externalDiverged) {
+      lastCellKeyRef.current = cellKey;
+      lastSyncedValueRef.current = value;
+      setDraftText(value ?? "");
+      setIsNullDraft(value === null);
+    }
+  }, [cellKey, value]);
 
   // 切换单元格时重置复制反馈状态
   useEffect(() => {
     setCopied(false);
-  }, [column, value]);
+  }, [cellKey, column, value]);
 
-  const display = formatCellDisplay(value);
-  const typeMeta = resolveTypeMeta(value, display.kind);
-  const charLength = value !== null ? value.length : 0;
+  const effectiveValue = canEdit ? (isNullDraft ? null : draftText) : value;
+  const display = formatCellDisplay(effectiveValue);
+  const typeMeta = resolveTypeMeta(effectiveValue, display.kind);
+  const charLength = effectiveValue !== null ? effectiveValue.length : 0;
+  const jsonStatus =
+    canEdit && !isNullDraft
+      ? inspectJsonDraft(draftText)
+      : { looksLikeJson: false, valid: false, error: null };
 
   const fk = constraints
     .map((constraint) => {
@@ -99,16 +144,47 @@ export function CellInspector({
       return i >= 0 && row[i] !== null;
     });
 
-  const canJump = Boolean(fk && value !== null && !fkMissingValue);
+  const canJump = Boolean(
+    onOpenForeignKey && fk && effectiveValue !== null && !fkMissingValue,
+  );
 
   async function handleCopy() {
-    const raw = value === null ? "NULL" : display.kind === "json" ? display.text : value;
+    const raw = canEdit
+      ? isNullDraft
+        ? "NULL"
+        : draftText
+      : value === null
+        ? "NULL"
+        : display.kind === "json"
+          ? display.text
+          : value;
     try {
       await navigator.clipboard.writeText(raw);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
       // 剪贴板不可用时静默忽略
+    }
+  }
+
+  function applyDraftChange(nextValue: string | null) {
+    if (!onApplyValue) return;
+    lastSyncedValueRef.current = nextValue;
+    if (nextValue === null) {
+      setIsNullDraft(true);
+      setDraftText("");
+    } else {
+      setIsNullDraft(false);
+      setDraftText(nextValue);
+    }
+    onApplyValue(nextValue);
+  }
+
+  function handleBeautifyJson() {
+    if (!canEdit || isNullDraft) return;
+    const res = beautifyJsonDraft(draftText);
+    if (res.ok) {
+      applyDraftChange(res.formatted);
     }
   }
 
@@ -171,30 +247,109 @@ export function CellInspector({
         </div>
       </div>
 
-      {/* 主体：等宽值滚动预览 */}
+      {/* 主体：编辑模式为多行文本/JSON 编辑器；只读模式为等宽预览 */}
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3">
         <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span>值预览</span>
-          {value !== null && (
+          <span>{canEdit ? "内联编辑（同步暂存区）" : "值预览"}</span>
+          {effectiveValue !== null && (
             <span className="font-mono tabular-nums">{charLength} 字符</span>
           )}
         </div>
 
-        <div className="min-h-20 flex-1 overflow-auto rounded-lg border border-border bg-card p-2.5 shadow-2xs">
-          {display.kind === "null" ? (
-            <p className="font-mono text-xs italic text-muted-foreground">
-              SQL NULL（无值）
-            </p>
-          ) : display.kind === "empty" ? (
-            <p className="font-mono text-xs text-muted-foreground">
-              &quot;&quot;（空字符串，非 NULL）
-            </p>
-          ) : (
-            <pre className="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-foreground select-text">
-              {display.text}
-            </pre>
-          )}
-        </div>
+        {!canEdit && readOnlyReason && (
+          <div className="flex items-center gap-1.5 rounded-lg border border-border bg-muted/60 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <LockIcon className="size-3 shrink-0" strokeWidth={1.75} />
+            <span>{readOnlyReason}</span>
+          </div>
+        )}
+
+        {canEdit ? (
+          <>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={isNullDraft || !jsonStatus.valid}
+                onClick={handleBeautifyJson}
+                className="h-6 gap-1 text-[11px]"
+              >
+                <BracesIcon className="size-3" strokeWidth={1.75} />
+                格式化 JSON
+              </Button>
+              <Button
+                type="button"
+                variant={isNullDraft ? "secondary" : "outline"}
+                size="xs"
+                onClick={() => applyDraftChange(null)}
+                className="h-6 text-[11px]"
+              >
+                置为 NULL
+              </Button>
+            </div>
+
+            {jsonStatus.looksLikeJson && (
+              <div
+                role="status"
+                className={cn(
+                  "flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]",
+                  jsonStatus.valid
+                    ? "border-success/30 bg-success-subtle/60 text-success-foreground"
+                    : "border-danger/30 bg-danger-subtle/60 text-danger-foreground",
+                )}
+              >
+                {jsonStatus.valid ? (
+                  <>
+                    <CheckCircle2Icon
+                      className="mt-0.5 size-3.5 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>JSON 语法有效</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircleIcon
+                      className="mt-0.5 size-3.5 shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span className="min-w-0 break-all">
+                      JSON 语法错误：{jsonStatus.error}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
+            <textarea
+              aria-label="单元格编辑区"
+              spellCheck={false}
+              value={isNullDraft ? "" : draftText}
+              placeholder={
+                isNullDraft
+                  ? "当前为 SQL NULL（输入内容将转为文本）"
+                  : "输入多行文本或 JSON…"
+              }
+              onChange={(e) => applyDraftChange(e.target.value)}
+              className="min-h-40 w-full flex-1 resize-y rounded-lg border border-border bg-card p-2.5 font-mono text-[11.5px] leading-relaxed text-foreground shadow-2xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </>
+        ) : (
+          <div className="min-h-20 flex-1 overflow-auto rounded-lg border border-border bg-card p-2.5 shadow-2xs">
+            {display.kind === "null" ? (
+              <p className="font-mono text-xs italic text-muted-foreground">
+                SQL NULL（无值）
+              </p>
+            ) : display.kind === "empty" ? (
+              <p className="font-mono text-xs text-muted-foreground">
+                &quot;&quot;（空字符串，非 NULL）
+              </p>
+            ) : (
+              <pre className="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-foreground select-text">
+                {display.text}
+              </pre>
+            )}
+          </div>
+        )}
 
         {/* 外键穿透跳转卡片 */}
         {fk && (
@@ -206,7 +361,7 @@ export function CellInspector({
                 {fk.parsed.table}.{fk.parsed.columns.join(", ")}
               </span>
             </div>
-            {canJump && value !== null ? (
+            {canJump && effectiveValue !== null ? (
               <Button
                 type="button"
                 size="sm"
@@ -233,11 +388,11 @@ export function CellInspector({
                 </span>
                 <ArrowUpRightIcon className="size-3.5 shrink-0" strokeWidth={1.75} />
               </Button>
-            ) : (
+            ) : onOpenForeignKey ? (
               <p className="text-[11px] text-muted-foreground">
                 当前行存在 NULL 外键列，无法定位引用行。
               </p>
-            )}
+            ) : null}
           </div>
         )}
       </div>

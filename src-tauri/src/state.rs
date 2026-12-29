@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::task::JoinHandle;
 
@@ -9,6 +10,7 @@ use db_driver::{
     ColumnMeta, ConstraintMeta, DatabaseMeta, Driver, DriverCloseFuture, DriverFuture, DriverKind,
     DriverSession, IndexMeta, MetadataScope, MySqlDriver, PostgresDriver, QueryOptions, RowSet,
     SchemaMeta, SqliteDriver, TableBrowseQuery, TableBrowseResult, TableMeta, TableOverview,
+    TriggerMeta,
 };
 use ssh_multihop::SshTunnel;
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,7 +22,9 @@ use crate::config::recent_files::RecentFilesStore;
 use crate::config::snippets::SnippetStore;
 use crate::config::ssh_known_hosts::SshKnownHostsStore;
 use crate::config::store::ConnectionStore;
+use crate::config::workbench_drafts::WorkbenchDraftStore;
 use crate::security::SecurityManager;
+use crate::ssh_challenge::SshChallengeManager;
 use crate::tofu::SshTofuManager;
 
 /// 活跃连接持有的具体数据库 driver。
@@ -97,6 +101,22 @@ impl Driver for ActiveDriver {
         table: &'a str,
     ) -> DriverFuture<'a, Vec<ConstraintMeta>> {
         self.inner().list_constraints(scope, table)
+    }
+
+    fn get_view_definition<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        view: &'a str,
+    ) -> DriverFuture<'a, Option<String>> {
+        self.inner().get_view_definition(scope, view)
+    }
+
+    fn list_triggers<'a>(
+        &'a self,
+        scope: &'a MetadataScope,
+        table: &'a str,
+    ) -> DriverFuture<'a, Vec<TriggerMeta>> {
+        self.inner().list_triggers(scope, table)
     }
 
     fn schema_overview<'a>(
@@ -181,6 +201,8 @@ pub struct OpenConnection {
     pub session_id: String,
     /// 低频 SELECT 1 采样；关闭或 drop 时 abort，避免泄漏到下一 session。
     pub db_rtt_task: Option<JoinHandle<()>>,
+    /// 语句级读超时（由 `advanced.read_timeout_enabled` 与 `read_timeout_seconds` 派生）。
+    pub read_timeout: Option<Duration>,
 }
 
 /// 正在执行的查询及其所属连接，用于关闭 / 重连时按连接取消。
@@ -232,6 +254,8 @@ pub struct AppState {
     pub known_hosts: Arc<SshKnownHostsStore>,
     /// TOFU 决策管理器（前端弹窗回调通道）。
     pub tofu: Arc<SshTofuManager>,
+    /// SSH keyboard-interactive（OTP / 2FA）交互挑战管理器（零持久化）。
+    pub ssh_challenge: Arc<SshChallengeManager>,
     /// 会话内 passphrase 缓存：connection_id → passphrase（NFR-011：仅内存不落盘；
     /// 主密码启用后可通过 secrets map 加密持久化）。
     pub passphrases: Mutex<HashMap<String, Zeroizing<String>>>,
@@ -241,6 +265,8 @@ pub struct AppState {
     pub history: HistoryStore,
     /// SQL 收藏夹加密存储（R3.1）。
     pub snippets: SnippetStore,
+    /// 查询工作台草稿加密存储（R3）。
+    pub workbench_drafts: WorkbenchDraftStore,
     /// 最近打开的 SQL 文件列表（FR-240，明文路径）。
     pub recent_files: RecentFilesStore,
 }
@@ -252,6 +278,7 @@ impl AppState {
         security: Arc<SecurityManager>,
         history: HistoryStore,
         snippets: SnippetStore,
+        workbench_drafts: WorkbenchDraftStore,
         recent_files: RecentFilesStore,
     ) -> Self {
         Self {
@@ -262,10 +289,12 @@ impl AppState {
             sessions: AsyncMutex::new(HashMap::new()),
             known_hosts: Arc::new(known_hosts),
             tofu: Arc::new(SshTofuManager::default()),
+            ssh_challenge: Arc::new(SshChallengeManager::default()),
             passphrases: Mutex::new(HashMap::new()),
             security,
             history,
             snippets,
+            workbench_drafts,
             recent_files,
         }
     }

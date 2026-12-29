@@ -20,3 +20,4 @@ pub mod sql_file;
 pub mod ssh;
 pub mod ssh_tofu;
 pub mod transaction;
+pub mod workbench_drafts;

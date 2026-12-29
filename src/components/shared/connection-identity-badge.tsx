@@ -111,7 +111,7 @@ export function ConnectionIdentityBadge({
       data-env={resolved.env ?? "none"}
       title={fullSummary}
       className={cn(
-        "inline-flex max-w-full min-w-0 items-center gap-1.5 text-xs",
+        "inline-flex max-w-full min-w-0 items-center gap-1.5 overflow-hidden text-xs",
         variant === "header" &&
           "h-7 rounded-lg border border-border bg-card/85 px-2 shadow-2xs",
         variant === "sheet" &&

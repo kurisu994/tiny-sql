@@ -2,10 +2,14 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  AlertCircleIcon,
   CheckCircle2Icon,
   EyeIcon,
   EyeOffIcon,
   KeyRoundIcon,
+  Loader2Icon,
+  PlugZapIcon,
+  RefreshCwIcon,
   ShieldCheckIcon,
   SparklesIcon,
   Trash2Icon,
@@ -16,7 +20,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { aiApi, translateAiError } from "@/lib/api/ai";
+import {
+  aiApi,
+  translateAiError,
+  type AiConnectionTestResult,
+} from "@/lib/api/ai";
 import { isTauriRuntime } from "@/lib/tauri-api";
 import { useSettingsStore, type AiProvider } from "@/stores/settings-store";
 
@@ -37,6 +45,14 @@ export function SettingsAiTab() {
   const [showKey, setShowKey] = useState(false);
   const [keyStatusMsg, setKeyStatusMsg] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [probeResult, setProbeResult] = useState<AiConnectionTestResult | null>(
+    null,
+  );
+  const [probeMsg, setProbeMsg] = useState<string | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
 
   const loadKeyStatus = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -58,6 +74,12 @@ export function SettingsAiTab() {
     void loadKeyStatus();
   }, [loadKeyStatus]);
 
+  function clearProbeState() {
+    setProbeResult(null);
+    setProbeMsg(null);
+    setProbeError(null);
+  }
+
   function handleProviderChange(nextProvider: AiProvider) {
     const trimmedUrl = aiBaseUrl.trim();
     const patch: Partial<{ aiProvider: AiProvider; aiBaseUrl: string }> = {
@@ -74,7 +96,53 @@ export function SettingsAiTab() {
     ) {
       patch.aiBaseUrl = "https://api.openai.com/v1";
     }
+    setAvailableModels([]);
+    clearProbeState();
     update(patch);
+  }
+
+  async function handleListModels() {
+    setLoadingModels(true);
+    clearProbeState();
+    try {
+      const models = await aiApi.listModels({
+        provider: aiProvider,
+        baseUrl: aiBaseUrl,
+        model: aiModel,
+        apiKey: apiKeyDraft.trim() || null,
+      });
+      setAvailableModels(models);
+      setProbeMsg(
+        models.length > 0
+          ? `已拉取 ${models.length} 个可用模型`
+          : "服务端未返回可用模型",
+      );
+    } catch (e) {
+      setProbeError(translateAiError(e));
+    } finally {
+      setLoadingModels(false);
+    }
+  }
+
+  async function handleTestConnection() {
+    setTestingConn(true);
+    clearProbeState();
+    try {
+      const result = await aiApi.testConnection({
+        provider: aiProvider,
+        baseUrl: aiBaseUrl,
+        model: aiModel,
+        apiKey: apiKeyDraft.trim() || null,
+      });
+      setProbeResult(result);
+      if (result.models.length > 0) {
+        setAvailableModels(result.models);
+      }
+    } catch (e) {
+      setProbeError(translateAiError(e));
+    } finally {
+      setTestingConn(false);
+    }
   }
 
   async function saveApiKey() {
@@ -161,7 +229,7 @@ export function SettingsAiTab() {
           <NativeSelect
             aria-label="AI 服务商"
             sizeVariant="sm"
-            wrapperClassName="w-40"
+            wrapperClassName="w-48 shrink-0"
             value={aiProvider}
             onChange={(e) => handleProviderChange(e.target.value as AiProvider)}
           >
@@ -170,7 +238,7 @@ export function SettingsAiTab() {
           </NativeSelect>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 px-4 py-3 sm:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
           <label className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-foreground">
               接口 Base URL
@@ -187,7 +255,11 @@ export function SettingsAiTab() {
                   : "https://api.openai.com/v1"
               }
               value={aiBaseUrl}
-              onChange={(e) => update({ aiBaseUrl: e.target.value })}
+              onChange={(e) => {
+                setAvailableModels([]);
+                clearProbeState();
+                update({ aiBaseUrl: e.target.value });
+              }}
               className="font-mono"
             />
           </label>
@@ -203,10 +275,118 @@ export function SettingsAiTab() {
                 aiProvider === "ollama" ? "qwen2.5-coder:7b" : "gpt-4o-mini"
               }
               value={aiModel}
-              onChange={(e) => update({ aiModel: e.target.value })}
+              onChange={(e) => {
+                clearProbeState();
+                update({ aiModel: e.target.value });
+              }}
               className="font-mono"
             />
           </label>
+        </div>
+
+        {/* 连通性测试与模型列表拉取 */}
+        <div className="space-y-2.5 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loadingModels || testingConn || !isTauriRuntime()}
+              onClick={() => void handleListModels()}
+            >
+              {loadingModels ? (
+                <Loader2Icon
+                  data-icon="inline-start"
+                  className="animate-spin"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <RefreshCwIcon data-icon="inline-start" strokeWidth={1.75} />
+              )}
+              {loadingModels ? "拉取中…" : "拉取模型"}
+            </Button>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={testingConn || loadingModels || !isTauriRuntime()}
+              onClick={() => void handleTestConnection()}
+            >
+              {testingConn ? (
+                <Loader2Icon
+                  data-icon="inline-start"
+                  className="animate-spin"
+                  strokeWidth={1.75}
+                />
+              ) : (
+                <PlugZapIcon data-icon="inline-start" strokeWidth={1.75} />
+              )}
+              {testingConn ? "测试中…" : "测试连通性"}
+            </Button>
+
+            {availableModels.length > 0 && (
+              <NativeSelect
+                aria-label="可选模型列表"
+                sizeVariant="sm"
+                wrapperClassName="min-w-44 flex-1 sm:max-w-60"
+                value={
+                  availableModels.includes(aiModel.trim()) ? aiModel.trim() : ""
+                }
+                onChange={(e) => {
+                  if (e.target.value) {
+                    clearProbeState();
+                    update({ aiModel: e.target.value });
+                  }
+                }}
+              >
+                <option value="">从列表选择模型（{availableModels.length}）</option>
+                {availableModels.map((modelId) => (
+                  <option key={modelId} value={modelId}>
+                    {modelId}
+                  </option>
+                ))}
+              </NativeSelect>
+            )}
+          </div>
+
+          {probeError && (
+            <p className="flex items-center gap-1.5 text-xs text-danger-foreground">
+              <AlertCircleIcon className="size-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{probeError}</span>
+            </p>
+          )}
+
+          {probeMsg && !probeError && (
+            <p className="flex items-center gap-1.5 text-xs text-success-foreground">
+              <CheckCircle2Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{probeMsg}</span>
+            </p>
+          )}
+
+          {probeResult && !probeError && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="flex items-center gap-1.5 text-success-foreground">
+                <CheckCircle2Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+                <span className="tabular-nums">
+                  连通成功 · 耗时 {probeResult.latencyMs} ms
+                  {probeResult.models.length > 0
+                    ? ` · 发现 ${probeResult.models.length} 个模型`
+                    : ""}
+                </span>
+              </span>
+              {probeResult.modelMatched === true && (
+                <Badge variant="success" size="xs">
+                  模型可用
+                </Badge>
+              )}
+              {probeResult.modelMatched === false && (
+                <Badge variant="warning" size="xs">
+                  列表中未找到当前模型
+                </Badge>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

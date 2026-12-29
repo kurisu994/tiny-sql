@@ -4,6 +4,7 @@
 //! 建一份独立的库文件，跑完即删，因此**不加 `#[ignore]`**，`just test` 直接覆盖。
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use db_driver::{
     ApplyEditsResult, Driver, DriverError, EditCell, FilterOp, MetadataScope, QueryOptions,
@@ -48,6 +49,7 @@ fn write_options() -> QueryOptions {
     QueryOptions {
         row_limit: db_driver::QUERY_RESULT_LIMIT,
         allow_write: true,
+        read_timeout: None,
     }
 }
 
@@ -309,6 +311,7 @@ async fn sqlite_query_applies_row_limit_and_marks_truncation() {
             QueryOptions {
                 row_limit: 2,
                 allow_write: false,
+                read_timeout: None,
             },
             CancellationToken::new(),
         )
@@ -386,6 +389,7 @@ async fn sqlite_bare_values_statement_executes() {
             QueryOptions {
                 row_limit: 2,
                 allow_write: false,
+                read_timeout: None,
             },
             CancellationToken::new(),
         )
@@ -455,6 +459,7 @@ async fn sqlite_browse_table_filters_orders_and_pages() {
         }),
         limit: 1,
         offset: 0,
+        ..Default::default()
     };
     let result = driver
         .browse_table(&scope(), "users", &query, CancellationToken::new())
@@ -492,6 +497,7 @@ async fn sqlite_browse_table_keeps_headers_on_empty_result() {
         order: None,
         limit: 50,
         offset: 0,
+        ..Default::default()
     };
     let result = driver
         .browse_table(&scope(), "users", &query, CancellationToken::new())
@@ -1186,4 +1192,193 @@ async fn sqlite_apply_table_edits_and_data_diff_preserve_text_zeros_and_pk() {
 
     src.close().await;
     dst.close().await;
+}
+
+// === R3 / R4 / R5 集成测试 ===
+
+#[tokio::test]
+async fn sqlite_browse_table_supports_in_not_in_and_raw_where_guard() {
+    let db = TempDb::new("r3-browse");
+    let driver = open_with_seed(&db).await;
+
+    // IN（换行/逗号混用）+ NOT IN
+    let res = driver
+        .browse_table(
+            &scope(),
+            "users",
+            &TableBrowseQuery {
+                filters: vec![
+                    TableFilter {
+                        column: "email".to_string(),
+                        op: FilterOp::In,
+                        value: "a@example.com\nc@example.com, x@example.com".to_string(),
+                    },
+                    TableFilter {
+                        column: "id".to_string(),
+                        op: FilterOp::NotIn,
+                        value: "3".to_string(),
+                    },
+                ],
+                order: Some(TableOrder {
+                    column: "id".to_string(),
+                    descending: false,
+                }),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("IN / NOT IN 筛选失败");
+    assert_eq!(res.total, Some(1));
+    assert_eq!(res.row_set.rows.len(), 1);
+    assert_eq!(res.row_set.rows[0][1].as_deref(), Some("a@example.com"));
+
+    // 合法原生 WHERE（以 (<expr>) 包裹）
+    let res = driver
+        .browse_table(
+            &scope(),
+            "users",
+            &TableBrowseQuery {
+                raw_where: Some("age >= 20 AND score > 2.0 OR email = 'a@example.com'".to_string()),
+                limit: 10,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("合法 raw_where 失败");
+    assert_eq!(res.total, Some(2));
+
+    // 危险原生 WHERE 必须拒绝
+    for bad in [
+        "1=1; DROP TABLE users",
+        "1=1 -- comment",
+        "1=1 UNION SELECT 1,2,3,4",
+        "1=1) OR (1=1",
+    ] {
+        let err = driver
+            .browse_table(
+                &scope(),
+                "users",
+                &TableBrowseQuery {
+                    raw_where: Some(bad.to_string()),
+                    limit: 10,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("危险 raw_where 必须拒绝");
+        assert!(
+            matches!(
+                err,
+                DriverError::InvalidSql | DriverError::MultipleStatements
+            ),
+            "bad=`{bad}` err={err:?}"
+        );
+    }
+
+    driver.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_read_timeout_interrupts_slow_read_only_and_keeps_pool_healthy() {
+    let db = TempDb::new("r4-timeout");
+    let driver = open_with_seed(&db).await;
+
+    // 构造一个会运行足够久的纯读递归 CTE
+    let slow_sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT SUM(x) FROM cnt";
+    let err = driver
+        .query_with_options(
+            slow_sql,
+            QueryOptions {
+                row_limit: 10,
+                allow_write: false,
+                read_timeout: Some(Duration::from_millis(40)),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("慢读查询应触发超时");
+    assert!(matches!(err, DriverError::QueryTimeout), "实际: {err:?}");
+    assert_eq!(err.i18n_key(), "error.driver.query_timeout");
+
+    // 连接池未被污染，后续查询正常
+    assert_eq!(driver.ping().await.expect("超时后 ping 失败"), 1);
+
+    // 写路径不受 read_timeout 限制
+    let write_res = driver
+        .query_with_options(
+            "INSERT INTO users (email, age, score) VALUES ('d@example.com', 40, 4.5)",
+            QueryOptions {
+                row_limit: 10,
+                allow_write: true,
+                read_timeout: Some(Duration::from_millis(500)),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("写路径应不受 read_timeout 阻断");
+    assert_eq!(write_res.rows[0][0].as_deref(), Some("1"));
+
+    driver.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_get_view_definition_and_list_triggers() {
+    let db = TempDb::new("r5-meta");
+    let driver = open_with_seed(&db).await;
+
+    let res = driver
+        .query_many(
+            "CREATE TRIGGER tr_users_ins INSERT ON users BEGIN SELECT 1; END;
+             CREATE TRIGGER tr_users_upd AFTER UPDATE OF email, age ON users BEGIN SELECT 1; END;",
+            write_options(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("创建触发器失败");
+    for stmt in &res.statements {
+        assert!(
+            matches!(stmt.outcome, StatementOutcome::Ok { .. }),
+            "触发器 DDL 执行失败: {:?}",
+            stmt
+        );
+    }
+
+    let view_ddl = driver
+        .get_view_definition(&scope(), "active_users")
+        .await
+        .expect("获取视图 DDL 失败")
+        .expect("视图 DDL 不应为空");
+    assert!(
+        view_ddl.to_ascii_uppercase().contains("CREATE VIEW") && view_ddl.contains("active_users"),
+        "视图 DDL 不符合预期: {view_ddl}"
+    );
+    // 普通表 / 不存在的视图返回 None
+    assert_eq!(
+        driver
+            .get_view_definition(&scope(), "users")
+            .await
+            .expect("普通表查询失败"),
+        None
+    );
+
+    let triggers = driver
+        .list_triggers(&scope(), "users")
+        .await
+        .expect("list_triggers 失败");
+    assert_eq!(triggers.len(), 2);
+    assert_eq!(triggers[0].name, "tr_users_ins");
+    assert_eq!(triggers[0].timing, "BEFORE");
+    assert_eq!(triggers[0].event, "INSERT");
+    assert!(triggers[0].statement.contains("tr_users_ins"));
+
+    assert_eq!(triggers[1].name, "tr_users_upd");
+    assert_eq!(triggers[1].timing, "AFTER");
+    assert_eq!(triggers[1].event, "UPDATE OF email, age");
+
+    driver.close().await;
 }

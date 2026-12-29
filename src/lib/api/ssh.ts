@@ -4,6 +4,34 @@ import { invoke } from "@tauri-apps/api/core";
 
 import type { SshHopConfig } from "@/lib/tauri-api";
 
+/** SSH 认证方式扩展（兼容 keyboardInteractive） */
+export type ExtendedSshAuthType =
+  | SshHopConfig["authType"]
+  | "keyboardInteractive";
+
+/** 后端下发 SSH 交互式认证（OTP / 2FA）挑战的事件名 */
+export const SSH_KEYBOARD_INTERACTIVE_EVENT =
+  "ssh:keyboard-interactive-request";
+
+/** SSH 交互式认证单条提示载荷 */
+export interface KeyboardInteractivePromptPayload {
+  prompt: string;
+  echo: boolean;
+}
+
+/** `ssh:keyboard-interactive-request` 事件载荷 */
+export interface KeyboardInteractiveRequestPayload {
+  challengeId: string;
+  connectionId: string;
+  hopIndex: number;
+  host: string;
+  port: number;
+  username: string;
+  name: string;
+  instructions: string;
+  prompts: KeyboardInteractivePromptPayload[];
+}
+
 /** 已记录的 SSH 信任主机指纹条目（来自自有 known_hosts.json） */
 export interface KnownHostEntry {
   hostPort: string;
@@ -31,4 +59,13 @@ export const sshApi = {
   /** 单次只读解析 ~/.ssh/config 中目标 Host 及其递归 ProxyJump 多跳链路 */
   resolveConfigHost: (alias: string) =>
     invoke<SshConfigImportResponse>("ssh_config_resolve_host", { alias }),
+  /** 回传 SSH keyboard-interactive 挑战回答；取消时传 null */
+  respondKeyboardInteractive: (
+    challengeId: string,
+    answers: string[] | null,
+  ) =>
+    invoke<void>("ssh_keyboard_interactive_response", {
+      challengeId,
+      answers,
+    }),
 };

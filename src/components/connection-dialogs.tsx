@@ -29,6 +29,11 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
+  SSH_KEYBOARD_INTERACTIVE_EVENT,
+  sshApi,
+  type KeyboardInteractiveRequestPayload,
+} from "@/lib/api/ssh";
+import {
   DB_EVENTS,
   ERROR_ZH,
   SSH_EVENTS,
@@ -52,15 +57,22 @@ interface QueuedTofuRequest {
   receivedAt: number;
 }
 
+interface QueuedKeyboardInteractiveRequest {
+  payload: KeyboardInteractiveRequestPayload;
+  receivedAt: number;
+}
+
 /**
  * 连接相关的全局安全对话框 + SSH/DB 事件监听宿主（挂一次即可）：
  * - `ssh:tofu-request` → TOFU 指纹确认队列（Radix `tier="security"`，z-[60]）
+ * - `ssh:keyboard-interactive-request` → 交互式认证（OTP / 2FA）挑战队列（Radix `tier="security"`，z-[60]）
  * - MITM 指纹不匹配（`error.ssh.host_key_mismatch`）→ 硬拒绝警告弹窗，支持安全跳转至「设置 → 信任主机」
  * - 私钥 passphrase 弹窗（由 session store 触发，Radix `tier="security"`，z-[60]）
  * - `ssh:hop-status` / `ssh:hop-rtt` / `db:rtt` → 同步拓扑状态与 RTT
  */
 export function ConnectionDialogs() {
   const [tofuQueue, setTofuQueue] = useState<QueuedTofuRequest[]>([]);
+  const [kiQueue, setKiQueue] = useState<QueuedKeyboardInteractiveRequest[]>([]);
   const [mitmAlert, setMitmAlert] = useState<{
     connection: StoredConnection | null;
     failedHopIndex: number | null;
@@ -88,6 +100,23 @@ export function ConnectionDialogs() {
         { payload: e.payload, receivedAt: Date.now() },
       ]);
     });
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+
+  // SSH keyboard-interactive（OTP / 2FA）挑战事件 → 入队
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const un = listen<KeyboardInteractiveRequestPayload>(
+      SSH_KEYBOARD_INTERACTIVE_EVENT,
+      (e) => {
+        setKiQueue((q) => [
+          ...q,
+          { payload: e.payload, receivedAt: Date.now() },
+        ]);
+      },
+    );
     return () => {
       un.then((f) => f());
     };
@@ -150,6 +179,7 @@ export function ConnectionDialogs() {
   }, [sessionStatus, errorMsg, activeConnection, hopStatuses]);
 
   const current = tofuQueue[0] ?? null;
+  const currentKi = kiQueue[0] ?? null;
 
   async function resolveTofu(accept: boolean) {
     if (!current) return;
@@ -159,6 +189,17 @@ export function ConnectionDialogs() {
       await tofuApi.decide(target.connectionId, target.hopIndex, accept);
     } catch {
       // 超时或会话已取消时后端可能已丢弃等待者，静默清理队列
+    }
+  }
+
+  async function resolveKeyboardInteractive(answers: string[] | null) {
+    if (!currentKi) return;
+    const target = currentKi.payload;
+    setKiQueue((q) => q.slice(1));
+    try {
+      await sshApi.respondKeyboardInteractive(target.challengeId, answers);
+    } catch {
+      // 超时或会话已取消时后端可能已清理等待者，静默忽略
     }
   }
 
@@ -172,6 +213,17 @@ export function ConnectionDialogs() {
           pendingCount={Math.max(0, tofuQueue.length - 1)}
           onAccept={() => void resolveTofu(true)}
           onReject={() => void resolveTofu(false)}
+        />
+      )}
+
+      {currentKi && (
+        <KeyboardInteractiveDialog
+          key={currentKi.payload.challengeId}
+          req={currentKi.payload}
+          receivedAt={currentKi.receivedAt}
+          pendingCount={Math.max(0, kiQueue.length - 1)}
+          onSubmit={(answers) => void resolveKeyboardInteractive(answers)}
+          onCancel={() => void resolveKeyboardInteractive(null)}
         />
       )}
 
@@ -539,6 +591,171 @@ function PassphraseDialog({
             确定
           </Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * SSH 交互式认证（OTP / 2FA）挑战弹窗：
+ * - 严格使用 `tier="security"`（z-[60]），按服务端 `echo` 标志切换明文/密码掩码输入；
+ * - 禁用自动填充并在提交或取消时立即清空 React state，凭据绝不落盘。
+ */
+function KeyboardInteractiveDialog({
+  req,
+  receivedAt,
+  pendingCount,
+  onSubmit,
+  onCancel,
+}: {
+  req: KeyboardInteractiveRequestPayload;
+  receivedAt: number;
+  pendingCount: number;
+  onSubmit: (answers: string[]) => void;
+  onCancel: () => void;
+}) {
+  const [answers, setAnswers] = useState<string[]>(() =>
+    req.prompts.map(() => ""),
+  );
+  const settledRef = useRef(false);
+  const [expired, setExpired] = useState(
+    () => Date.now() - receivedAt >= TOFU_TIMEOUT_MS,
+  );
+
+  useEffect(() => {
+    const remaining = TOFU_TIMEOUT_MS - (Date.now() - receivedAt);
+    if (remaining <= 0) {
+      setExpired(true);
+      return;
+    }
+    const timer = globalThis.setTimeout(() => setExpired(true), remaining);
+    return () => globalThis.clearTimeout(timer);
+  }, [receivedAt]);
+
+  function settle(result: string[] | null) {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    const snapshot = result ? [...result] : null;
+    // 提交或取消瞬间立即清空本地 React 敏感输入状态
+    setAnswers(req.prompts.map(() => ""));
+    if (snapshot) {
+      onSubmit(snapshot);
+    } else {
+      onCancel();
+    }
+  }
+
+  return (
+    <Dialog
+      open={true}
+      onOpenChange={(open) => {
+        if (!open) settle(null);
+      }}
+    >
+      <DialogContent
+        tier="security"
+        size="md"
+        onPointerDownOutside={(e) => e.preventDefault()}
+      >
+        <DialogHeader>
+          <div className="flex items-center gap-2.5">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary-subtle text-primary dark:text-[#409CFF]">
+              <KeyRoundIcon className="size-4" strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <DialogTitle>SSH 交互式身份验证</DialogTitle>
+              <DialogDescription>
+                请输入跳板机请求的口令或动态验证码，内容仅驻留内存且绝不落盘。
+              </DialogDescription>
+            </div>
+          </div>
+        </DialogHeader>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!expired) settle(answers);
+          }}
+          className="space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/45 px-3 py-2 text-xs">
+            <Badge variant="info" size="xs" className="tabular-nums">
+              第 {req.hopIndex + 1} 跳
+            </Badge>
+            <span className="truncate font-mono text-foreground tabular-nums">
+              {req.username ? `${req.username}@` : ""}
+              {req.host}:{req.port}
+            </span>
+          </div>
+
+          {(req.name.trim() || req.instructions.trim()) && (
+            <div className="space-y-1 rounded-xl border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+              {req.name.trim() && (
+                <div className="font-medium text-foreground">{req.name}</div>
+              )}
+              {req.instructions.trim() && (
+                <p className="whitespace-pre-wrap leading-relaxed">
+                  {req.instructions}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            {req.prompts.map((item, idx) => (
+              <label key={idx} className="flex flex-col gap-1.5 text-xs">
+                <span className="font-medium text-foreground">
+                  {item.prompt || `验证输入 ${idx + 1}`}
+                </span>
+                <Input
+                  type={item.echo ? "text" : "password"}
+                  autoFocus={idx === 0}
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  disabled={expired}
+                  aria-label={item.prompt || `验证输入 ${idx + 1}`}
+                  value={answers[idx] ?? ""}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setAnswers((prev) =>
+                      prev.map((v, i) => (i === idx ? nextVal : v)),
+                    );
+                  }}
+                />
+              </label>
+            ))}
+          </div>
+
+          {expired && (
+            <p className="flex items-start gap-2 rounded-xl border border-warning/30 bg-warning-subtle px-3 py-2 text-xs text-warning-foreground">
+              <ClockIcon
+                className="mt-0.5 size-3.5 shrink-0"
+                strokeWidth={1.75}
+              />
+              <span>该交互验证请求已超过 120 秒时限，请取消后重新连接。</span>
+            </p>
+          )}
+
+          <DialogFooter>
+            {pendingCount > 0 && (
+              <span className="mr-auto text-xs text-muted-foreground tabular-nums">
+                另有 {pendingCount} 项验证待处理
+              </span>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => settle(null)}
+            >
+              取消
+            </Button>
+            <Button type="submit" disabled={expired}>
+              提交验证
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   );

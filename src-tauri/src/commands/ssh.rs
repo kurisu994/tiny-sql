@@ -72,6 +72,19 @@ pub fn ssh_config_resolve_host(alias: String) -> Result<SshConfigImportResponse,
         .map_err(|e| e.i18n_key().to_string())
 }
 
+/// 前端回传 SSH keyboard-interactive（OTP / 2FA）交互挑战答案；取消时传 `None`。
+/// 回答仅以 `Zeroizing<String>` 驻留内存，无匹配等待（已超时/已取消）时静默成功。
+#[tauri::command]
+pub async fn ssh_keyboard_interactive_response(
+    state: State<'_, AppState>,
+    challenge_id: String,
+    answers: Option<Vec<String>>,
+) -> Result<(), String> {
+    let zeroized = answers.map(|list| list.into_iter().map(zeroize::Zeroizing::new).collect());
+    state.ssh_challenge.resolve(&challenge_id, zeroized);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

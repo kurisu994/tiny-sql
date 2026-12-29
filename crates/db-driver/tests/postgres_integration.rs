@@ -117,6 +117,7 @@ async fn postgres_query_decodes_values_and_enforces_guards() {
             QueryOptions {
                 row_limit: 2,
                 allow_write: false,
+                read_timeout: None,
             },
             CancellationToken::new(),
         )
@@ -141,6 +142,7 @@ async fn postgres_query_decodes_values_and_enforces_guards() {
             QueryOptions {
                 row_limit: QUERY_RESULT_LIMIT,
                 allow_write: true,
+                read_timeout: None,
             },
             CancellationToken::new(),
         )
@@ -180,6 +182,7 @@ fn write_opts() -> QueryOptions {
     QueryOptions {
         row_limit: 100,
         allow_write: true,
+        read_timeout: None,
     }
 }
 
@@ -187,6 +190,7 @@ fn read_opts() -> QueryOptions {
     QueryOptions {
         row_limit: 100,
         allow_write: false,
+        read_timeout: None,
     }
 }
 
@@ -413,6 +417,7 @@ async fn postgres_browse_table_filters_sorts_and_paginates() {
                 }),
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -440,6 +445,7 @@ async fn postgres_browse_table_filters_sorts_and_paginates() {
                 }),
                 limit: 5,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -464,6 +470,7 @@ async fn postgres_browse_table_filters_sorts_and_paginates() {
                 order: None,
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1389,6 +1396,7 @@ async fn postgres_apply_table_edits_preserves_leading_zeros_and_typed_columns() 
                 }),
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1449,6 +1457,7 @@ async fn postgres_apply_table_edits_preserves_leading_zeros_and_typed_columns() 
                 order: None,
                 limit: 10,
                 offset: 0,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1674,6 +1683,192 @@ async fn postgres_data_diff_compares_and_syncs_typed_rows() {
             .query_with_options(sql, write_opts(), CancellationToken::new())
             .await
             .expect("清理失败");
+    }
+    driver.close().await;
+}
+
+// === R3 / R4 / R5 集成测试（PostgreSQL） ===
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_browse_table_typed_in_not_in_and_raw_where() {
+    use db_driver::{FilterOp, TableBrowseQuery, TableFilter, TableOrder};
+
+    let driver = connect().await;
+    pg_setup_edit_table(
+        &driver,
+        "r3_pg_probe",
+        "CREATE TABLE r3_pg_probe (id INT PRIMARY KEY, code VARCHAR(32) NOT NULL, score INT NOT NULL)",
+    )
+    .await;
+    driver
+        .query_with_options(
+            "INSERT INTO r3_pg_probe VALUES (1, '123', 10), (2, 'abc', 20), (3, '007', 30)",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("填充失败");
+
+    let scope = pg_current_scope(&driver).await;
+
+    // 关键验证：varchar 列传纯数字与混合字符串 `123, abc` 均必须按 Text 绑定且不报错
+    let page = driver
+        .browse_table(
+            &scope,
+            "r3_pg_probe",
+            &TableBrowseQuery {
+                filters: vec![
+                    TableFilter {
+                        column: "code".to_string(),
+                        op: FilterOp::In,
+                        value: "123\nabc".to_string(),
+                    },
+                    TableFilter {
+                        column: "id".to_string(),
+                        op: FilterOp::NotIn,
+                        value: "1".to_string(),
+                    },
+                ],
+                raw_where: Some("score >= 20".to_string()),
+                order: Some(TableOrder {
+                    column: "id".to_string(),
+                    descending: false,
+                }),
+                limit: 10,
+                offset: 0,
+                read_timeout: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("PG varchar_col IN (123, abc) 不应报错");
+    assert_eq!(page.total, Some(1));
+    assert_eq!(page.row_set.rows[0][1].as_deref(), Some("abc"));
+
+    // 危险原生 WHERE 必须拒绝
+    for bad in [
+        "id = $1",
+        "1=1; DROP TABLE r3_pg_probe",
+        "1=1 UNION SELECT 1",
+    ] {
+        let err = driver
+            .browse_table(
+                &scope,
+                "r3_pg_probe",
+                &TableBrowseQuery {
+                    raw_where: Some(bad.to_string()),
+                    limit: 10,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("危险 raw_where 必须拒绝");
+        assert!(matches!(
+            err,
+            DriverError::InvalidSql | DriverError::MultipleStatements
+        ));
+    }
+
+    driver
+        .query_with_options(
+            "DROP TABLE IF EXISTS r3_pg_probe",
+            write_opts(),
+            CancellationToken::new(),
+        )
+        .await
+        .ok();
+    driver.close().await;
+}
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_read_timeout_cancels_backend_and_keeps_pool_healthy() {
+    let driver = connect().await;
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.query_with_options(
+            "SELECT pg_sleep(5)",
+            QueryOptions {
+                row_limit: 10,
+                allow_write: false,
+                read_timeout: Some(Duration::from_millis(120)),
+            },
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("超时取消不应阻塞")
+    .expect_err("应返回 QueryTimeout");
+    assert!(matches!(err, DriverError::QueryTimeout), "实际: {err:?}");
+    assert_eq!(err.i18n_key(), "error.driver.query_timeout");
+
+    assert_eq!(driver.ping().await.expect("超时后连接池应可用"), 1);
+    driver.close().await;
+}
+
+#[tokio::test]
+#[ignore = "需要本地 PostgreSQL"]
+async fn postgres_get_view_definition_and_list_triggers() {
+    let driver = connect().await;
+    for sql in [
+        "DROP VIEW IF EXISTS r5_pg_view",
+        "DROP MATERIALIZED VIEW IF EXISTS r5_pg_mview",
+        "DROP TABLE IF EXISTS r5_pg_tbl CASCADE",
+        "DROP FUNCTION IF EXISTS r5_pg_noop() CASCADE",
+        "CREATE TABLE r5_pg_tbl (id INT PRIMARY KEY, name VARCHAR(32))",
+        "CREATE VIEW r5_pg_view AS SELECT id, name FROM r5_pg_tbl",
+        "CREATE MATERIALIZED VIEW r5_pg_mview AS SELECT id FROM r5_pg_tbl",
+        "CREATE FUNCTION r5_pg_noop() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER r5_tr_pg BEFORE INSERT OR UPDATE ON r5_pg_tbl FOR EACH ROW EXECUTE FUNCTION r5_pg_noop()",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .unwrap_or_else(|e| panic!("准备 R5 PG 对象失败 {sql}: {e:?}"));
+    }
+
+    let scope = pg_current_scope(&driver).await;
+    let view_ddl = Driver::get_view_definition(&driver, &scope, "r5_pg_view")
+        .await
+        .expect("普通视图 DDL 查询失败")
+        .expect("普通视图 DDL 不应为空");
+    assert!(view_ddl.starts_with("CREATE OR REPLACE VIEW "));
+
+    let mview_ddl = Driver::get_view_definition(&driver, &scope, "r5_pg_mview")
+        .await
+        .expect("物化视图 DDL 查询失败")
+        .expect("物化视图 DDL 不应为空");
+    assert!(mview_ddl.starts_with("CREATE MATERIALIZED VIEW "));
+
+    assert_eq!(
+        Driver::get_view_definition(&driver, &scope, "r5_pg_tbl")
+            .await
+            .expect("普通表查询失败"),
+        None
+    );
+
+    let triggers = Driver::list_triggers(&driver, &scope, "r5_pg_tbl")
+        .await
+        .expect("list_triggers 失败");
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers[0].name, "r5_tr_pg");
+    assert_eq!(triggers[0].timing, "BEFORE");
+    assert_eq!(triggers[0].event, "INSERT / UPDATE");
+    assert!(triggers[0].statement.contains("r5_tr_pg"));
+
+    for sql in [
+        "DROP VIEW IF EXISTS r5_pg_view",
+        "DROP MATERIALIZED VIEW IF EXISTS r5_pg_mview",
+        "DROP TABLE IF EXISTS r5_pg_tbl CASCADE",
+        "DROP FUNCTION IF EXISTS r5_pg_noop() CASCADE",
+    ] {
+        driver
+            .query_with_options(sql, write_opts(), CancellationToken::new())
+            .await
+            .ok();
     }
     driver.close().await;
 }

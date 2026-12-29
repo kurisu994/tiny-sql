@@ -6,6 +6,10 @@ export type MetadataResource =
   | "columns"
   | "indexes"
   | "constraints"
+  /** 视图定义 DDL（R5） */
+  | "viewDdl"
+  /** 表级触发器列表（R5） */
+  | "triggers"
   /** 整库结构概览（FR-263 ER 图，一次拉全表） */
   | "overview";
 
