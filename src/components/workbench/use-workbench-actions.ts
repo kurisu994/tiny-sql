@@ -6,11 +6,17 @@ import { createOperationTarget } from "@/components/shared/operation-target";
 import {
   confirmDiscardSessionChanges,
   confirmDiscardTabChanges,
+  confirmDiscardTabsChanges,
 } from "@/components/shared/unsaved-changes";
-import type { WorkbenchStatusNotice } from "@/components/workbench/query-pane";
+import type {
+  DumpImportProgressState,
+  WorkbenchStatusNotice,
+} from "@/components/workbench/query-pane";
+import { importDumpWithProgress } from "@/lib/api/dump-import";
 import { pickSqlTabForSnippet } from "@/lib/command-palette";
 import { connectionSafetyLine, isReadOnly } from "@/lib/connection-meta";
 import { buildExplainTree, explainSql, type ExplainNode } from "@/lib/explain";
+import { computeTabCloseBatch } from "@/lib/session-ux-helpers";
 import { sqlToExecute } from "@/lib/sql-editor";
 import { needsWriteConfirmation } from "@/lib/sql-guard";
 import {
@@ -51,6 +57,9 @@ export function useWorkbenchActions(
   const [exporting, setExporting] = useState(false);
   const [formatting, setFormatting] = useState(false);
   const [importingDump, setImportingDump] = useState(false);
+  const [dumpImportProgress, setDumpImportProgress] =
+    useState<DumpImportProgressState | null>(null);
+  const dumpImportQueryIdRef = useRef<string | null>(null);
   const [explainTree, setExplainTree] = useState<ExplainNode[] | null>(null);
   const [explainTruncated, setExplainTruncated] = useState(false);
 
@@ -129,12 +138,42 @@ export function useWorkbenchActions(
 
     setStatusNotice(null);
     setImportingDump(true);
+    const queryId =
+      globalThis.crypto?.randomUUID?.() ??
+      `dump_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    dumpImportQueryIdRef.current = queryId;
+    setDumpImportProgress({
+      queryId,
+      executed: 0,
+      bytesRead: 0,
+      totalBytes: 0,
+      percent: null,
+    });
     try {
-      const result = await dbApi.importDump(
+      const result = await importDumpWithProgress(
         connection.id,
-        selectedDb,
-        connection.driver === "postgresql" ? selectedSchema : null,
-        selected,
+        {
+          database: selectedDb,
+          schema: connection.driver === "postgresql" ? selectedSchema : null,
+          path: selected,
+          queryId,
+        },
+        (payload) => {
+          const percent =
+            payload.totalBytes > 0
+              ? Math.min(
+                  100,
+                  Math.round((payload.bytesRead / payload.totalBytes) * 100),
+                )
+              : null;
+          setDumpImportProgress({
+            queryId: payload.queryId,
+            executed: payload.executed,
+            bytesRead: payload.bytesRead,
+            totalBytes: payload.totalBytes,
+            percent,
+          });
+        },
       );
       if (result.failedAt !== null) {
         setStatusNotice({
@@ -149,9 +188,32 @@ export function useWorkbenchActions(
       }
       await refreshMetadata();
     } catch (e) {
-      setStatusNotice({ text: translateError(e), tone: "error" });
+      const errKey =
+        typeof e === "string"
+          ? e
+          : typeof e === "object" && e !== null && "key" in e
+            ? String(Reflect.get(e, "key"))
+            : "";
+      if (errKey === "error.driver.query_cancelled") {
+        setStatusNotice({ text: "已取消 SQL 导入", tone: "info" });
+      } else {
+        setStatusNotice({ text: translateError(e), tone: "error" });
+      }
     } finally {
+      dumpImportQueryIdRef.current = null;
+      setDumpImportProgress(null);
       setImportingDump(false);
+    }
+  }
+
+  /** 取消正在进行的 SQL dump 流式导入（复用后端 db_query_cancel）。 */
+  async function cancelImportDump() {
+    const queryId = dumpImportQueryIdRef.current;
+    if (!queryId) return;
+    try {
+      await dbApi.cancelQuery(queryId);
+    } catch {
+      // 取消失败不阻塞收尾，由导入 Promise 统一反馈状态
     }
   }
 
@@ -237,6 +299,26 @@ export function useWorkbenchActions(
     });
     if (!ok) return;
     await useSessionStore.getState().closeTab(latestTab.id);
+  }
+
+  /** 批量关闭其他或右侧标签页：先对受影响脏标签走一次统一确认守卫 */
+  async function closeTabsBatchWithConfirm(
+    mode: "others" | "right",
+    anchor: QueryTab,
+  ) {
+    const state = useSessionStore.getState();
+    const affected = computeTabCloseBatch(state.tabs, mode, anchor.id);
+    if (affected.length === 0) return;
+    const ok = await confirmDiscardTabsChanges(affected, {
+      actionLabel: mode === "others" ? "关闭其他标签页" : "关闭右侧标签页",
+      target: buildTarget(anchor),
+    });
+    if (!ok) return;
+    if (mode === "others") {
+      await useSessionStore.getState().closeOtherTabs(anchor.id);
+    } else {
+      await useSessionStore.getState().closeTabsToRight(anchor.id);
+    }
   }
 
   /** 重连前检查未提交变更 / 在途提交 */
@@ -475,14 +557,17 @@ export function useWorkbenchActions(
     exporting,
     formatting,
     importingDump,
+    dumpImportProgress,
     explainTree,
     explainTruncated,
     clearExplain: () => setExplainTree(null),
     importDump,
+    cancelImportDump,
     openFileDialog,
     openRecentFile,
     saveSqlTab,
     closeTabWithConfirm,
+    closeTabsBatchWithConfirm,
     handleReconnect,
     handleDisconnect,
     handleSwitchDatabase,

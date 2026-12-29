@@ -126,4 +126,98 @@ describe("ResultTable（R1 多行复制 & 只读检查器）", () => {
     expect(screen.queryByRole("button", { name: "置为 NULL" })).toBeNull();
     expect(screen.queryByRole("button", { name: "格式化 JSON" })).toBeNull();
   });
+
+  it("无外部 onSort 时支持客户端三态列头排序（数值排序、NULL 固定末尾且切换时清空选区）", () => {
+    const sortableRowSet: RowSet = {
+      columns: ["score", "name"],
+      rows: [
+        ["10", "ten"],
+        [null, "empty"],
+        ["2", "two"],
+        ["100", "hundred"],
+      ],
+      truncated: false,
+    };
+
+    const { container } = render(
+      <ResultTable rowSet={sortableRowSet} connectionId="c1" showChartToggle />,
+    );
+
+    // 先多选两行，确保切换排序时会清空多行选区
+    const isMac = isMacPlatform();
+    const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+    fireEvent.click(screen.getByTitle("ten"));
+    fireEvent.click(screen.getByTitle("two"), mod);
+    expect(screen.getByText("已选 2 行")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制选中行" })).toBeEnabled();
+
+    const getNameOrder = () =>
+      [...container.querySelectorAll('[data-cell-coord$=":1"]')].map(
+        (el) => el.getAttribute("title"),
+      );
+
+    const scoreHeader = screen.getByTitle("score");
+    // 1. 升序：2, 10, 100, NULL(末尾)
+    fireEvent.click(scoreHeader);
+    expect(scoreHeader).toHaveAttribute("aria-sort", "ascending");
+    expect(screen.queryByText("已选 2 行")).toBeNull();
+    expect(getNameOrder()).toEqual(["two", "ten", "hundred", "empty"]);
+
+    // 升序后点击第 1 行 ("two") 并通过快捷键复制，确认复制内容与视觉排序行一致
+    fireEvent.click(screen.getByTitle("two"));
+    fireEvent.keyDown(screen.getByTitle("two"), { key: "j", shiftKey: true, ...mod });
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(writeTextMock.mock.calls[0][0] as string)).toEqual([
+      { score: "2", name: "two" },
+    ]);
+
+    // 2. 降序：100, 10, 2, NULL(仍固定末尾)
+    fireEvent.click(scoreHeader);
+    expect(scoreHeader).toHaveAttribute("aria-sort", "descending");
+    expect(getNameOrder()).toEqual(["hundred", "ten", "two", "empty"]);
+
+    // 3. 恢复无序：回到原始行顺序
+    fireEvent.click(scoreHeader);
+    expect(scoreHeader).toHaveAttribute("aria-sort", "none");
+    expect(getNameOrder()).toEqual(["ten", "empty", "two", "hundred"]);
+  });
+
+  it("双击列宽分隔线按样本自适应列宽并显示恢复默认列宽按钮", () => {
+    const wideRowSet: RowSet = {
+      columns: ["id", "description"],
+      rows: [
+        ["1", "a-very-long-description-text-that-should-expand-column-width"],
+      ],
+      truncated: false,
+    };
+
+    render(<ResultTable rowSet={wideRowSet} connectionId="c-autofit" />);
+
+    expect(screen.queryByRole("button", { name: /恢复默认列宽/ })).toBeNull();
+    const sep = screen.getByLabelText("拖拽调整 description 列宽");
+    fireEvent.doubleClick(sep);
+
+    expect(
+      screen.getByRole("button", { name: /恢复默认列宽/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("支持 onCellDoubleClick 外部回调", () => {
+    const onCellDoubleClick = vi.fn();
+    render(
+      <ResultTable
+        rowSet={rowSet}
+        connectionId="c1"
+        onCellDoubleClick={onCellDoubleClick}
+      />,
+    );
+
+    fireEvent.doubleClick(screen.getByTitle("alice"));
+    expect(onCellDoubleClick).toHaveBeenCalledWith({
+      ri: 0,
+      ci: 1,
+      column: "name",
+      value: "alice",
+    });
+  });
 });

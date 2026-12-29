@@ -13,6 +13,7 @@ import {
   Table2Icon,
   UnplugIcon,
   WaypointsIcon,
+  XIcon,
 } from "lucide-react";
 
 import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
@@ -48,6 +49,8 @@ export interface WorkspaceToolbarProps {
   pendingDbSwitch: string | null;
   onReconnect: () => void;
   onDisconnect: () => void;
+  /** 连接中态取消正在进行的握手 */
+  onCancelConnect?: () => void;
   onSwitchDatabase: () => void;
 }
 
@@ -87,6 +90,7 @@ export function WorkspaceToolbar({
   pendingDbSwitch,
   onReconnect,
   onDisconnect,
+  onCancelConnect,
   onSwitchDatabase,
 }: WorkspaceToolbarProps) {
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
@@ -236,34 +240,50 @@ export function WorkspaceToolbar({
           })}
         </div>
 
-        {/* 右区：重连 / 断开 */}
+        {/* 右区：连接中提供取消连接，其余态展示重连 / 断开 */}
         <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={onReconnect}
-            disabled={connecting}
-            title="重新建立当前连接"
-          >
-            <RotateCwIcon
-              className={cn("size-3.5", connecting && "animate-spin")}
-              strokeWidth={1.75}
-            />
-            重连
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onDisconnect}
-            disabled={connecting}
-            title="断开当前连接"
-            className="text-muted-foreground hover:text-destructive"
-          >
-            <UnplugIcon className="size-3.5" strokeWidth={1.75} />
-            断开
-          </Button>
+          {connecting && onCancelConnect ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onCancelConnect}
+              title="取消当前连接握手"
+              className="text-muted-foreground hover:text-destructive"
+            >
+              <XIcon className="size-3.5" strokeWidth={1.75} />
+              取消连接
+            </Button>
+          ) : (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onReconnect}
+                disabled={connecting}
+                title="重新建立当前连接"
+              >
+                <RotateCwIcon
+                  className={cn("size-3.5", connecting && "animate-spin")}
+                  strokeWidth={1.75}
+                />
+                重连
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={onDisconnect}
+                disabled={connecting}
+                title="断开当前连接"
+                className="text-muted-foreground hover:text-destructive"
+              >
+                <UnplugIcon className="size-3.5" strokeWidth={1.75} />
+                断开
+              </Button>
+            </>
+          )}
         </div>
       </div>
 

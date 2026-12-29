@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 pub mod browse_filter;
 pub mod data_diff;
+pub mod error_sanitize;
 mod postgres;
 mod postgres_edits;
 pub mod postgres_ssl;
@@ -120,7 +121,7 @@ pub enum DriverError {
     /// 表无主键或传入的主键列与实际主键不一致（FR-250），拒绝进入编辑执行。
     #[error("error.driver.no_primary_key")]
     NoPrimaryKey,
-    /// 编辑批第 `index` 条执行失败，整个事务已回滚；detail 只留后端，不跨 IPC。
+    /// 编辑批第 `index` 条执行失败，整个事务已回滚；原始 detail 仅留后端，对外须经脱敏清洗。
     #[error("error.driver.edit_apply_failed")]
     EditApplyFailed { index: usize, detail: String },
     /// 编辑批第 `index` 条 UPDATE/DELETE 影响行数不为 1（他端并发改动），已整体回滚。
@@ -164,6 +165,19 @@ impl DriverError {
     pub fn edit_index(&self) -> Option<usize> {
         match self {
             Self::EditApplyFailed { index, .. } | Self::EditConflict { index } => Some(*index),
+            _ => None,
+        }
+    }
+
+    /// 返回经脱敏清洗的 SQL 引擎诊断信息，供前端附加展示。
+    ///
+    /// 仅对 `QueryFailed` 与 `EditApplyFailed` 调用 [`error_sanitize::sanitize_sql_diagnostic`]；
+    /// 连接失败、取消、超时及其他非 SQL 变体一律返回 `None`。
+    pub fn sanitized_sql_detail(&self) -> Option<String> {
+        match self {
+            Self::QueryFailed(detail) | Self::EditApplyFailed { detail, .. } => {
+                error_sanitize::sanitize_sql_diagnostic(detail)
+            }
             _ => None,
         }
     }
@@ -2706,7 +2720,12 @@ pub enum StatementOutcome {
     #[serde(rename = "ok")]
     Ok { row_set: RowSet },
     #[serde(rename = "error")]
-    Error { key: String, line: Option<u32> },
+    Error {
+        key: String,
+        line: Option<u32>,
+        /// 经脱敏清洗的 SQL 引擎诊断详情；传输层或非 SQL 错误时为 `None`。
+        detail: Option<String>,
+    },
     /// 因前序失败或取消而未执行
     #[serde(rename = "skipped")]
     Skipped,
@@ -3176,6 +3195,7 @@ where
                     outcome: StatementOutcome::Error {
                         key: error.i18n_key().to_string(),
                         line: error.sql_line(),
+                        detail: error.sanitized_sql_detail(),
                     },
                 });
                 stopped = true;
@@ -4438,9 +4458,22 @@ mod tests {
         assert_eq!(error.sql_line(), Some(23));
         assert_eq!(error.i18n_key(), "error.driver.query_failed");
         assert_eq!(error.to_string(), "error.driver.query_failed");
+        assert_eq!(
+            error.sanitized_sql_detail().as_deref(),
+            Some("You have an error in your SQL syntax near 'private_data' at line 23")
+        );
 
         assert_eq!(
             DriverError::QueryFailed("database failed".to_string()).sql_line(),
+            None
+        );
+        assert_eq!(
+            DriverError::QueryFailed("pool timed out while waiting".to_string())
+                .sanitized_sql_detail(),
+            None
+        );
+        assert_eq!(
+            DriverError::ConnectFailed("access denied".to_string()).sanitized_sql_detail(),
             None
         );
     }
@@ -4911,14 +4944,20 @@ mod tests {
         );
         let failed = DriverError::EditApplyFailed {
             index: 2,
-            detail: "dup".into(),
+            detail: "error returned from database: UNIQUE constraint failed: users.email".into(),
         };
         assert_eq!(failed.i18n_key(), "error.driver.edit_apply_failed");
+        assert_eq!(failed.to_string(), "error.driver.edit_apply_failed");
         assert_eq!(failed.edit_index(), Some(2));
         assert_eq!(failed.sql_line(), None);
+        assert_eq!(
+            failed.sanitized_sql_detail().as_deref(),
+            Some("UNIQUE constraint failed: users.email")
+        );
         let conflict = DriverError::EditConflict { index: 0 };
         assert_eq!(conflict.i18n_key(), "error.driver.edit_conflict");
         assert_eq!(conflict.edit_index(), Some(0));
+        assert_eq!(conflict.sanitized_sql_detail(), None);
         assert_eq!(DriverError::QueryCancelled.edit_index(), None);
     }
 }

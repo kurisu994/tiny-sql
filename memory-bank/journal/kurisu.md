@@ -80,3 +80,17 @@
 - **WKWebView 渲染与跨模块卫生细节**：修复 macOS `WKWebView` 点击 `<button>` 不转移焦点导致 Segmented `Tabs` 残留旧焦点环、Settings 导览项 `transition-colors` 切页撕裂、SQLite 切换驱动残留 SSH 跳数/拓扑节点、单条 SQL 报错滞留顶栏全局 `errorMsg`、AI 设置下拉与 Base URL 截断、欢迎台断行与快捷键排布、窄窗 `ConnectionIdentityBadge` 越界及 `⌘K` 输入框系统自动拼写气泡。
 - **收尾与验证**：全程使用独立临时 SQLite 库（未触碰用户原有 4 条连接），清理还原并截图核验后，`just fmt && just check` 全绿通过（Rust 258 + Vitest 53 文件 400 用例 = 658 通过，0 warnings，Next.js 静态导出通过）。
 
+## 2026-12-29 — v0.10 自用体验与 SQL 诊断优化（4 路 `/swarm` 集成验收）
+
+在 `v0.10.0-rc1`（`24f91f4`）基础上按严格独占白名单并行推进 4 个切片（`backend-diag` / `workbench-conn` / `grid-er-cmd` / `docs-sync`），经独立 `verifier` 只读审查并回炉修复 4 处真实边界缺陷后，由 `integrator` 以 `cherry-pick --no-commit` + `git reset` 合入主工作区并完成跨切片收口：
+
+- **关键契约取舍与安全底线**：
+  - **脱敏 SQL 诊断演进**：在不破坏「`DriverError::Display` 仅输出稳定 `i18n_key`」底线的前提下，新增 `db_driver::error_sanitize::sanitize_sql_diagnostic`，仅对 `QueryFailed` / `EditApplyFailed`（含多语句 `StatementOutcome::Error`）提取脱敏 `detail`（屏蔽池超时/IO/TLS 传输层原文、剥离 sqlx 前缀、脱敏 URI 账密与 `password=`/`pwd=`、截断 320 字符），兼顾自用排错效率与零凭据泄露。
+  - **SQLite `ANY` 与解码隔离**：`list_columns` 对无声明类型/表达式列改回退 `"ANY"` 而非 `"BLOB"`，同时严禁触碰 `ValueRef` 的 `Some("BLOB")` 二进制解码路径。
+  - **流式 Dump 导入单一事实源**：后端 `db_import_dump` 接入可选 `queryId` 取消（复用 `db_query_cancel`）与 `"dump:import-progress"` 事件；集成阶段将 `src/lib/api/dump-import.ts` 收敛为直接复用并 re-export `src/lib/tauri-api.ts` 常量、载荷类型与 `dbApi.importDump`，同步让 `clone-table-dialog.tsx` 与 `schema-sync-preview.tsx` 完整透传 `StatementOutcome::Error.detail`。
+  - **草稿落盘与会话切换协同**：既然自由查询草稿已自动加密落盘 `workbench_drafts.enc`，`confirmDiscardSessionChanges` 默认改为 `includeScratchSqlTabs: false`，不再在切换连接时反复弹窗拦截自由查询草稿，而继续拦截未保存外部 `.sql` 文件、表编辑暂存/在途提交、活跃事务与运行中查询；单/批量关标签仍保留 `true`。
+  - **ER 虚拟关联纯视图隔离与对比台显式打开**：命名推断 `<target>_id` 虚拟关联以独立 `ErVisualEdge` 虚线渲染且默认关闭，绝不污染 `ConstraintMeta`；对比台兼容未打开连接通过独立胶囊按钮显式触发 `open`，禁止在 `<select>` 变更中隐式建连。
+- **审查捕获并当场修复的 4 处细节**：`TableStructureDialogBridge` 用 `callbacksRef` 避免 5s RTT 重渲染卸载 `AlterTable`/`IndexDesigner`；`cancelConnect` 同步清理 `openSessions` 防对比台残留已关会话；`TabStrip` 右键重命名延迟至 Radix `ContextMenuContent.onCloseAutoFocus` 阻止焦点回抢；`er-export.ts` 用 `er-clip-${nodeIndex}` 消除等长中文表名 `clipPath id` 碰撞。
+- **全量门禁与文档对齐**：同步更新 `CHANGELOG.md`、`docs/`（77 命令 / 10 事件 / Phase 3 暂缓项）与 `memory-bank/`（`11-db-driver.md` 4,892、`12-tauri-shell.md` 5,882、`20-frontend.md` 8,215，均 `< 9000`）；`just fmt && just check` 全绿（Rust 267 + Vitest 59 文件 453 用例 = 720 通过，0 warnings，Next.js 16.1.6 静态导出通过），主工作区保持在 `v0.10.0-rc1` 未提交状态待用户审阅。
+
+

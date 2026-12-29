@@ -12,13 +12,14 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import type { ErEdge, ErNode } from "@/lib/schema-er";
+import type { ErVisualEdge } from "@/lib/er-virtual-relations";
+import type { ErNode } from "@/lib/schema-er";
 import { cn } from "@/lib/utils";
 
 export interface ErRelationsDrawerProps {
   open: boolean;
   nodes: ErNode[];
-  edges: ErEdge[];
+  edges: ErVisualEdge[];
   unparsed: string[];
   selectedNodeId: string | null;
   selectedEdgeId: string | null;
@@ -112,9 +113,16 @@ export function ErRelationsDrawer({
                       {edge.to}.{edge.toColumns.join(",")}
                     </span>
                   </div>
-                  <span className="truncate text-[10px] text-muted-foreground">
-                    {edge.label}
-                  </span>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate text-[10px] text-muted-foreground">
+                      {edge.label}
+                    </span>
+                    {edge.inferred && (
+                      <Badge variant="info" size="xs" className="shrink-0">
+                        命名推断
+                      </Badge>
+                    )}
+                  </div>
                 </button>
               );
             })}

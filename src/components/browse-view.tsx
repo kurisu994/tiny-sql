@@ -19,6 +19,7 @@ import { EditableTable } from "@/components/editable-table";
 import {
   BrowsePaginationBar,
   DirtyActionPill,
+  ReadOnlyEditHintBanner,
   RetainedDraftBanner,
 } from "@/components/grid/browse-bars";
 import {
@@ -39,6 +40,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { isReadOnly } from "@/lib/connection-meta";
+import { buildPendingEditsSqlPreview } from "@/lib/edit-sql-preview";
 import {
   dbApi,
   translateError,
@@ -111,6 +113,12 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
   // SQL dump 导出（FR-252）
   const [dumping, setDumping] = useState(false);
   const [dumpMsg, setDumpMsg] = useState<string | null>(null);
+  // 只读浏览态双击可编辑表单元格时的温和内联引导条
+  const [readOnlyEditHintOpen, setReadOnlyEditHintOpen] = useState(false);
+
+  useEffect(() => {
+    setReadOnlyEditHintOpen(false);
+  }, [tab.id, browse?.editMode, browse?.editable]);
 
   useEffect(() => {
     setDrafts(browse?.filters ?? []);
@@ -200,12 +208,21 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
     });
   }
 
-  /** 提交前二次确认（FR-250）：展示目标与变更摘要，确认后单事务提交 */
+  /** 提交前二次确认（FR-250）：展示目标、变更摘要与按方言转义的 DML SQL 预览，确认后单事务提交 */
   async function handleCommit() {
-    if (pendingCount === 0 || browse?.submitting) return;
+    if (!browse || pendingCount === 0 || browse.submitting) return;
+    const previewSql = buildPendingEditsSqlPreview({
+      driver,
+      database: targetDb || null,
+      schema: targetSchema,
+      table: browse.table,
+      pkColumns: browse.pkColumns,
+      pendingEdits: browse.pendingEdits,
+    });
     const ok = await confirm({
       title: "提交表格编辑",
       message: `确定提交 ${pendingCount} 条变更？（新增 ${insertCount} / 修改 ${updateCount} / 删除 ${deleteCount}）\n提交将在单个事务中执行，任一失败将整体回滚。`,
+      sql: previewSql || undefined,
       confirmText: `提交 ${pendingCount} 条变更`,
       danger: deleteCount > 0,
       target: operationTarget,
@@ -540,6 +557,21 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
         />
       )}
 
+      {/* 只读浏览态双击可编辑单元格引导条 */}
+      {subView === "data" &&
+        !editMode &&
+        browse.editable &&
+        !readOnly &&
+        readOnlyEditHintOpen && (
+          <ReadOnlyEditHintBanner
+            onEnterEdit={() => {
+              setReadOnlyEditHintOpen(false);
+              browseSetEditMode(tab.id, true);
+            }}
+            onDismiss={() => setReadOnlyEditHintOpen(false)}
+          />
+        )}
+
       {/* 退出编辑态但仍有未提交草稿提醒条 */}
       {subView === "data" && !editMode && pendingCount > 0 && (
         <RetainedDraftBanner
@@ -603,6 +635,11 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
               schema={targetSchema}
               sort={browse.order}
               onSort={toggleSort}
+              onCellDoubleClick={
+                !editMode && browse.editable && !readOnly
+                  ? () => setReadOnlyEditHintOpen(true)
+                  : undefined
+              }
               constraints={constraintsByTable[browse.table] ?? []}
               onOpenForeignKey={(table, filters) => {
                 void openFilteredBrowse(
@@ -663,6 +700,11 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
           onNextPage={() =>
             void runGuardedAction("翻到下一页", () =>
               browseSetPage(tab.id, browse.page + 1),
+            )
+          }
+          onJumpPage={(targetPage) =>
+            void runGuardedAction(`跳转到第 ${targetPage + 1} 页`, () =>
+              browseSetPage(tab.id, targetPage),
             )
           }
           onChangePageSize={(size) =>

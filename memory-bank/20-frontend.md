@@ -12,7 +12,8 @@ paths:
 ## 基本形态
 
 - Next.js App Router + 静态导出到 `out/`，组件一律 `"use client"`。
-- 调后端用 `invoke<T>()`（`src/lib/tauri-api.ts` 与域拆分目录 `src/lib/api/{ssh,snippets,data-diff,ai}.ts`），事件用 `listen(event)`。
+- 调后端用 `invoke<T>()`（`src/lib/tauri-api.ts` 与域拆分目录 `src/lib/api/{ssh,snippets,data-diff,ai,workbench-drafts,dump-import}.ts`；`dump-import.ts` 复用 `tauri-api.ts` 导出的 `DUMP_IMPORT_PROGRESS_EVENT`、`DumpImportProgressPayload` 与 `dbApi.importDump`），事件用 `listen(event)`。
+- 纯逻辑工具按域独立在 `src/lib/`（含 `connection-uri.ts`、`session-ux-helpers.ts`、`edit-sql-preview.ts`、`er-virtual-relations.ts`、`er-export.ts`、`command-palette.ts`、`grid-copy.ts`）。
 - 状态用 zustand（`src/stores/`：`connection-store` / `session-store` / `security-store` / `snippet-store` / `settings-store`，以及 FIFO 队列化的全局 `confirm-store`）。
 - 结果表格用 `react-virtuoso` 虚拟滚动（`result-table.tsx` + `editable-table.tsx` + `browse-view.tsx`，查询结果附 `quick-chart-panel.tsx` 一键切折线/柱状/饼图并导出自包含内联 Hex SVG/PNG）；拓扑图 / ER 画布用**纯 CSS / SVG 静态布局 + 画布式平移缩放**（不引 `@xyflow/react`）。
 
@@ -36,27 +37,27 @@ paths:
 
 - `operation-target.ts`：`OperationTarget` 契约与目标路径格式化，统一传递给破坏性确认、备份/导入、表浏览与对比写操作。
 - `connection-identity-badge.tsx`：苹果风持久连接身份徽章（`header` / `sheet` / `compact` 变体，展示环境、库/Schema、只读与 SSH 跳数/RTT）。
-- `shortcut-manager.ts`：`APP_SHORTCUTS` 与 `matchesShortcut`（严格校验 4 个修饰键 + IME 组合守卫 + macOS Option 物理 `code` 兜底）及 `hasActiveModalLayer()`；确保 `⌥⌘S`/`⌥⌘B` 不误触发 `⌘S` 保存，且弹窗打开时不穿透底层快捷键。
-- `unsaved-changes.ts`：`summarizeUnsavedTabs` / `confirmDiscardTabChanges` / `confirmDiscardSessionChanges` 统一守护切连接、关标签、断开/重连/删连接、重置主密码与草稿关闭；表格编辑处于 `submitting` 在途提交时强制阻断离开并返回 `false`。
+- `shortcut-manager.ts`：`APP_SHORTCUTS`（含 `⌘K` 全局面板与 `⌘/` 速查）与 `matchesShortcut`（严格校验 4 修饰键 + IME 守卫 + macOS Option 物理 `code` 兜底）及 `hasActiveModalLayer()`；弹窗或锁屏时不穿透底层快捷键。
+- `unsaved-changes.ts`：`summarizeUnsavedTabs` / `confirmDiscardTabChanges` / `confirmDiscardSessionChanges` 统一守护离开操作；切换会话默认 `includeScratchSqlTabs: false`（忽略自动加密落盘的自由查询草稿，仅拦截未保存外部 `.sql` 文件、表编辑暂存、活跃事务与运行中查询），单/批量关标签保持 `true`；表格编辑 `submitting` 时强制阻断离开返回 `false`。
 
 ## 模块化组件布局（`src/components/`）
 
 生产源码文件原则控制在 ~500 行内，按业务域拆分为子目录：
 
-- `shell/`：顶层 macOS Overlay 标题栏（`window-titlebar.tsx`，固定 `pl-[78px]` 交通灯安全区与 `data-tauri-drag-region`）、欢迎台（`welcome-stage.tsx`）与连接侧栏条目（`connection-sidebar-item.tsx`）；主壳 `page.tsx` 与 `connection-sidebar.tsx` 支持侧栏折叠/调宽、单层 `group` 折叠与组内拖拽排序、`⌘K`（`command-palette.tsx`）及 `use-auto-connect.ts`。
+- `shell/`：macOS Overlay 标题栏（`window-titlebar.tsx`，`pl-[78px]` 安全区）、欢迎台（`welcome-stage.tsx`，按 `lastUsedAt` 展示 MRU 前 4 条）与连接侧栏条目（`connection-sidebar-item.tsx`）；主壳 `page.tsx` 与 `connection-sidebar.tsx` 集成侧栏折叠/调宽、单层分组折叠拖拽、`⌘K` 全局动作（`command-palette.tsx`）、`⌘/` 快捷键速查（`shortcut-help-dialog.tsx`）与 `use-auto-connect.ts`。
 - `settings/`：双栏 macOS System Settings 设置中心（`settings-dialog.tsx` + `settings/{settings-general-tab,security-panel,settings-primitives}.tsx` + `settings-trusted-hosts.tsx` + `settings-ai-tab.tsx`），由 `settings-store.openSettingsTo(SettingsTabId)` 瞬态桥接跨模块直达指定页签。
-- `connection/`：三段式连接表单（`connection-form.tsx` + `connection/connection-form-general.tsx` + `connection-form-{ssh,ssl,advanced}.tsx` + `ssh-config-import-dialog.tsx`），测试连接通过单调序号防竞态覆盖。
-- `grid/`：高密度数据网格（`result-table.tsx` / `editable-table.tsx` / `browse-view.tsx` + `grid/{browse-bars,browse-filter-bar,cell-inspector,cell-value}.tsx`）与 `quick-chart-panel.tsx`。
+- `connection/`：三段式连接表单（`connection-form.tsx` + `connection/connection-form-general.tsx` + `connection-form-{ssh,ssl,advanced}.tsx` + `ssh-config-import-dialog.tsx`），支持粘贴 MySQL/PG/SQLite/JDBC URI 自动解析与新建聚焦名称，测试连接通过单调序号防竞态。
+- `grid/`：高密度数据网格（`result-table.tsx` / `editable-table.tsx` / `browse-view.tsx` + `grid/{browse-bars,browse-filter-bar,cell-inspector,cell-value,copy-selection-menu}.tsx`）与 `quick-chart-panel.tsx`；支持提交前 DML 预览、页码直跳、只读双击编辑引导、结果表轻量三态客户端排序及表头双击自适应列宽（`useColumnWidths.autoFitColumn`）。
 - `ddl/`：表结构与设计器（`table-structure-view.tsx`、`create/alter/clone-table-dialog.tsx`、`index-designer-dialog.tsx`、`create-database-dialog.tsx` + `ddl/{column-types,sql-preview-tray,structure-cards}.tsx`）。
-- `er/`：Freeform ER 关系图画布（`er-view.tsx` + `er/{er-canvas-overlays,er-edge-line,er-entity-card,er-relations-drawer,use-er-viewport}.tsx/.ts`），折叠实体真实卸载列节点并保持端口几何同步。
-- `compare/`：三模解耦对比台（`compare-view.tsx` + `data-diff-view.tsx` + `compare/{compare-target-picker,compare-types,schema-diff-view,schema-sync-preview,data-diff-*,table-copy-*}.tsx/.ts`），确认后经 `validateWriteTargetAfterConfirm` 复校验目标会话、只读态与快照代次。
+- `er/`：Freeform ER 画布（`er-view.tsx` + `er/{er-canvas-overlays,er-edge-line,er-entity-card,er-relations-drawer,use-er-viewport}.tsx/.ts`），折叠真实卸载列节点；支持默认关闭的纯视图层 `<target>_id` 虚拟关联（`ErVisualEdge` 虚线展示，**绝不伪造 `ConstraintMeta`**）及自包含 SVG / 2x PNG 导出。
+- `compare/`：三模解耦对比台（`compare-view.tsx` + `data-diff-view.tsx` + `compare/{compare-target-picker,compare-quick-open-bar,compare-types,schema-diff-view,schema-sync-preview,data-diff-*,table-copy-*}.tsx/.ts`），未打开兼容连接走显式胶囊按钮（`<select>` 禁隐式 `connection_open`），确认后经 `validateWriteTargetAfterConfirm` 复校验目标会话、只读态与代次。
 - `privilege/`：主从权限管理视图（`privilege-view.tsx` + `privilege/{account-list-sidebar,create-user-dialog,grant-matrix-panel}.tsx`），建账号预览遮蔽密码明文、单库授权禁输 `*`。
-- `workbench/`：查询工作台由 `schema-browser.tsx` 薄层编排，拆分出 `workspace-toolbar`、`tab-strip`、`object-explorer`、`object-tree-nodes`、`object-search-box`、`query-pane`、`query-action-bar`、`multi-result-view`、`explain-panel`、`topology-canvas`（配合 `topology-graph.tsx` 实现自动紧凑/展开/手动紧凑三模式）、`dialogs-host`、`use-workbench-actions`；搭配 `sql-code-editor.tsx`、`ai-inline-bar.tsx`、`snippet-panel.tsx`、`snippet-param-dialog.tsx`（无原型字典防 `:constructor` 碰撞）与 `history-panel.tsx`。
+- `workbench/`：`schema-browser.tsx` 薄层编排 `workspace-toolbar`（含连接中「取消连接」）、`tab-strip`（含右键重命名/复制/批量关闭）、`object-explorer` / `object-tree-nodes` / `object-context-menu`、`query-pane`（状态栏 `tabular-nums` 耗时与流式 Dump 进度/取消）、`query-action-bar`、`multi-result-view`、`explain-panel`、`topology-canvas`、`dialogs-host`（含 `AlterTable`/`IndexDesigner` 稳定回调桥接）、`use-workbench-actions`；搭配 `sql-code-editor`、`ai-inline-bar`、`snippet-panel`、`snippet-param-dialog` 与 `history-panel`（连接/失败筛选与一键存收藏）。`session-store` 支持默认选库/PG 默认 Schema 展开与 `cancelConnect()` 迟到握手销毁。
 
 ## 错误展示
 
-- i18n key → 中文映射（当前用静态 `ERROR_ZH` map，完整 i18next runtime 留到做英文 UI 时接入）。
-- **禁止**把后端原始错误直接显示给用户。
+- `translateError` 翻译稳定 `ERROR_ZH` key + 可选行号/变更序号，并在 SQL 执行/编辑报错时附加经后端脱敏清洗的 `detail`（完整 i18next 留到双语 UI 阶段）。
+- **禁止**向用户展示后端原始 Rust / sqlx / 传输层错误。
 
 ## 缓存、目标绑定与生命周期（最容易踩的坑）
 
@@ -90,6 +91,6 @@ paths:
 - ❌ **不把业务表行数据发给 AI**，也不把 AI API Key / 连接密码写进 `localStorage`。
 - ❌ **不在前端重写后端已定的 SQL 分类 / 只读规则** —— 前后端同一套白名单，前端只是 UI 侧护栏。
 - ❌ **不让异步 metadata / 对比 / 权限 / 测试响应覆盖新状态** —— 必须用单调代次（epoch/gen）校验。
-- ❌ **不在界面使用 Emoji** —— 统一 Lucide 图标；不显示后端原始错误（必须走 i18n key）。
+- ❌ **不在界面使用 Emoji** —— 统一 Lucide 图标；不展示未脱敏的后端原始 Rust/sqlx/传输层错误。
 
 相关：[[12-tauri-shell]] · [[13-toolchain]] · [[11-db-driver]]

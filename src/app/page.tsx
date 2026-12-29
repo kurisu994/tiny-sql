@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { listen } from "@tauri-apps/api/event";
 
@@ -17,9 +17,11 @@ import {
 } from "@/components/security-dialogs";
 import { SettingsDialog } from "@/components/settings-dialog";
 import { ShareDialog } from "@/components/share-dialog";
+import { ShortcutHelpDialog } from "@/components/shortcut-help-dialog";
 import { createOperationTarget } from "@/components/shared/operation-target";
 import {
   APP_SHORTCUTS,
+  formatShortcut,
   hasActiveModalLayer,
   matchesShortcut,
 } from "@/components/shared/shortcut-manager";
@@ -34,6 +36,10 @@ import { UpdateCheckResultDialog } from "@/components/update-check-result-dialog
 import { UpdateDialog } from "@/components/update-dialog";
 import { useAutoConnect } from "@/hooks/use-auto-connect";
 import { useUpdateChecker } from "@/hooks/use-update-checker";
+import {
+  buildGlobalPaletteActions,
+  type PaletteActionItem,
+} from "@/lib/command-palette";
 import {
   APP_EVENTS,
   isTauriRuntime,
@@ -82,9 +88,12 @@ export default function Home() {
   const [shareOpen, setShareOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
 
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useSettingsStore((s) => s.sidebarWidth);
+  const theme = useSettingsStore((s) => s.theme);
+  const density = useSettingsStore((s) => s.density);
   const requestedSettingsTab = useSettingsStore((s) => s.requestedSettingsTab);
   const clearSettingsRequest = useSettingsStore((s) => s.clearSettingsRequest);
   const hydrateSettings = useSettingsStore((s) => s.hydrate);
@@ -154,7 +163,7 @@ export default function Home() {
       window.removeEventListener("keydown", onCaptureKeyDown, { capture: true });
   }, [securityStatus, paletteOpen]);
 
-  // 全局冒泡阶段：侧栏折叠（⌥⌘S / ⌥⌘B）与设置中心（⌘,），经 shortcut-manager 精确校验修饰键
+  // 全局冒泡阶段：侧栏折叠（⌥⌘S / ⌥⌘B）、设置中心（⌘,）与快捷键速查（⌘/），经 shortcut-manager 精确校验修饰键
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (securityStatus === "locked" || hasActiveModalLayer()) return;
@@ -172,6 +181,12 @@ export default function Home() {
       if (matchesShortcut(event, APP_SHORTCUTS.openSettings)) {
         event.preventDefault();
         setSettingsOpen(true);
+        return;
+      }
+
+      if (matchesShortcut(event, APP_SHORTCUTS.shortcutHelp)) {
+        event.preventDefault();
+        setShortcutHelpOpen(true);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -186,6 +201,7 @@ export default function Home() {
       useSessionStore.getState().clearInMemoryDraftsForLock();
       resetSnippets();
       setPaletteOpen(false);
+      setShortcutHelpOpen(false);
       setSecurityDialogOpen(false);
       return;
     }
@@ -213,11 +229,88 @@ export default function Home() {
       sessionStatus === "error");
   const openConn =
     activeConnection ?? connections.find((c) => c.id === openId) ?? null;
+  const isConnected = sessionStatus === "connected" && openId !== null;
 
-  function startCreate() {
+  const startCreate = useCallback(() => {
     setForm({ mode: "create" });
     setSelectedId(null);
-  }
+  }, []);
+
+  // ⌘K 全局动作目录（含连接态条件动作）
+  const paletteActions = useMemo<PaletteActionItem[]>(() => {
+    const isDarkNow =
+      theme === "dark" ||
+      (theme === "system" &&
+        typeof document !== "undefined" &&
+        document.documentElement.classList.contains("dark"));
+    return buildGlobalPaletteActions({
+      isConnected,
+      theme,
+      isDarkNow,
+      density,
+      shortcuts: {
+        newTab: formatShortcut(APP_SHORTCUTS.newTab),
+        openSettings: formatShortcut(APP_SHORTCUTS.openSettings),
+        shortcutHelp: formatShortcut(APP_SHORTCUTS.shortcutHelp),
+      },
+    });
+  }, [density, isConnected, theme]);
+
+  const handleRunPaletteAction = useCallback(
+    (actionId: string) => {
+      switch (actionId) {
+        case "action:new-connection":
+          startCreate();
+          return;
+        case "action:new-tab": {
+          const session = useSessionStore.getState();
+          if (session.status === "connected" && session.openId) {
+            session.setWorkspace("browse");
+            session.newTab();
+          }
+          return;
+        }
+        case "action:workspace-browse":
+          useSessionStore.getState().setWorkspace("browse");
+          return;
+        case "action:workspace-compare":
+          useSessionStore.getState().setWorkspace("compare");
+          return;
+        case "action:workspace-er":
+          useSessionStore.getState().setWorkspace("er");
+          return;
+        case "action:workspace-privilege":
+          useSessionStore.getState().setWorkspace("privilege");
+          return;
+        case "action:toggle-theme": {
+          const currentTheme = useSettingsStore.getState().theme;
+          const isDarkNow =
+            currentTheme === "dark" ||
+            (currentTheme === "system" &&
+              typeof document !== "undefined" &&
+              document.documentElement.classList.contains("dark"));
+          updateSettings({ theme: isDarkNow ? "light" : "dark" });
+          return;
+        }
+        case "action:toggle-density": {
+          const currentDensity = useSettingsStore.getState().density;
+          updateSettings({
+            density: currentDensity === "compact" ? "standard" : "compact",
+          });
+          return;
+        }
+        case "action:open-settings":
+          setSettingsOpen(true);
+          return;
+        case "action:shortcut-help":
+          setShortcutHelpOpen(true);
+          return;
+        default:
+          return;
+      }
+    },
+    [startCreate, updateSettings],
+  );
 
   function openEdit(c: StoredConnection) {
     setForm({ mode: "edit", conn: c });
@@ -359,6 +452,12 @@ export default function Home() {
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         onOpenConnection={(c) => openSession(c)}
+        actions={paletteActions}
+        onRunAction={handleRunPaletteAction}
+      />
+      <ShortcutHelpDialog
+        open={shortcutHelpOpen}
+        onOpenChange={setShortcutHelpOpen}
       />
       <CreateDatabaseDialog
         open={databaseDialogConn !== null}

@@ -19,7 +19,7 @@ use crate::state::{ActiveDriver, ActiveQuery, AppState};
 /// 历史记录中 SQL 文本的最大长度，防止超长语句撑爆加密历史文件。
 const HISTORY_SQL_MAX_CHARS: usize = 4000;
 
-/// 查询命令返回给前端的安全错误载荷，只包含稳定 key、可选行号与可选编辑语句序号。
+/// 查询命令返回给前端的安全错误载荷，包含稳定 key、可选行号、可选编辑语句序号与经脱敏清洗的 SQL 诊断详情。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryCommandError {
@@ -27,6 +27,8 @@ pub struct QueryCommandError {
     line: Option<u32>,
     /// 编辑批失败 / 冲突的语句序号（FR-250），仅编辑相关错误携带。
     edit_index: Option<usize>,
+    /// 经脱敏清洗的 SQL 引擎诊断信息；非 SQL 传输层错误或固定 key 错误为 `None`。
+    detail: Option<String>,
 }
 
 impl QueryCommandError {
@@ -35,6 +37,7 @@ impl QueryCommandError {
             key: key.into(),
             line: None,
             edit_index: None,
+            detail: None,
         }
     }
 }
@@ -45,6 +48,7 @@ impl From<DriverError> for QueryCommandError {
             key: error.i18n_key().to_string(),
             line: error.sql_line(),
             edit_index: error.edit_index(),
+            detail: error.sanitized_sql_detail(),
         }
     }
 }
@@ -700,14 +704,58 @@ mod tests {
 
     #[test]
     fn query_command_error_exposes_only_key_and_line() {
-        let error = QueryCommandError::from(DriverError::QueryFailed(
-            "You have an error near 'secret_table' at line 12".to_string(),
+        // 1. 正常 SQL 报错保留稳定 key、行号并剥离驱动前缀输出干净 detail
+        let sql_error = QueryCommandError::from(DriverError::QueryFailed(
+            "error returned from database: You have an error near 'users' at line 12".to_string(),
         ));
-        let value = serde_json::to_value(error).unwrap();
+        let sql_value = serde_json::to_value(sql_error).unwrap();
+        assert_eq!(sql_value["key"], "error.driver.query_failed");
+        assert_eq!(sql_value["line"], 12);
+        assert_eq!(
+            sql_value["detail"],
+            "You have an error near 'users' at line 12"
+        );
 
-        assert_eq!(value["key"], "error.driver.query_failed");
-        assert_eq!(value["line"], 12);
-        assert!(!value.to_string().contains("secret_table"));
+        // 2. 含 URI 账密或 password= 的报错必须严格脱敏为 [REDACTED]
+        let cred_error = QueryCommandError::from(DriverError::QueryFailed(
+            "error returned from database: failed near mysql://root:s3cr3t@10.0.0.1:3306/app with password=topsecret and pwd='p2'"
+                .to_string(),
+        ));
+        let cred_value = serde_json::to_value(cred_error).unwrap();
+        let cred_detail = cred_value["detail"]
+            .as_str()
+            .expect("应保留脱敏后的 detail");
+        assert!(cred_detail.contains("mysql://[REDACTED]@10.0.0.1:3306/app"));
+        assert!(cred_detail.contains("password=[REDACTED]"));
+        assert!(cred_detail.contains("pwd=[REDACTED]"));
+        assert!(!cred_detail.contains("s3cr3t"));
+        assert!(!cred_detail.contains("topsecret"));
+        assert!(!cred_detail.contains("p2"));
+
+        // 3. pool timed out / IO 等传输层错误与 from_key 错误的 detail 必须为 None
+        let transport_error = QueryCommandError::from(DriverError::QueryFailed(
+            "pool timed out while waiting for an open connection".to_string(),
+        ));
+        let transport_value = serde_json::to_value(transport_error).unwrap();
+        assert_eq!(transport_value["key"], "error.driver.query_failed");
+        assert!(transport_value["detail"].is_null());
+
+        let key_only =
+            serde_json::to_value(QueryCommandError::from_key("error.connection.not_open")).unwrap();
+        assert_eq!(key_only["key"], "error.connection.not_open");
+        assert!(key_only["detail"].is_null());
+
+        // 4. 多语句 StatementOutcome::Error 的 detail 序列化为 camelCase
+        let outcome = db_driver::StatementOutcome::Error {
+            key: "error.driver.query_failed".to_string(),
+            line: Some(4),
+            detail: Some("no such table: missing".to_string()),
+        };
+        let outcome_value = serde_json::to_value(outcome).unwrap();
+        assert_eq!(outcome_value["status"], "error");
+        assert_eq!(outcome_value["key"], "error.driver.query_failed");
+        assert_eq!(outcome_value["line"], 4);
+        assert_eq!(outcome_value["detail"], "no such table: missing");
     }
 
     #[test]
@@ -771,6 +819,7 @@ mod tests {
                     outcome: db_driver::StatementOutcome::Error {
                         key: "error.driver.query_failed".to_string(),
                         line: Some(2),
+                        detail: Some("no such table: missing".to_string()),
                     },
                 },
                 db_driver::StatementResult {
@@ -794,6 +843,7 @@ mod tests {
         assert_eq!(stmts[0]["outcome"]["rowSet"]["truncated"], false);
         assert_eq!(stmts[1]["outcome"]["status"], "error");
         assert_eq!(stmts[1]["outcome"]["line"], 2);
+        assert_eq!(stmts[1]["outcome"]["detail"], "no such table: missing");
         assert_eq!(stmts[2]["outcome"]["status"], "skipped");
     }
 }

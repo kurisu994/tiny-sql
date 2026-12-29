@@ -1382,3 +1382,136 @@ async fn sqlite_get_view_definition_and_list_triggers() {
 
     driver.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_untyped_and_view_computed_columns_report_any_and_decode_values() {
+    let db = TempDb::new("untyped-any");
+    let driver = open_with_seed(&db).await;
+
+    let setup = driver
+        .query_many(
+            "CREATE TABLE flex_items (id INTEGER PRIMARY KEY, payload);
+             INSERT INTO flex_items (id, payload) VALUES
+               (1, 42),
+               (2, 'hello'),
+               (3, 3.25),
+               (4, NULL),
+               (5, X'DEADBEEF');
+             CREATE VIEW user_computed_view AS
+               SELECT id, email || '!' AS display_label, COALESCE(age, 0) + 1 AS next_age
+               FROM users;",
+            write_options(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("创建无声明类型表与计算列视图失败");
+    for stmt in &setup.statements {
+        assert!(
+            matches!(stmt.outcome, StatementOutcome::Ok { .. }),
+            "准备语句失败: {:?}",
+            stmt
+        );
+    }
+
+    // 1. 无声明类型普通列返回 "ANY" 而非误导性的 "BLOB"
+    let table_cols = driver
+        .list_columns(&scope(), "flex_items")
+        .await
+        .expect("读取 flex_items 列失败");
+    let payload_col = table_cols
+        .iter()
+        .find(|c| c.name == "payload")
+        .expect("缺少 payload 列");
+    assert_eq!(payload_col.data_type, "ANY");
+
+    // 2. 视图计算列在 pragma_table_info 中声明类型为空，应返回 "ANY"
+    let view_cols = driver
+        .list_columns(&scope(), "user_computed_view")
+        .await
+        .expect("读取视图列失败");
+    let by_name = |name: &str| {
+        view_cols
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("缺少视图列 {name}"))
+    };
+    assert_eq!(by_name("display_label").data_type, "ANY");
+    assert_eq!(by_name("next_age").data_type, "ANY");
+
+    // 3. 运行时 ValueRef 动态解码（含真实 BLOB 二进制值）保持正常
+    let flex_rows = driver
+        .query("SELECT id, payload FROM flex_items ORDER BY id")
+        .await
+        .expect("查询 flex_items 失败");
+    assert_eq!(flex_rows.rows.len(), 5);
+    assert_eq!(flex_rows.rows[0][1].as_deref(), Some("42"));
+    assert_eq!(flex_rows.rows[1][1].as_deref(), Some("hello"));
+    assert_eq!(flex_rows.rows[2][1].as_deref(), Some("3.25"));
+    assert_eq!(flex_rows.rows[3][1], None);
+    assert_eq!(flex_rows.rows[4][1].as_deref(), Some("<4 bytes>"));
+
+    let view_rows = driver
+        .query("SELECT display_label, next_age FROM user_computed_view ORDER BY id")
+        .await
+        .expect("查询计算列视图失败");
+    assert_eq!(view_rows.rows[0][0].as_deref(), Some("a@example.com!"));
+    assert_eq!(view_rows.rows[0][1].as_deref(), Some("21"));
+    assert_eq!(view_rows.rows[2][1].as_deref(), Some("1"));
+
+    driver.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_query_and_edit_errors_expose_sanitized_sql_detail() {
+    let db = TempDb::new("sql-detail");
+    let driver = open_with_seed(&db).await;
+
+    let multi = driver
+        .query_many(
+            "SELECT * FROM missing_table_xyz;",
+            QueryOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("多语句执行返回失败");
+    match &multi.statements[0].outcome {
+        StatementOutcome::Error { key, detail, .. } => {
+            assert_eq!(key, "error.driver.query_failed");
+            let detail = detail.as_deref().expect("应携带清洗后的 SQL 诊断");
+            assert!(
+                detail.contains("no such table") && detail.contains("missing_table_xyz"),
+                "实际诊断: {detail}"
+            );
+            assert!(!detail.contains("error returned from database:"));
+        }
+        other => panic!("期望 StatementOutcome::Error，实际: {other:?}"),
+    }
+
+    // 触发唯一索引约束冲突，验证 SQLite EditApplyFailed 保留真实 SQL 诊断而非 i18n key
+    let edit_err = driver
+        .apply_table_edits(
+            &scope(),
+            "users",
+            &["id".to_string()],
+            &[TableEdit::Insert {
+                values: vec![EditCell {
+                    column: "email".to_string(),
+                    value: Some("a@example.com".to_string()),
+                }],
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("重复 email 应触发唯一约束失败");
+    assert_eq!(edit_err.i18n_key(), "error.driver.edit_apply_failed");
+    assert_eq!(edit_err.to_string(), "error.driver.edit_apply_failed");
+    let edit_detail = edit_err
+        .sanitized_sql_detail()
+        .expect("编辑失败应携带清洗后的约束错误诊断");
+    assert!(
+        edit_detail.contains("UNIQUE constraint failed"),
+        "实际诊断: {edit_detail}"
+    );
+
+    driver.close().await;
+}

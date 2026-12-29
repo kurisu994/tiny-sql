@@ -17,6 +17,10 @@ import {
 
 import { CellInspector } from "@/components/grid/cell-inspector";
 import { GridCellValue } from "@/components/grid/cell-value";
+import {
+  CopySelectionMenu,
+  type GridCopyFormat,
+} from "@/components/grid/copy-selection-menu";
 import { useRowSelection } from "@/components/grid/use-row-selection";
 import {
   APP_SHORTCUTS,
@@ -58,8 +62,6 @@ interface CellRef {
   rowKey: string;
   column: string;
 }
-
-type CopyFormat = "json" | "markdown" | "insert";
 
 /** EditableTable 公开属性契约 */
 export interface EditableTableProps {
@@ -110,10 +112,8 @@ export function EditableTable({
   database = null,
   schema = null,
 }: EditableTableProps) {
-  const { widthOf, customized, startResize, reset } = useColumnWidths(
-    connectionId,
-    rowSet.columns,
-  );
+  const { widthOf, customized, startResize, autoFitColumn, reset } =
+    useColumnWidths(connectionId, rowSet.columns);
   const [scrollEl, setScrollEl] = useState<HTMLElement | null>(null);
   const [editing, setEditing] = useState<EditingCell | null>(null);
   const [focusedCell, setFocusedCell] = useState<CellRef | null>(null);
@@ -280,7 +280,7 @@ export function EditableTable({
   }, [flatIndexOfRowKey, focusedCell, getFlatRowValues, rowSet.columns, writeClipboard]);
 
   const copySelectedRows = useCallback(
-    (format: CopyFormat) => {
+    (format: GridCopyFormat) => {
       const indices = orderedSelectedIndices(focusedFlatIndex);
       if (indices.length === 0) return;
       const targetRows = indices
@@ -596,6 +596,11 @@ export function EditableTable({
           </Badge>
         )}
 
+        <CopySelectionMenu
+          rowCount={copyTargetCount}
+          onCopy={copySelectedRows}
+        />
+
         {copyFeedback && (
           <Badge variant="success" size="xs" className="animate-in fade-in-0">
             <CheckIcon className="size-2.5" strokeWidth={2} />
@@ -658,7 +663,15 @@ export function EditableTable({
                           role="separator"
                           aria-orientation="vertical"
                           aria-label={`拖拽调整 ${c} 列宽`}
+                          title="拖拽调整列宽，双击自适应列宽"
                           onMouseDown={(e) => startResize(ci, e)}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            autoFitColumn(
+                              ci,
+                              rows.slice(0, 200).map((r) => r[ci] ?? null),
+                            );
+                          }}
                           onClick={(e) => e.stopPropagation()}
                           className="absolute inset-y-0 -right-1 z-10 w-2.5 cursor-col-resize after:absolute after:inset-y-1 after:left-1 after:w-0.5 after:rounded-full after:bg-transparent hover:after:bg-primary-accent/70"
                         />

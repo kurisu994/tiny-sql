@@ -284,4 +284,89 @@ describe("CompareView & DataDiffView", () => {
     await waitFor(() => expect(screen.queryByText("Alice")).not.toBeInTheDocument());
     expect(screen.queryByRole("button", { name: /预览并同步 1 行/ })).not.toBeInTheDocument();
   });
+
+  it("对比台快捷打开连接：仅列兼容方言的未打开连接，显式点击调用 connection_open 且不在 <select> 隐式调用", async () => {
+    const c1 = makeConn("c1", "dev-mysql", { driver: "mysql" });
+    const c3 = makeConn("c3", "stage-mysql", { driver: "mysql" });
+    const c4 = makeConn("c4", "other-pg", { driver: "postgresql" });
+    const openSpy = vi.fn().mockResolvedValue(undefined);
+
+    useConnectionStore.setState({ connections: [c1, c3, c4] });
+    useSessionStore.setState({
+      openId: c1.id,
+      activeConnection: c1,
+      openSessions: [{ id: c1.id, sessionId: "s1", connection: c1 }],
+      open: openSpy,
+    });
+
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "db_list_databases") return [{ name: "app", isCurrent: true }];
+      if (cmd === "connection_open") return "s3-opened";
+      if (cmd === "db_server_version") return "8.0.36";
+      return [];
+    });
+
+    render(<CompareView />);
+
+    // 切换 <select> 绝不隐式触发 connection_open
+    fireEvent.change(screen.getByLabelText("左侧（参考）连接"), {
+      target: { value: "c1" },
+    });
+    expect(invoke).not.toHaveBeenCalledWith("connection_open", expect.anything());
+
+    // 快捷栏仅显示同方言未打开连接 stage-mysql，不显示不同方言 other-pg
+    const quickBtn = screen.getByRole("button", {
+      name: "快捷打开连接 stage-mysql",
+    });
+    expect(quickBtn).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "快捷打开连接 other-pg" }),
+    ).toBeNull();
+
+    // 显式点击胶囊：调用 connection_open 并注册进 openSessions，留在对比台不跳走
+    fireEvent.click(quickBtn);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("connection_open", {
+        id: "c3",
+        passphrase: null,
+        rememberPassphrase: null,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        useSessionStore.getState().openSessions.some((s) => s.id === "c3"),
+      ).toBe(true),
+    );
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("对比台快捷打开连接遇 invalid_passphrase 时走 sessionStore.open 唤起口令弹窗", async () => {
+    const c1 = makeConn("c1", "dev-mysql", { driver: "mysql" });
+    const cKey = makeConn("c-key", "ssh-key-mysql", { driver: "mysql" });
+    const openSpy = vi.fn().mockResolvedValue(undefined);
+
+    useConnectionStore.setState({ connections: [c1, cKey] });
+    useSessionStore.setState({
+      openId: c1.id,
+      activeConnection: c1,
+      openSessions: [{ id: c1.id, sessionId: "s1", connection: c1 }],
+      open: openSpy,
+    });
+
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "connection_open") {
+        throw "error.ssh.invalid_passphrase";
+      }
+      return [];
+    });
+
+    render(<CompareView />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "快捷打开连接 ssh-key-mysql" }),
+    );
+
+    await waitFor(() =>
+      expect(openSpy).toHaveBeenCalledWith("c-key", undefined, cKey),
+    );
+  });
 });

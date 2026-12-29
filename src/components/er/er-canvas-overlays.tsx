@@ -3,7 +3,11 @@
 import type { RefObject } from "react";
 import {
   AlertCircleIcon,
+  ChevronDownIcon,
   DatabaseIcon,
+  DownloadIcon,
+  FileCode2Icon,
+  ImageIcon,
   Link2Icon,
   ListCollapseIcon,
   ListIcon,
@@ -22,9 +26,15 @@ import { ConnectionIdentityBadge } from "@/components/shared/connection-identity
 import type { OperationTarget } from "@/components/shared/operation-target";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import type { ErEdge } from "@/lib/schema-er";
+import type { ErVisualEdge } from "@/lib/er-virtual-relations";
 import { cn } from "@/lib/utils";
 
 export interface ErCanvasOverlaysProps {
@@ -32,6 +42,8 @@ export interface ErCanvasOverlaysProps {
   onFilterChange: (value: string) => void;
   hideIsolated: boolean;
   onHideIsolatedChange: (checked: boolean) => void;
+  showInferred: boolean;
+  onShowInferredChange: (checked: boolean) => void;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
   scopeTarget: OperationTarget | null;
@@ -41,8 +53,13 @@ export interface ErCanvasOverlaysProps {
   totalNodes: number;
   visibleNodeCount: number;
   visibleEdgeCount: number;
+  visibleInferredEdgeCount: number;
   unparsed: string[];
   collapsed: boolean;
+  exporting?: boolean;
+  exportMsg?: string | null;
+  onExportSvg: () => void;
+  onExportPng: () => void;
   onReload: () => void;
   onToggleCollapse: () => void;
   onZoomIn: () => void;
@@ -50,7 +67,7 @@ export interface ErCanvasOverlaysProps {
   onFitToView: () => void;
   onResetLayout: () => void;
   zoomLabelRef: RefObject<HTMLSpanElement | null>;
-  activeEdge: ErEdge | null;
+  activeEdge: ErVisualEdge | null;
   onFocusNode: (nodeId: string) => void;
   onClearActiveEdge: () => void;
   onClearFilter: () => void;
@@ -66,6 +83,8 @@ export function ErCanvasOverlays({
   onFilterChange,
   hideIsolated,
   onHideIsolatedChange,
+  showInferred,
+  onShowInferredChange,
   drawerOpen,
   onToggleDrawer,
   scopeTarget,
@@ -75,8 +94,13 @@ export function ErCanvasOverlays({
   totalNodes,
   visibleNodeCount,
   visibleEdgeCount,
+  visibleInferredEdgeCount,
   unparsed,
   collapsed,
+  exporting = false,
+  exportMsg = null,
+  onExportSvg,
+  onExportPng,
   onReload,
   onToggleCollapse,
   onZoomIn,
@@ -90,6 +114,7 @@ export function ErCanvasOverlays({
   onClearFilter,
 }: ErCanvasOverlaysProps) {
   const hasFilter = filter.trim().length > 0 || hideIsolated;
+  const physicalEdgeCount = Math.max(0, visibleEdgeCount - visibleInferredEdgeCount);
 
   return (
     <>
@@ -135,6 +160,19 @@ export function ErCanvasOverlays({
           <span>仅关系表</span>
         </label>
 
+        <label
+          className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none hover:text-foreground"
+          title="按列名 <table_id> 保守推断虚拟逻辑关联（虚线展示，不改动数据库外键）"
+        >
+          <Switch
+            size="sm"
+            checked={showInferred}
+            onCheckedChange={onShowInferredChange}
+            aria-label="显示命名推断关联"
+          />
+          <span>推断关联</span>
+        </label>
+
         <div className="h-4 w-px bg-border" aria-hidden="true" />
 
         <Button
@@ -149,6 +187,37 @@ export function ErCanvasOverlays({
           <ListIcon className="size-3.5" strokeWidth={1.75} />
           关系清单
         </Button>
+
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={loading || exporting || visibleNodeCount === 0}
+              aria-label="导出 ER 图"
+              className="h-7 gap-1 px-2 text-xs"
+            >
+              <DownloadIcon className="size-3.5" strokeWidth={1.75} />
+              {exporting ? "导出中…" : "导出"}
+              <ChevronDownIcon className="size-3 opacity-70" strokeWidth={1.75} />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-40">
+            <DropdownMenuItem onSelect={onExportSvg}>
+              <FileCode2Icon className="size-3.5" strokeWidth={1.75} />
+              导出 SVG
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={onExportPng}>
+              <ImageIcon className="size-3.5" strokeWidth={1.75} />
+              导出 PNG (2x)
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+
+        {exportMsg && (
+          <span className="text-[11px] text-muted-foreground">{exportMsg}</span>
+        )}
 
         {scopeTarget && selectedDb && (
           <>
@@ -218,7 +287,10 @@ export function ErCanvasOverlays({
             </span>
           ) : totalNodes > 0 ? (
             <span>
-              {visibleNodeCount} 张表 · {visibleEdgeCount} 条外键
+              {visibleNodeCount} 张表 · {physicalEdgeCount} 条外键
+              {visibleInferredEdgeCount > 0
+                ? ` · ${visibleInferredEdgeCount} 条推断`
+                : ""}
               {unparsed.length > 0 ? ` · ${unparsed.length} 个未解析` : ""}
             </span>
           ) : (
@@ -261,9 +333,15 @@ export function ErCanvasOverlays({
                   {activeEdge.to}.{activeEdge.toColumns.join(",")}
                 </button>
               </div>
-              <Badge variant="muted" size="xs" className="max-w-36 truncate font-mono">
-                {activeEdge.label}
-              </Badge>
+              {activeEdge.inferred ? (
+                <Badge variant="info" size="xs" className="shrink-0">
+                  命名推断
+                </Badge>
+              ) : (
+                <Badge variant="muted" size="xs" className="max-w-36 truncate font-mono">
+                  {activeEdge.label}
+                </Badge>
+              )}
               <button
                 type="button"
                 aria-label="关闭外键详情"

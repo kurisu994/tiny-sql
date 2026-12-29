@@ -122,12 +122,13 @@ function AdvancedNumberOption({
   onValueChange: (value: number) => void;
 }) {
   const checkboxId = useId();
+  const effectiveChecked = !planned && enabled;
   return (
     <div className="grid grid-cols-[1rem_minmax(0,1fr)_7.5rem] items-center gap-3 text-[13px]">
       <input
         id={checkboxId}
         type="checkbox"
-        checked={enabled}
+        checked={effectiveChecked}
         disabled={planned}
         onChange={(e) => onEnabledChange(e.target.checked)}
         className="size-4 accent-primary disabled:cursor-not-allowed disabled:opacity-50"
@@ -137,7 +138,7 @@ function AdvancedNumberOption({
           htmlFor={checkboxId}
           className={cn(
             "font-medium",
-            (!enabled || planned) && "text-muted-foreground",
+            !effectiveChecked && "text-muted-foreground",
             planned && "cursor-not-allowed",
           )}
         >
@@ -151,7 +152,7 @@ function AdvancedNumberOption({
         min={1}
         sizeVariant="sm"
         value={value}
-        disabled={planned || !enabled}
+        disabled={!effectiveChecked}
         onChange={(e) =>
           onValueChange(normalizePositiveInt(e.target.value, value))
         }
@@ -173,12 +174,13 @@ function AdvancedToggle({
   onChange: (checked: boolean) => void;
 }) {
   const checkboxId = useId();
+  const effectiveChecked = !planned && checked;
   return (
     <div className="grid grid-cols-[1rem_minmax(0,1fr)] items-center gap-3 text-[13px]">
       <input
         id={checkboxId}
         type="checkbox"
-        checked={checked}
+        checked={effectiveChecked}
         disabled={planned}
         onChange={(e) => onChange(e.target.checked)}
         className="size-4 accent-primary disabled:cursor-not-allowed disabled:opacity-50"
@@ -188,7 +190,7 @@ function AdvancedToggle({
           htmlFor={checkboxId}
           className={cn(
             "font-medium",
-            (!checked || planned) && "text-muted-foreground",
+            !effectiveChecked && "text-muted-foreground",
             planned && "cursor-not-allowed",
           )}
         >

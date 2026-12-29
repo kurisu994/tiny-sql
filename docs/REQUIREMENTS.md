@@ -1,15 +1,15 @@
 ---
 title: tiny-sql 需求文档
-version: 0.8.0
-status: released
-last_updated: 2026-12-25
+version: 0.10.0-rc1
+status: pre-release
+last_updated: 2026-12-29
 ---
 
 # tiny-sql 需求文档
 
 > 配套文档：[PLAN.md](./PLAN.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [ROADMAP.md](./ROADMAP.md)
 
-> **实现快照（2026-12-25）**：`v0.8.0` 已于 2026-08-29 正式发布（tag `v0.8.0`，提交 `12d3aae`，含 ER 画布重做与 `db_schema_overview`）；`main` 在其后已落地 `[Unreleased]` 体验优化与 **Phase 0～2** 全部功能（SSH 信任主机/Config 只读导入/Agent 认证、SQL 收藏夹 `snippets.enc`、连接单层分组与 `⌘K` 面板、PostgreSQL SSL 与完整 DDL/Dump、小表主键级单向 Data Diff `FR-261c`、Quick Chart `FR-264` 与 BYOK AI 副驾驶 `FR-265`），前后端共注册 **69** 个 Tauri command。**Phase 3（`ssh-multihop` crates.io 发包与中英双语 UI）明确排除**。v0.8 范围见 §3.8，Phase 1–2 见 §3.9，SQLite 见 §5.1。
+> **实现快照（2026-12-29）**：最新稳定版 **`v0.9.0`** 已于 2026-12-29 正式发布（tag `v0.9.0`，提交 `dff7b38`，含 Phase 0~2 全部能力及 Apple macOS HIG 全界面视觉与交互重构）；当前已切出 **`v0.10.0-rc1`**（提交 `24f91f4`）并正在同步落地本轮 `v0.10` 自用体验优化，前后端共注册 **77** 个 Tauri command 与 **10** 个活跃后端推送事件。**Phase 3（暂缓规划）**明确包含三项：① macOS Apple Developer 公证签名与 Windows WebView2 全量真机 QA；② `crates/ssh-multihop` 独立发布至 `crates.io`；③ 中英双语 i18n 字典切换。v0.8 范围见 §3.8，v0.9.0 见 §3.9，v0.10 见 §3.10，Phase 3 见 §3.11，SQLite 见 §5.1。
 
 ## 1. 项目愿景
 
@@ -83,7 +83,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-001 [P0] 连接配置 CRUD**
 
 - 用户能创建、编辑、删除、列出 MySQL 连接配置。
-- 单条配置含：name / host / port / user / password / database（可选默认） / ssh（可选多跳）/ ssl / advanced。其中 `advanced.autoConnect` 已接通启动自动连接（主密码未锁定且连接列表首轮加载完成后按序打开，遇 passphrase 弹窗或连接错误即中止，已有打开会话时跳过）；暂未接入驱动的 `readTimeout*` / `writeTimeout*` / `compressionEnabled` 在表单上置灰禁用并标注「规划中」，同时保留持久化字段兼容旧配置。
+- 单条配置含：name / host / port / user / password / database（可选默认） / ssh（可选多跳）/ ssl / advanced。其中 `advanced.autoConnect` 已接通启动自动连接（主密码未锁定且连接列表首轮加载完成后按序打开，遇 passphrase 弹窗或连接错误即中止，已有打开会话时跳过）；`advanced.readTimeoutEnabled` / `readTimeoutSeconds` 已于 v0.10 正式接入语句级只读超时；暂未接入驱动的 `writeTimeout*` / `compressionEnabled` 在表单上置灰禁用并标注「规划中」，同时保留持久化字段兼容旧配置。连接表单另支持粘贴连接 URI 一键解析填充（`mysql://` / `postgres://` / `postgresql://` / `sqlite://`），连接建立中支持主动「取消连接」并回收迟到握手。
 - 配置以 AES-GCM 加密落盘到 `~/Library/Application Support/tiny-sql/connections.enc`。
 - **验收标准**：
   - 新建一个 3 跳 + MySQL 配置，重启应用后配置仍在列表中。
@@ -111,7 +111,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-010 [P0] 配置 N 跳 SSH 隧道**
 
 - UI 上"SSH 跳板"区块是动态数组，用户可以"+"添加 hop、删除 hop，并用上移 / 下移按钮调整顺序。
-- 单条持久化 hop 含：host / port（默认 22） / username / auth_type（password / privateKey / agent） / password? / private_key_path?；passphrase 不属于 hop 配置。正式打开由 `connection_open` 参数传入并按 connection_id 缓存在本会话内存，测试连接则作为瞬时参数使用后丢弃。选择 `agent` 时通过本机 `SSH_AUTH_SOCK`（Windows 为 named pipe / Pageant）完成公钥签名握手；另可在 SSH 页从 `~/.ssh/config` 单次只读导入 Host 与递归 `ProxyJump`。
+- 单条持久化 hop 含：host / port（默认 22） / username / auth_type（password / privateKey / agent / keyboardInteractive） / password? / private_key_path?；passphrase 与交互式验证码均不属于持久化 hop 配置。正式打开由 `connection_open` 参数传入 passphrase 并按 connection_id 缓存在本会话内存，测试连接则作为瞬时参数使用后丢弃。选择 `agent` 时通过本机 `SSH_AUTH_SOCK`（Windows 为 named pipe / Pageant）完成公钥签名握手；选择 `keyboardInteractive` 时支持 JumpServer / Teleport / PAM + TOTP 等多轮交互挑战（`Zeroizing` 内存保护，绝不落盘）；另可在 SSH 页从 `~/.ssh/config` 单次只读导入 Host 与递归 `ProxyJump`。
 - v0.1 测试到 3 跳；理论上无硬上限（性能限制留待 v0.2 评估）。
 - **验收标准**：
   - 配置 1 跳能连。
@@ -203,7 +203,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 - **验收标准**：
   - `SELECT * FROM t_order LIMIT 100` → 显示 100 行。
   - `SELECT * FROM huge_table`（500w 行表，无 LIMIT）→ 显示 10w 行 + 截断提示。
-  - 语法错 → 显示稳定 i18n 文案「SQL 执行失败」；若 MySQL 返回 `line N`，后端只提取正整数行号并通过 `{ key, line }` 结构化载荷传递，原始 sqlx/MySQL 错误与 SQL 片段不进入 IPC。
+  - 语法或执行报错 → 保持返回稳定 i18n key（如 `error.driver.query_failed`）与可选服务端行号 `line` / 编辑序号 `editIndex`；本轮 v0.10 起对 SQL 引擎语法与约束错误额外透传经严格清洗与凭据脱敏的 `detail`（≤ 320 字符，剥离 sqlx 包装前缀、脱敏 URI 账密与 `password=`/`pwd=`、屏蔽 `pool timed out` 等非 SQL 传输层报错）。
 
 **FR-023 [P0] SQL 取消**
 
@@ -255,8 +255,8 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 **FR-030 [P0] 中文（zh-CN）**
 
 - v0.1 UI 全中文。
-- 后端错误对外返回稳定 i18n key，前端 v0.1 用静态 `ERROR_ZH` map 翻译。
-- 英文 UI 与 i18next / react-i18next runtime 属于 Phase 3，**当前明确排除**。
+- 后端错误对外返回稳定 i18n key，前端当前用静态 `ERROR_ZH` map 翻译。
+- 中英双语 i18n 字典切换与语言选择器属于 **Phase 3（暂缓规划）**，当前保持 zh-CN UI + `README_EN.md`。
 - **验收标准**：
   - 切换语言下拉框只能选"中文"（en 选项灰色 + tooltip "v0.2"）。**v0.1 实际未实现语言下拉框**（UI 固定全中文，无 locale 状态；此验收项推 v0.2）。
 
@@ -266,7 +266,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 - GitHub Actions 矩阵：macOS arm64 + x64、Windows x64、Linux x64。
 - tag `v0.1.0` 触发自动 build + 上传 `.dmg` / `.exe` / `.AppImage` 到 GitHub Releases。
-- v0.1 无 Apple Developer 代码签名 / notarization：README 顶部提供 macOS "右键打开 → 允许"文字说明；不要求额外录制 GIF。
+- macOS Apple Developer 公证签名与 Windows WebView2 全量真机 QA 归入 **Phase 3（暂缓规划）**；README 顶部提供 macOS "右键打开 → 允许" 与 `xattr -cr` 说明。
 - **验收标准**：
   - 全新 M 系列 Mac 下载 .dmg → 右键打开 → 应用启动 → 能连数据库。
   - Intel Mac 同上。
@@ -392,13 +392,15 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 - **FR-270** 连接只读开关（P0）：连接配置增加应用层 `readOnly`。打开后前端禁用写入口，后端所有写 command（含导入、恢复、拷贝目标、权限变更、ANALYZE、结构同步目标）返回 `error.connection.read_only`。不替代数据库账号权限。浏览、导出、备份导出、以只读连接为对比源仍可用。
 - **FR-271** 连接环境色 / 标签（P1）：`none | prod | staging | dev` 展示在列表、标题、tab 与破坏性确认框。不做自定义调色板，不按环境自动只读。
 - **FR-272** 同库复制为新表（P1）：当前连接上预览建表 SQL（MySQL `CREATE TABLE … LIKE`，PG 用结构重建并改名），手输新表名后执行；可选再灌数据（复用表拷贝内核）。不做整库克隆。
-- **FR-273** 单元格检查器与外键跳转（P1）：结果格查看完整值（NULL/空串可区分，JSON 尝试格式化）。单列 FK 可打开引用表并等值筛选。检查器不直接写回。跨连接 FK 不做。
+- **FR-273** 单元格检查器与外键跳转（P1）：结果格查看完整值（NULL/空串可区分，JSON 尝试格式化）。单列 FK 可打开引用表并等值筛选；跨连接 FK 不做。v0.8 首发为只读检查器，v0.10 已升级为编辑模式下支持多行文本与 JSON 原位编辑回写暂存区。
 - **FR-274** RENAME COLUMN 预览（P1）：修改表对话框可重命名列。PostgreSQL、SQLite 与 MySQL 8.0+ 生成 `RENAME COLUMN`；MySQL 5.7（以及还没读到版本时）生成等价的 `CHANGE COLUMN`，因为 5.7 不支持 `RENAME COLUMN`。仍不换主键。可整项降级。
 - **FR-275** EXPLAIN 读后提示（P1）：在已有计划树上标注全表扫描 / filesort / Seq Scan 等，不改写 SQL，不做采集。可整项降级。
 
 验收见 [PLAN](./PLAN.md) 与 [RELEASE_CHECKLIST v0.8](./RELEASE_CHECKLIST.md#v08-发布检查清单)。
 
-### 3.9 Phase 1–2 范围（v0.9 候选，main 已编码落地）
+### 3.9 v0.9.0 范围（已正式发布，2026-12-29）
+
+> **实现状态（2026-12-29 已发布）**：以下 Phase 0–2 能力与 Apple macOS HIG 全界面重构均已随 `v0.9.0`（tag `v0.9.0`，提交 `dff7b38`）正式发布。
 
 - **SSH 信任主机管理、Config 导入与 Agent（R2）**：设置页支持查看、搜索与移除自有 `known_hosts.json` 指纹（移除后重连重走 TOFU）；SSH 标签页支持从 `~/.ssh/config` 单次只读导入目标 Host 与递归 `ProxyJump`（严禁写回）；`SshAuth::Agent` 支持本机 SSH Agent 公钥签名握手。
 - **加密 SQL 收藏夹（R3.1）**：SQL 收藏片段加密落盘 `snippets.enc`（随主密码系统 v1↔v2 迁移与锁门），支持全局或绑定特定连接、`:param` 命名参数填参执行，以及在加密连接分享中可选随连接打包导入导出。
@@ -407,6 +409,34 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 - **小表主键级单向 Data Diff（FR-261c）**：限定同方言已打开连接、显式主键、非二进制/不可解码列且 ≤ 1 万行的表；归并「新增 / 修改 / 删除」差异，勾选后生成参数化 DML 预览并在单事务内执行（不支持双向冲突合并）。
 - **查询结果 Quick Chart（FR-264）**：仅 SQL 查询结果工具栏提供「图表 / 表格」切换开关，自动识别 1 个维度列与 N 个数值列渲染折线图 / 柱状图 / 饼图，并支持复制/下载 PNG；不做持久化 Dashboard。
 - **隐私优先 BYOK AI 副驾驶（FR-265）**：默认完全关闭；支持自填 OpenAI 兼容接口或本地 Ollama，API Key 加密存 `secrets.enc`；硬隔离数据边界，仅发送选中表 DDL 摘要与 SQL / 报错 / EXPLAIN 文本（零业务行数据访问），全模式发送前展示上下文预览，返回 SQL 仅填回不自动执行。
+- **Apple macOS HIG 全界面重构与安全交互加固**：统一浅色/暗色语义色彩与双密度外观（默认「紧凑」24px / 「标准」28px）、原生 Overlay 标题栏与可折叠/调宽侧栏、三模式 SSH 拓扑条（自动紧凑 / 始终展开 / 手动紧凑）、FIFO 确认弹窗队列（`z-[70]` 最高层级 + 危险确认默认聚焦取消）、持久操作目标身份徽章（`ConnectionIdentityBadge`）、未保存与提交中离开护栏全覆盖、SQL 历史密码字面量自动脱敏、权限新建账号预览遮蔽与全界面零 Emoji 线性图标。
+
+### 3.10 v0.10 范围（`v0.10.0-rc1` 已落地 + 本轮自用体验优化）
+
+> **实现状态（2026-12-29）**：前 7 项核心能力已随 `v0.10.0-rc1`（提交 `24f91f4`）合入；后 7 项自用体验优化正随本轮并行切片同步落地。
+
+- **网格多行复制（JSON / Markdown / 方言 INSERT）**：查询结果表与数据浏览编辑表支持单击 / 修饰键多选 / 全选，通过「复制为 ▾」菜单、右键菜单或快捷键一键复制为 JSON 对象数组（`⇧⌘J`）、GFM Markdown 表格（`⇧⌘M`）或按 MySQL / PostgreSQL / SQLite 方言转义的 `INSERT INTO` 语句（`⇧⌘I`），严格区分 `SQL NULL` 与空字符串。
+- **单元格检查器原位编辑写回**：编辑模式下右侧 `CellInspector` 支持多行文本与 JSON 原位编辑、实时 JSON 语法校验、一键格式化美化与「置为 NULL」，写回前端 dirty 暂存区并复用单事务提交与离开护栏；只读连接、非编辑态、主键列、已标记删除行与提交中自动锁定只读。
+- **Browse `IN` / `NOT IN` 与单行原生 `WHERE` 快捷过滤**：表浏览筛选条支持逗号/换行分隔的参数化 `IN` / `NOT IN`（上限 1000 值）与单行原生 `WHERE (...)` 过滤（后端词法状态机拒绝多语句、注释逃逸、占位符错位与非法子句）。
+- **标签双击重命名与工作台草稿加密持久化（`workbench_drafts.enc`）**：查询标签支持双击标题内联重命名；按连接加密落盘未关闭查询 Tab 草稿、文件路径与激活态（最多 50 Tab、单草稿 256 Ki 字符），绝不写 `localStorage`，锁定时立清内存明文并拒绝读写；离开守卫对自动持久化的自由查询草稿免弹误报警告，继续严格守护未保存外部 `.sql` 文件、编辑脏态/提交中与活跃事务。
+- **SSH `keyboard-interactive`（OTP / 2FA）与语句级 `readTimeout`**：新增多轮交互式 SSH 挑战认证（`ssh:keyboard-interactive-request` + `ssh_keyboard_interactive_response`，120s 超时、`Zeroizing` 零落盘）；正式解锁连接高级页「读取超时（秒）」，只读查询、表浏览与导出超时后触发驱动原生取消并回收脏连接（`error.driver.query_timeout`）。
+- **视图定义 DDL 与表级触发器查看**：对象树与表结构页支持拉取表级触发器（`db_list_triggers`）与服务端视图定义 DDL（`db_get_view_definition`：MySQL `SHOW CREATE VIEW`、PostgreSQL `pg_get_viewdef`、SQLite `sqlite_master.sql`）。
+- **设置页 AI `/v1/models` 探测与连通性测试**：新增 `ai_list_models` 与 `ai_test_connection`，15s 超时拉取可用模型并反馈连通延迟与模型匹配状态，主密码锁定态立即拒绝，延续零业务行数据硬隔离。
+- **SQL 引擎报错脱敏诊断 `detail` 与 SQLite `ANY`**：保持 `DriverError::Display` 与稳定 i18n `key` 不变，对 `QueryFailed` / `EditApplyFailed` 在 `QueryCommandError.detail` 与 `StatementOutcome::Error.detail` 透传清洗后的 SQL 引擎错误（≤ 320 字符，脱敏连接 URI 账密与 `password=`/`pwd=`，屏蔽传输层噪声）；SQLite 无声明类型列在 `list_columns` 回退显示 `"ANY"`（原 `"BLOB"`），不改变运行时 `ValueRef` 解码。
+- **SQL Dump 流式导入进度（`dump:import-progress`）与取消**：`db_import_dump` 支持可选 `queryId` 注册取消并实时推送 `{ queryId, executed, bytesRead, totalBytes }`，工作台底部状态栏展示进度并可一键取消。
+- **连接 URI 一键解析、连接中取消与自动选库**：常规连接页支持粘贴连接 URI 自动填充字段；连接建立中提供「取消连接」按钮（清理迟到握手防孤儿隧道）；连接成功后自动激活默认库 / SQLite `main` / PostgreSQL 默认 Schema。
+- **对象树/标签栏右键菜单、查询状态栏与历史增强**：对象树三类节点（库/Schema、表/视图、列）右键菜单、标签栏右键复制/批量关闭、24px 查询耗时与行数状态栏、历史面板按连接/失败筛选与一键存为收藏。
+- **提交前 DML 预览、分页直跳、客户端排序与列宽自适应**：表格编辑提交确认框内展示按方言转义的 DML 预览（≤ 50 条截断）；分页栏支持页码直跳；非编辑态双击可编辑单元格展示温和进入编辑提示；自由查询结果支持三态客户端列头排序与双击列分隔线自适应列宽。
+- **ER 命名推断虚拟关联、SVG/PNG 导出与对比台快捷打开**：ER 画布提供默认关闭的「推断关联」开关，纯视图层按命名规则以虚线渲染虚拟边并标「命名推断」徽章（绝不伪造物理 `ConstraintMeta`），并支持导出自包含 SVG 与 2x PNG；对比台为兼容方言未打开连接提供显式「快捷打开连接」按钮（绝不在 `<select>` 切换时隐式 `connection_open`）。
+- **`⌘K` 全局动作扩展与 `⌘/` 快捷键速查弹窗**：命令面板支持执行新建连接/查询、切换主题/密度/视图、打开设置与快捷键清单；全局 `⌘/`（`Ctrl+/`）弹出分类快捷键速查窗口并严格遵守模态层与锁屏守卫。
+
+### 3.11 Phase 3（暂缓规划）
+
+以下三项明确列为后续 **Phase 3（暂缓规划）**，不在当前 v0.10 发布门槛内：
+
+1. **macOS Apple Developer 公证签名与 Windows WebView2 全量真机 QA**
+2. **`crates/ssh-multihop` 独立发布至 `crates.io`**
+3. **中英双语 i18n 字典切换**
 
 验收见 [PLAN](./PLAN.md)。
 
@@ -444,7 +474,7 @@ tiny-sql 同时服务三类用户。三类用户的功能需求高度重叠，�
 
 **NFR-020 拓扑图断点定位**：用户能在拓扑图上一眼看出哪一跳失败（FR-013 + FR-014）。
 
-**NFR-021 错误消息可读**：所有用户可见的错误用中文 + 具体上下文。禁止显示原始 Rust 错误（如 `Custom { kind: ConnectionRefused, error: ... }`）。
+**NFR-021 错误消息可读**：所有用户可见错误以稳定 i18n key 映射为中文 + 具体上下文；禁止向前端泄露原始 Rust / sqlx 传输层错误（如 `Custom { kind: ConnectionRefused, ... }` 或 `pool timed out`）与凭据明文。对于 SQL 引擎自身的语法与约束报错（`QueryFailed` / `EditApplyFailed`），后端可经脱敏清洗（剥离包装前缀、凭据替换为 `[REDACTED]`、截断 ≤ 320 字符）附加 `detail` 字段辅助定位。
 
 **NFR-022 日志可导出**：`tauri-plugin-log` 仅在 debug 构建启用（Info 级别，`src-tauri/src/lib.rs` 的 `cfg!(debug_assertions)` 分支），当前**未提供**「打开日志目录」UI 入口。
 

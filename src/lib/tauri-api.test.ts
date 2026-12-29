@@ -41,6 +41,49 @@ describe("translateError", () => {
     ).toBe("SQL 执行失败");
   });
 
+  it("结构化 SQL 错误携带脱敏 detail 时正确拼接，空白或非字符串 detail 自动忽略", () => {
+    expect(
+      translateError({
+        key: "error.driver.query_failed",
+        line: 3,
+        detail: "Unknown column 'foo' in 'field list'",
+      }),
+    ).toBe("SQL 执行失败（第 3 行）：Unknown column 'foo' in 'field list'");
+    expect(
+      translateError({
+        key: "error.driver.edit_apply_failed",
+        editIndex: 1,
+        detail: "UNIQUE constraint failed: users.email",
+      }),
+    ).toBe(
+      "编辑提交失败，已整体回滚，未应用任何修改（第 2 条变更）：UNIQUE constraint failed: users.email",
+    );
+    expect(
+      translateError({
+        key: "error.driver.query_failed",
+        detail: "   ",
+      }),
+    ).toBe("SQL 执行失败");
+  });
+
+  it("dbApi.importDump 可选透传 queryId", async () => {
+    mockInvoke.mockResolvedValue({
+      executed: 1,
+      failedAt: null,
+      failedPreview: null,
+    });
+    await dbApi.importDump("c1", "app", null, "/tmp/demo.sql", "q-imp-1");
+    expect(mockInvoke).toHaveBeenCalledWith("db_import_dump", {
+      id: "c1",
+      input: {
+        database: "app",
+        schema: null,
+        path: "/tmp/demo.sql",
+        queryId: "q-imp-1",
+      },
+    });
+  });
+
   it("翻译 BYOK AI 相关错误 key", () => {
     expect(translateError("error.ai.disabled")).toBe(
       "AI 副驾驶默认关闭，请在设置中启用",

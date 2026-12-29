@@ -226,7 +226,7 @@ export const ERROR_ZH: Record<string, string> = {
   "error.ai.request_failed": "AI 服务请求失败，请检查地址、密钥或本地服务状态",
 };
 
-/** 把后端返回的错误（可能是 i18n key）翻译成中文 */
+/** 把后端返回的错误（可能是 i18n key 或含脱敏 detail 的结构化错误）翻译成中文 */
 export function translateError(e: unknown): string {
   const payload = parseCommandError(e);
   const key = payload?.key ?? (typeof e === "string" ? e : String(e));
@@ -234,13 +234,15 @@ export function translateError(e: unknown): string {
   const parts: string[] = [];
   if (payload?.line) parts.push(`第 ${payload.line} 行`);
   if (typeof payload?.editIndex === "number") parts.push(`第 ${payload.editIndex + 1} 条变更`);
-  return parts.length ? `${message}（${parts.join("，")}）` : message;
+  const base = parts.length ? `${message}（${parts.join("，")}）` : message;
+  return payload?.detail ? `${base}：${payload.detail}` : base;
 }
 
 interface CommandErrorPayload {
   key: string;
   line: number | null;
   editIndex: number | null;
+  detail: string | null;
 }
 
 function parseCommandError(value: unknown): CommandErrorPayload | null {
@@ -260,7 +262,12 @@ function parseCommandError(value: unknown): CommandErrorPayload | null {
     rawEditIndex >= 0
       ? rawEditIndex
       : null;
-  return { key, line, editIndex };
+  const rawDetail = Reflect.get(value, "detail");
+  const detail =
+    typeof rawDetail === "string" && rawDetail.trim().length > 0
+      ? rawDetail.trim()
+      : null;
+  return { key, line, editIndex, detail };
 }
 
 // === 应用更新 ===
@@ -645,10 +652,21 @@ export const dbApi = {
         path: input.path,
       },
     }),
-  importDump: (id: string, database: string, schema: string | null, path: string) =>
+  importDump: (
+    id: string,
+    database: string,
+    schema: string | null,
+    path: string,
+    queryId?: string,
+  ) =>
     invoke<ImportDumpResult>("db_import_dump", {
       id,
-      input: { database, schema, path },
+      input: {
+        database,
+        schema,
+        path,
+        ...(queryId !== undefined ? { queryId } : {}),
+      },
     }),
   probeBackupTools: (id: string, dumpPath?: string, clientPath?: string) =>
     invoke<BackupProbeResult>("backup_probe_tools", {
@@ -823,6 +841,17 @@ export interface ImportDumpResult {
   failedPreview: string | null;
 }
 
+/** SQL dump 流式导入进度事件名 */
+export const DUMP_IMPORT_PROGRESS_EVENT = "dump:import-progress";
+
+/** `dump:import-progress` 事件载荷 */
+export interface DumpImportProgressPayload {
+  queryId: string;
+  executed: number;
+  bytesRead: number;
+  totalBytes: number;
+}
+
 /** 官方备份工具探测（FR-260） */
 export interface BackupToolInfo {
   path: string;
@@ -920,7 +949,7 @@ export interface StatementResult {
 /** 单条语句的执行结局（FR-243；与后端 serde tag 一致） */
 export type StatementOutcome =
   | { status: "ok"; rowSet: RowSet }
-  | { status: "error"; key: string; line: number | null }
+  | { status: "error"; key: string; line: number | null; detail?: string | null }
   | { status: "skipped" };
 
 /** 多语句执行结果（FR-243） */

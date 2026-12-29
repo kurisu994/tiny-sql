@@ -9,6 +9,7 @@ import {
   SearchIcon,
   Table2Icon,
   XIcon,
+  ZapIcon,
 } from "lucide-react";
 
 import { createOperationTarget } from "@/components/shared/operation-target";
@@ -28,6 +29,7 @@ import {
 import type { SqlSnippet } from "@/lib/api/snippets";
 import {
   searchPaletteItems,
+  type PaletteActionItem,
   type PaletteItem,
 } from "@/lib/command-palette";
 import { extractSnippetParams } from "@/lib/snippet-params";
@@ -44,20 +46,31 @@ export interface CommandPaletteProps {
   onOpenChange: (open: boolean) => void;
   /** 可选受保护的连接切换回调（复用外壳 P0-06 未保存离开确认） */
   onOpenConnection?: (conn: StoredConnection) => void | Promise<void>;
+  /** 可选全局动作列表 */
+  actions?: PaletteActionItem[];
+  /** 执行选中全局动作的回调 */
+  onRunAction?: (actionId: string) => void | Promise<void>;
 }
 
-const KIND_ORDER: PaletteItem["kind"][] = ["connection", "table", "snippet"];
+const KIND_ORDER: PaletteItem["kind"][] = [
+  "connection",
+  "table",
+  "snippet",
+  "action",
+];
 
 const KIND_GROUP_TITLE: Record<PaletteItem["kind"], string> = {
   connection: "数据库连接",
   table: "当前库表",
   snippet: "SQL 收藏",
+  action: "全局动作",
 };
 
 const KIND_BADGE_LABEL: Record<PaletteItem["kind"], string> = {
   connection: "连接",
   table: "表",
   snippet: "收藏",
+  action: "动作",
 };
 
 /**
@@ -69,6 +82,8 @@ export function CommandPalette({
   open,
   onOpenChange,
   onOpenConnection,
+  actions = [],
+  onRunAction,
 }: CommandPaletteProps) {
   const listboxId = useId();
   const connections = useConnectionStore((s) => s.connections);
@@ -96,8 +111,9 @@ export function CommandPalette({
         tables,
         snippets,
         openConnectionId: openId,
+        actions,
       }),
-    [query, connections, tables, snippets, openId],
+    [query, connections, tables, snippets, openId, actions],
   );
 
   // 按类型分组同时保留全局 flatIndex，用于键盘上下键无缝遍历
@@ -171,6 +187,11 @@ export function CommandPalette({
       return;
     }
 
+    if (item.kind === "action") {
+      await onRunAction?.(item.id);
+      return;
+    }
+
     if (item.kind === "table") {
       setWorkspace("browse");
       await selectTable(item.table.name);
@@ -238,7 +259,7 @@ export function CommandPalette({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="搜索连接名、环境、Host、分组、表名或 SQL 收藏…"
+              placeholder="搜索连接名、环境、Host、分组、表名、SQL 收藏或全局动作…"
               aria-label="快速搜索"
               className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/75"
             />
@@ -282,7 +303,7 @@ export function CommandPalette({
                   strokeWidth={1.5}
                 />
                 <p className="text-xs text-muted-foreground">
-                  没有匹配的连接、表或 SQL 收藏
+                  没有匹配的连接、表、SQL 收藏或全局动作
                 </p>
               </div>
             ) : (
@@ -330,6 +351,9 @@ export function CommandPalette({
                               {item.kind === "snippet" && (
                                 <BookmarkIcon className="size-3.5" strokeWidth={1.75} />
                               )}
+                              {item.kind === "action" && (
+                                <ZapIcon className="size-3.5" strokeWidth={1.75} />
+                              )}
                             </span>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate font-medium">
@@ -348,6 +372,18 @@ export function CommandPalette({
                                 </span>
                               )}
                             </span>
+                            {item.kind === "action" && item.shortcut && (
+                              <kbd
+                                className={cn(
+                                  "shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums",
+                                  selected
+                                    ? "border-white/30 bg-white/15 text-primary-foreground"
+                                    : "border-border bg-muted/80 text-muted-foreground",
+                                )}
+                              >
+                                {item.shortcut}
+                              </kbd>
+                            )}
                             <Badge
                               variant={selected ? "outline" : "muted"}
                               size="xs"

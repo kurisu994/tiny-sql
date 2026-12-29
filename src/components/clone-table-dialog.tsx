@@ -172,12 +172,7 @@ export function CloneTableDialog({
         (s) => s.outcome.status === "error",
       );
       if (failed && failed.outcome.status === "error") {
-        setError(
-          translateError({
-            key: failed.outcome.key,
-            line: failed.outcome.line,
-          }),
-        );
+        setError(translateError(failed.outcome));
         return;
       }
       tableCreated = true;

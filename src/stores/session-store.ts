@@ -11,6 +11,11 @@ import {
   type MetadataCacheKey,
   type MetadataResource,
 } from "@/lib/metadata-cache";
+import {
+  computeTabCloseBatch,
+  pickInitialDatabase,
+  pickInitialSchema,
+} from "@/lib/session-ux-helpers";
 import { invalidatesMetadataCache } from "@/lib/sql-guard";
 import {
   connectionApi,
@@ -102,6 +107,8 @@ export interface QueryTab {
   lastErrorKey: string | null;
   /** 关联的 SQL 文件路径（FR-240）；保存后 initialSql 同步为已保存内容 */
   filePath: string | null;
+  /** 最近一次执行耗时（毫秒，未执行或已取消时为 null） */
+  lastExecutionMs?: number | null;
 }
 
 /** tab 绑定的事务 session 状态（FR-244）。 */
@@ -197,6 +204,7 @@ function createTab(title?: string, sql = "SELECT 1"): QueryTab {
     activeResultIndex: 0,
     lastErrorKey: null,
     filePath: null,
+    lastExecutionMs: null,
   };
 }
 
@@ -232,6 +240,7 @@ function restoreTabsFromDrafts(
       activeResultIndex: 0,
       lastErrorKey: null,
       filePath: draft.filePath ?? null,
+      lastExecutionMs: null,
     };
   });
   const activeTabId =
@@ -252,6 +261,7 @@ function resetTabExecution(tabs: QueryTab[]): QueryTab[] {
     currentQueryId: null,
     queryErrorMsg: null,
     transaction: null,
+    lastExecutionMs: null,
   }));
 }
 
@@ -277,6 +287,8 @@ function metadataKey(
 // 单会话 metadata 请求序号：即使选择发生 A→B→A，旧 A 也不能覆盖新 A。
 let metadataRequestEpoch = 0;
 let sessionRequestEpoch = 0;
+// 记录正在握手中的连接 ID，供 cancelConnect 精准关闭后台连接与隧道。
+let connectingTargetId: string | null = null;
 
 function beginSessionRequest(): number {
   sessionRequestEpoch += 1;
@@ -415,6 +427,27 @@ async function safeCloseSession(
   } catch {
     // session 可能已随连接消亡，忽略
   }
+}
+
+/** 批量清理即将关闭的标签页：取消运行中查询并释放事务 session。 */
+async function teardownClosedTabs(
+  openId: string | null,
+  tabs: readonly QueryTab[],
+): Promise<void> {
+  await Promise.all(
+    tabs.map(async (tab) => {
+      if (tab.currentQueryId) {
+        try {
+          await dbApi.cancelQuery(tab.currentQueryId);
+        } catch {
+          // 取消失败不阻塞标签关闭
+        }
+      }
+      if (tab.transaction && openId) {
+        await safeCloseSession(openId, tab.transaction.sessionId);
+      }
+    }),
+  );
 }
 
 /** 更新浏览 tab 状态并重新查询（FR-242）。 */
@@ -769,6 +802,8 @@ interface SessionState {
   reconnect: (connection?: StoredConnection) => Promise<void>;
   /** 以 session 级覆盖切到 pendingDbSwitch 目标库（不改保存的连接配置） */
   switchDatabase: () => Promise<void>;
+  /** 取消进行中的连接握手并异步销毁潜在迟到会话，防止孤儿 SSH 隧道泄漏 */
+  cancelConnect: () => Promise<void>;
   close: () => Promise<void>;
   submitPassphrase: (passphrase: string, remember?: boolean) => Promise<void>;
   cancelPassphrase: () => void;
@@ -792,6 +827,8 @@ interface SessionState {
   ) => Promise<void>;
   /** 新建查询 tab 并激活 */
   newTab: (sql?: string) => void;
+  /** 复制指定 tab（查询或表浏览）并在其右侧激活 */
+  duplicateTab: (tabId: string) => void;
   /** 重命名非浏览查询 tab */
   renameTab: (tabId: string, title: string) => void;
   /** 立即冲刷当前连接的查询草稿到后端加密存储 */
@@ -802,6 +839,10 @@ interface SessionState {
   restoreWorkbenchDraftsForOpenConnection: () => Promise<void>;
   /** 关闭 tab；正在执行的查询会先取消。dirty 确认由 UI 层完成 */
   closeTab: (id: string) => Promise<void>;
+  /** 关闭除保留标签外的其余全部标签；dirty 确认由 UI 层完成 */
+  closeOtherTabs: (keepTabId: string) => Promise<void>;
+  /** 关闭指定标签右侧的全部标签；dirty 确认由 UI 层完成 */
+  closeTabsToRight: (tabId: string) => Promise<void>;
   setActiveTab: (id: string) => void;
   setSqlText: (sql: string) => void;
   executeSql: (
@@ -916,6 +957,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       prevOpenId && prevOpenId !== id ? buildDraftSaveInput(get()) : null;
     cancelPendingDraftSave();
     const requestEpoch = beginSessionRequest();
+    connectingTargetId = id;
     invalidateMetadataRequests();
     set({
       activeConnection: connection ?? get().activeConnection,
@@ -944,22 +986,36 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       }
       // FR-220：切换焦点不关闭旧连接，对比台需要两侧同时在线
       openedSessionId = await connectionApi.open(id, passphrase, rememberPassphrase);
-      if (!isCurrentSessionRequest(requestEpoch)) return;
+      if (!isCurrentSessionRequest(requestEpoch)) {
+        if (openedSessionId) {
+          void connectionApi.close(id, openedSessionId).catch(() => {});
+        }
+        return;
+      }
       set({ openId: id, runtimeSessionId: openedSessionId });
       metadataCache.clearConnection(id);
       const isLocked = useSecurityStore.getState().status === "locked";
-      const [databases, savedDrafts] = await Promise.all([
+      const [rawDatabases, savedDrafts] = await Promise.all([
         dbApi.listDatabases(id),
         isLocked
           ? Promise.resolve(null)
           : workbenchDraftsApi.load(id).catch(() => null),
       ]);
-      if (!isCurrentSessionRequest(requestEpoch)) return;
+      if (!isCurrentSessionRequest(requestEpoch)) {
+        if (openedSessionId) {
+          void connectionApi.close(id, openedSessionId).catch(() => {});
+        }
+        return;
+      }
+      const databases = Array.isArray(rawDatabases) ? rawDatabases : [];
       const restoredTabs =
         useSecurityStore.getState().status === "locked"
           ? initialTabs()
           : restoreTabsFromDrafts(savedDrafts);
       const focused = connection ?? get().activeConnection;
+      if (connectingTargetId === id) {
+        connectingTargetId = null;
+      }
       set({
         openId: id,
         runtimeSessionId: openedSessionId,
@@ -996,7 +1052,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         await loadMysqlServerVersion(id);
         if (!isCurrentSessionRequest(requestEpoch)) return;
       }
+      const defaultDb = pickInitialDatabase(databases, focused);
+      if (defaultDb && isCurrentSessionRequest(requestEpoch)) {
+        await get().selectDb(defaultDb);
+      }
     } catch (e) {
+      if (connectingTargetId === id) {
+        connectingTargetId = null;
+      }
       if (!isCurrentSessionRequest(requestEpoch)) return;
       const key = typeof e === "string" ? e : String(e);
       // 私钥需要 passphrase → 弹窗收集后重试
@@ -1022,6 +1085,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     cancelPendingDraftSave();
     const expectedSessionId = get().runtimeSessionId;
     const requestEpoch = beginSessionRequest();
+    connectingTargetId = id;
     invalidateMetadataRequests();
     metadataCache.clearConnection(id);
     set({
@@ -1066,10 +1130,24 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         undefined,
         get().switchedDatabase ?? undefined,
       );
-      if (!isCurrentSessionRequest(requestEpoch)) return;
+      if (!isCurrentSessionRequest(requestEpoch)) {
+        if (openedSessionId) {
+          void connectionApi.close(id, openedSessionId).catch(() => {});
+        }
+        return;
+      }
       set({ runtimeSessionId: openedSessionId });
-      const databases = await dbApi.listDatabases(id);
-      if (!isCurrentSessionRequest(requestEpoch)) return;
+      const rawDatabases = await dbApi.listDatabases(id);
+      if (!isCurrentSessionRequest(requestEpoch)) {
+        if (openedSessionId) {
+          void connectionApi.close(id, openedSessionId).catch(() => {});
+        }
+        return;
+      }
+      const databases = Array.isArray(rawDatabases) ? rawDatabases : [];
+      if (connectingTargetId === id) {
+        connectingTargetId = null;
+      }
       set({
         openId: id,
         runtimeSessionId: openedSessionId,
@@ -1081,7 +1159,17 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         await loadMysqlServerVersion(id);
         if (!isCurrentSessionRequest(requestEpoch)) return;
       }
+      const defaultDb = pickInitialDatabase(databases, {
+        driver: current.driver,
+        database: get().switchedDatabase ?? current.database,
+      });
+      if (defaultDb && isCurrentSessionRequest(requestEpoch)) {
+        await get().selectDb(defaultDb);
+      }
     } catch (e) {
+      if (connectingTargetId === id) {
+        connectingTargetId = null;
+      }
       if (!isCurrentSessionRequest(requestEpoch)) return;
       const key = typeof e === "string" ? e : String(e);
       if (key === "error.ssh.invalid_passphrase") {
@@ -1114,9 +1202,60 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     await get().selectDb(target);
   },
 
+  cancelConnect: async () => {
+    if (get().status !== "connecting") return;
+    const targetId =
+      connectingTargetId ?? get().openId ?? get().activeConnection?.id ?? null;
+    connectingTargetId = null;
+    cancelPendingDraftSave();
+    invalidateSessionRequests();
+    invalidateMetadataRequests();
+    set((s) => ({
+      openId: null,
+      runtimeSessionId: null,
+      activeConnection: null,
+      openSessions: targetId
+        ? s.openSessions.filter((item) => item.id !== targetId)
+        : s.openSessions,
+      status: "idle",
+      errorMsg: null,
+      pendingDbSwitch: null,
+      switchedDatabase: null,
+      passphraseFor: null,
+      databases: [],
+      expandedDb: null,
+      selectedDb: null,
+      schemas: [],
+      expandedSchema: null,
+      selectedSchema: null,
+      tables: [],
+      expandedTable: null,
+      tableColumns: [],
+      columnsByTable: {},
+      indexesByTable: {},
+      constraintsByTable: {},
+      triggersByTable: {},
+      loadingColumns: false,
+      refreshingMetadata: false,
+      loadingData: false,
+      hopStatuses: {},
+      databaseRtt: idleRttMetric(),
+      lostHops: [],
+    }));
+    if (targetId) {
+      try {
+        await connectionApi.close(targetId);
+      } catch {
+        // 取消握手阶段后端可能尚未注册该会话，静默忽略
+      }
+      metadataCache.clearConnection(targetId);
+    }
+  },
+
   close: async () => {
     // 关闭前立即冲刷未落盘的查询草稿，然后再复位 openId / tabs
     await get().flushWorkbenchDrafts();
+    connectingTargetId = null;
     cancelPendingDraftSave();
     invalidateSessionRequests();
     invalidateMetadataRequests();
@@ -1198,13 +1337,35 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           if (!isCurrentMetadataRequest(requestEpoch) || get().selectedDb !== db)
             return;
           set({ schemas: cached, loadingData: false, errorMsg: null, pendingDbSwitch: null });
+          const defaultSchema = pickInitialSchema(cached);
+          if (
+            defaultSchema &&
+            isCurrentMetadataRequest(requestEpoch) &&
+            get().selectedDb === db &&
+            get().selectedSchema === null
+          ) {
+            await get().selectSchema(defaultSchema);
+          }
           return;
         }
-        const schemas = await dbApi.listSchemas(openId, db);
+        const rawSchemas = await dbApi.listSchemas(openId, db);
         if (!isCurrentMetadataRequest(requestEpoch) || get().selectedDb !== db)
           return;
-        metadataCache.set(key, schemas);
+        const isValidSchemas = Array.isArray(rawSchemas);
+        const schemas = isValidSchemas ? rawSchemas : [];
+        if (isValidSchemas) {
+          metadataCache.set(key, schemas);
+        }
         set({ schemas, loadingData: false, errorMsg: null, pendingDbSwitch: null });
+        const defaultSchema = pickInitialSchema(schemas);
+        if (
+          defaultSchema &&
+          isCurrentMetadataRequest(requestEpoch) &&
+          get().selectedDb === db &&
+          get().selectedSchema === null
+        ) {
+          await get().selectSchema(defaultSchema);
+        }
         return;
       }
       const key = metadataKey(openId, driver, db, null, "tables");
@@ -1215,10 +1376,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({ tables: cached, loadingData: false, errorMsg: null, pendingDbSwitch: null });
         return;
       }
-      const tables = await dbApi.listTables(openId, db, null);
+      const rawTables = await dbApi.listTables(openId, db, null);
       if (!isCurrentMetadataRequest(requestEpoch) || get().selectedDb !== db)
         return;
-      metadataCache.set(key, tables);
+      const isValidTables = Array.isArray(rawTables);
+      const tables = isValidTables ? rawTables : [];
+      if (isValidTables) {
+        metadataCache.set(key, tables);
+      }
       set({ tables, loadingData: false, errorMsg: null, pendingDbSwitch: null });
     } catch (e) {
       if (!isCurrentMetadataRequest(requestEpoch) || get().selectedDb !== db)
@@ -1278,14 +1443,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({ tables: cached, loadingData: false });
         return;
       }
-      const tables = await dbApi.listTables(openId, selectedDb, schema);
+      const rawTables = await dbApi.listTables(openId, selectedDb, schema);
       if (
         !isCurrentMetadataRequest(requestEpoch) ||
         get().selectedDb !== selectedDb ||
         get().selectedSchema !== schema
       )
         return;
-      metadataCache.set(key, tables);
+      const isValidTables = Array.isArray(rawTables);
+      const tables = isValidTables ? rawTables : [];
+      if (isValidTables) {
+        metadataCache.set(key, tables);
+      }
       set({ tables, loadingData: false });
     } catch (error) {
       if (
@@ -1796,6 +1965,46 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     scheduleWorkbenchDraftSave(get);
   },
 
+  duplicateTab: (tabId) => {
+    const tabs = get().tabs;
+    const index = tabs.findIndex((t) => t.id === tabId);
+    if (index === -1) return;
+    const source = tabs[index];
+    const copyTitle = `${source.title} 副本`;
+
+    if (source.browse) {
+      const copy = createTab(copyTitle, "");
+      copy.selectedTable = source.selectedTable;
+      copy.browse = {
+        ...source.browse,
+        filters: source.browse.filters.map((item) => ({ ...item })),
+        order: source.browse.order ? { ...source.browse.order } : null,
+        total: null,
+        hasNextPage: false,
+        editMode: false,
+        pendingEdits: [],
+        submitting: false,
+      };
+      set((s) => {
+        const next = [...s.tabs];
+        next.splice(index + 1, 0, copy);
+        return { tabs: next, activeTabId: copy.id };
+      });
+      void browseTabData(get, set, copy.id);
+      void resolveBrowseEditable(get, set, copy.id);
+      return;
+    }
+
+    const copy = createTab(copyTitle, source.sqlText);
+    copy.filePath = null;
+    set((s) => {
+      const next = [...s.tabs];
+      next.splice(index + 1, 0, copy);
+      return { tabs: next, activeTabId: copy.id };
+    });
+    scheduleWorkbenchDraftSave(get);
+  },
+
   renameTab: (tabId, title) => {
     const trimmed = title.trim();
     if (!trimmed) return;
@@ -1916,6 +2125,53 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
+  closeOtherTabs: async (keepTabId) => {
+    const { tabs, openId } = get();
+    const toClose = computeTabCloseBatch(tabs, "others", keepTabId);
+    if (toClose.length === 0) return;
+    await teardownClosedTabs(openId, toClose);
+    const closedIds = new Set(toClose.map((t) => t.id));
+    set((s) => {
+      const remaining = s.tabs.filter((t) => !closedIds.has(t.id));
+      if (remaining.length === 0) {
+        const fresh = createTab();
+        return { tabs: [fresh], activeTabId: fresh.id };
+      }
+      const nextActive = remaining.some((t) => t.id === keepTabId)
+        ? keepTabId
+        : remaining[remaining.length - 1].id;
+      return { tabs: remaining, activeTabId: nextActive };
+    });
+    if (toClose.some((t) => t.browse === null)) {
+      scheduleWorkbenchDraftSave(get);
+    }
+  },
+
+  closeTabsToRight: async (tabId) => {
+    const { tabs, openId } = get();
+    const toClose = computeTabCloseBatch(tabs, "right", tabId);
+    if (toClose.length === 0) return;
+    await teardownClosedTabs(openId, toClose);
+    const closedIds = new Set(toClose.map((t) => t.id));
+    set((s) => {
+      const remaining = s.tabs.filter((t) => !closedIds.has(t.id));
+      if (remaining.length === 0) {
+        const fresh = createTab();
+        return { tabs: [fresh], activeTabId: fresh.id };
+      }
+      const nextActive =
+        s.activeTabId && remaining.some((t) => t.id === s.activeTabId)
+          ? s.activeTabId
+          : remaining.some((t) => t.id === tabId)
+            ? tabId
+            : remaining[remaining.length - 1].id;
+      return { tabs: remaining, activeTabId: nextActive };
+    });
+    if (toClose.some((t) => t.browse === null)) {
+      scheduleWorkbenchDraftSave(get);
+    }
+  },
+
   setActiveTab: (id) => {
     if (get().tabs.some((t) => t.id === id)) {
       set({ activeTabId: id });
@@ -1957,6 +2213,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         loadingData: false,
         currentQueryId: null,
         queryErrorMsg: "SQL 已取消",
+        lastExecutionMs: null,
       }),
     }));
   },
@@ -2475,6 +2732,7 @@ async function runTabQuery(
   const openId = get().openId;
   if (!openId) return;
   const queryId = createQueryId();
+  const startedAt = performance.now();
   const schema =
     get().activeConnection?.driver === "postgresql"
       ? get().selectedSchema
@@ -2495,6 +2753,7 @@ async function runTabQuery(
       rowSet: null,
       multiResults: null,
       lastErrorKey: null,
+      lastExecutionMs: null,
     }),
   }));
   try {
@@ -2544,6 +2803,7 @@ async function runTabQuery(
         const firstOk = multi.statements.findIndex(
           (stmt) => stmt.outcome.status === "ok",
         );
+        const elapsedMs = Math.max(0, performance.now() - startedAt);
         set((s) => ({
           tabs: patchTab(s.tabs, tabId, {
             multiResults: multi.statements,
@@ -2552,6 +2812,7 @@ async function runTabQuery(
             queryRunning: false,
             currentQueryId: null,
             rowSet: null,
+            lastExecutionMs: elapsedMs,
             // 脚本中有语句失败时顶部提示（单条明细在结果区展示）
             queryErrorMsg: multi.statements.some(
               (stmt) => stmt.outcome.status === "error",
@@ -2575,6 +2836,7 @@ async function runTabQuery(
         loadingColumns: false,
       }));
     }
+    const elapsedMs = Math.max(0, performance.now() - startedAt);
     set((s) => ({
       tabs: patchTab(s.tabs, tabId, {
         rowSet,
@@ -2582,6 +2844,7 @@ async function runTabQuery(
         loadingData: false,
         queryRunning: false,
         currentQueryId: null,
+        lastExecutionMs: elapsedMs,
         // 用户手写 COMMIT/ROLLBACK 后同步后端跟踪的事务状态
         transaction:
           inTransaction !== null && tab.transaction
@@ -2593,6 +2856,7 @@ async function runTabQuery(
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab || tab.currentQueryId !== queryId) return;
     const sessionBroken = isSessionBrokenError(e);
+    const elapsedMs = Math.max(0, performance.now() - startedAt);
     set((s) => ({
       tabs: patchTab(s.tabs, tabId, {
         queryErrorMsg: translateError(e),
@@ -2602,6 +2866,7 @@ async function runTabQuery(
         rowSet: null,
         multiResults: null,
         lastErrorKey: commandErrorKey(e),
+        lastExecutionMs: elapsedMs,
         // session 失效（断链等）：清除事务状态，未提交已由服务端回滚
         transaction: sessionBroken ? null : tab.transaction,
       }),

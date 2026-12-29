@@ -97,10 +97,10 @@ function makeBrowseTab(
   };
 }
 
-function makeDirtySqlTab(id: string): QueryTab {
+function makeDirtySqlTab(id: string, filePath: string | null = "/tmp/query.sql"): QueryTab {
   return {
     id,
-    title: "查询 1",
+    title: filePath ? "query.sql" : "查询 1",
     sqlText: "UPDATE users SET name = 'x'",
     initialSql: "SELECT 1",
     rowSet: null,
@@ -114,7 +114,7 @@ function makeDirtySqlTab(id: string): QueryTab {
     multiResults: null,
     activeResultIndex: 0,
     lastErrorKey: null,
-    filePath: null,
+    filePath,
   };
 }
 

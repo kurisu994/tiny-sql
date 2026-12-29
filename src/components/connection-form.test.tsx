@@ -150,9 +150,10 @@ describe("ConnectionForm", () => {
     expect(readInput).toHaveValue(45);
 
     expect(writeCheckbox).toBeDisabled();
-    expect(writeCheckbox).toBeChecked();
+    expect(writeCheckbox).not.toBeChecked();
     expect(writeInput).toBeDisabled();
     expect(compressionCheckbox).toBeDisabled();
+    expect(compressionCheckbox).not.toBeChecked();
     expect(screen.getAllByText("规划中")).toHaveLength(2);
 
     // 可编辑项保持可用且可切换
@@ -539,5 +540,97 @@ describe("ConnectionForm", () => {
         },
       ),
     );
+  });
+
+  it("支持从连接串一键解析填充 MySQL / PostgreSQL(含 SSL) / SQLite，并对非法串给出内联报错", () => {
+    render(<ConnectionForm editing={null} onDone={() => {}} />);
+
+    // 新建模式自动聚焦连接名称输入框
+    expect(screen.getByLabelText("连接名称")).toHaveFocus();
+
+    const uriInput = screen.getByLabelText("从连接串填充");
+
+    // 1. 粘贴 PostgreSQL 连接串（含 IPv6、编码密码与 sslmode）立即解析填充
+    fireEvent.paste(uriInput, {
+      clipboardData: {
+        getData: () =>
+          "postgresql://ops:p%40ss@[::1]:5433/analytics?sslmode=verify-full",
+      },
+    });
+    expect(screen.getByLabelText("数据库类型")).toHaveValue("postgresql");
+    expect(screen.getByLabelText("主机")).toHaveValue("::1");
+    expect(screen.getByLabelText("端口")).toHaveValue(5433);
+    expect(screen.getByLabelText("用户")).toHaveValue("ops");
+    expect(screen.getByLabelText("密码")).toHaveValue("p@ss");
+    expect(screen.getByLabelText("默认数据库（可空）")).toHaveValue("analytics");
+    expect(screen.getByRole("status")).toHaveTextContent("verify_identity");
+
+    // 验证 SSL 标签页已同步更新为 verify_identity
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "SSL" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(screen.getByLabelText("SSL 模式")).toHaveValue("verify_identity");
+
+    // 2. 切回常规页点击「解析填充」按钮解析 SQLite 连接串
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "常规" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    const uriInputAgain = screen.getByLabelText("从连接串填充");
+    fireEvent.change(uriInputAgain, {
+      target: { value: "sqlite:///tmp/demo.sqlite3" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解析填充" }));
+    expect(screen.getByLabelText("数据库类型")).toHaveValue("sqlite");
+    expect(screen.getByLabelText("数据库文件")).toHaveValue("/tmp/demo.sqlite3");
+
+    // 3. 非法连接串返回结构化错误提示，不抛异常
+    fireEvent.change(uriInputAgain, {
+      target: { value: "redis://127.0.0.1:6379" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "解析填充" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("不支持的连接协议");
+  });
+
+  it("编辑历史连接时即使原配置 writeTimeoutEnabled 为 true，规划中项仍强制渲染为未勾选", () => {
+    const legacyConn: StoredConnection = {
+      id: "legacy-1",
+      name: "legacy",
+      driver: "mysql",
+      host: "127.0.0.1",
+      port: 3306,
+      user: "root",
+      password: "",
+      database: "",
+      ssh: { enabled: false, hops: [] },
+      ssl: {
+        mode: "disabled",
+        caPath: "",
+        clientCertPath: "",
+        clientKeyPath: "",
+      },
+      advanced: {
+        keepAliveEnabled: true,
+        keepAliveIntervalSeconds: 60,
+        keepAliveFailureThreshold: 3,
+        connectTimeoutEnabled: true,
+        connectTimeoutSeconds: 30,
+        readTimeoutEnabled: false,
+        readTimeoutSeconds: 30,
+        writeTimeoutEnabled: true,
+        writeTimeoutSeconds: 30,
+        compressionEnabled: true,
+        autoConnect: false,
+      },
+    };
+    render(<ConnectionForm editing={legacyConn} onDone={() => {}} />);
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "高级" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(screen.getByRole("checkbox", { name: "写入超时（秒）" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "使用压缩" })).not.toBeChecked();
   });
 });

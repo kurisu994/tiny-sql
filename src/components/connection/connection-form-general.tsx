@@ -1,12 +1,25 @@
 "use client";
 
 import { useId, useState } from "react";
-import { EyeIcon, EyeOffIcon, FolderOpenIcon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  EyeIcon,
+  EyeOffIcon,
+  FolderOpenIcon,
+  Link2Icon,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/select";
 import {
+  looksLikeConnectionUri,
+  parseConnectionUri,
+  type ParsedConnectionUri,
+} from "@/lib/connection-uri";
+import {
+  driverLabel,
   isFileBasedDriver,
   type ConnectionEnv,
   type DriverKind,
@@ -32,6 +45,10 @@ export interface ConnectionFormGeneralProps {
     key: K,
     value: ConnectionGeneralFields[K],
   ) => void;
+  /** 从连接串一键解析填充回调（可选） */
+  onApplyParsedUri?: (parsed: ParsedConnectionUri) => void;
+  /** 新建模式下自动聚焦连接名称输入框 */
+  isNew?: boolean;
   onPickDatabaseFile: () => void;
   group: string;
   onGroupChange: (group: string) => void;
@@ -52,6 +69,8 @@ export function ConnectionFormGeneral({
   onDriverChange,
   form,
   onFieldChange,
+  onApplyParsedUri,
+  isNew = false,
   onPickDatabaseFile,
   group,
   onGroupChange,
@@ -63,10 +82,110 @@ export function ConnectionFormGeneral({
 }: ConnectionFormGeneralProps) {
   const groupDatalistId = useId();
   const dbFileId = useId();
+  const uriInputId = useId();
+  const [uriText, setUriText] = useState("");
+  const [uriFeedback, setUriFeedback] = useState<{
+    kind: "ok" | "err";
+    text: string;
+  } | null>(null);
   const fileBased = isFileBasedDriver(driver);
+
+  function applyUri(raw: string) {
+    const result = parseConnectionUri(raw);
+    if (!result.ok) {
+      setUriFeedback({ kind: "err", text: result.error });
+      return;
+    }
+    if (onApplyParsedUri) {
+      onApplyParsedUri(result.value);
+    } else {
+      onDriverChange(result.value.driver);
+      onFieldChange("host", result.value.host);
+      onFieldChange("port", result.value.port);
+      onFieldChange("user", result.value.user);
+      onFieldChange("password", result.value.password);
+      onFieldChange("database", result.value.database);
+    }
+    const sslSuffix = result.value.sslMode
+      ? `（SSL: ${result.value.sslMode}）`
+      : "";
+    setUriFeedback({
+      kind: "ok",
+      text: `已从连接串填充 ${driverLabel(result.value.driver)} 参数${sslSuffix}`,
+    });
+  }
 
   return (
     <div className="space-y-4">
+      {/* 从连接串一键解析填充 */}
+      <div className="space-y-2 rounded-xl border border-border bg-card p-3.5 shadow-2xs">
+        <label
+          htmlFor={uriInputId}
+          className="flex items-center gap-1.5 text-[11px] font-semibold tracking-wide text-muted-foreground"
+        >
+          <Link2Icon className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          <span>从连接串填充</span>
+        </label>
+        <div className="flex gap-2">
+          <Input
+            id={uriInputId}
+            value={uriText}
+            onChange={(event) => {
+              setUriText(event.target.value);
+              if (uriFeedback) setUriFeedback(null);
+            }}
+            onPaste={(event) => {
+              const pasted = event.clipboardData.getData("text");
+              if (pasted && looksLikeConnectionUri(pasted)) {
+                event.preventDefault();
+                const trimmed = pasted.trim();
+                setUriText(trimmed);
+                applyUri(trimmed);
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                applyUri(uriText);
+              }
+            }}
+            placeholder="粘贴 mysql://、postgresql://、sqlite:// 或 jdbc: 连接串自动填充"
+            autoCapitalize="none"
+            autoCorrect="off"
+            autoComplete="off"
+            spellCheck={false}
+            className="flex-1 font-mono text-xs"
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => applyUri(uriText)}
+            disabled={!uriText.trim()}
+          >
+            解析填充
+          </Button>
+        </div>
+        {uriFeedback && (
+          <p
+            role={uriFeedback.kind === "err" ? "alert" : "status"}
+            className={cn(
+              "flex items-center gap-1.5 text-[11px]",
+              uriFeedback.kind === "ok"
+                ? "text-success-foreground"
+                : "text-danger-foreground",
+            )}
+          >
+            {uriFeedback.kind === "ok" ? (
+              <CheckCircle2Icon className="size-3.5 shrink-0" strokeWidth={1.75} />
+            ) : (
+              <AlertCircleIcon className="size-3.5 shrink-0" strokeWidth={1.75} />
+            )}
+            <span>{uriFeedback.text}</span>
+          </p>
+        )}
+      </div>
+
       {/* 基本连接卡片 */}
       <div className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-2xs">
         <div className="text-[11px] font-semibold tracking-wide text-muted-foreground">
@@ -94,6 +213,7 @@ export function ConnectionFormGeneral({
             placeholder="如：核心账务主库"
             value={form.name}
             onChange={(v) => onFieldChange("name", v)}
+            autoFocus={isNew}
           />
         </div>
 
@@ -242,6 +362,7 @@ function GeneralField({
   placeholder,
   disabled = false,
   mono = false,
+  autoFocus = false,
 }: {
   label: string;
   value: string;
@@ -250,6 +371,7 @@ function GeneralField({
   placeholder?: string;
   disabled?: boolean;
   mono?: boolean;
+  autoFocus?: boolean;
 }) {
   const isPassword = type === "password";
   const [show, setShow] = useState(false);
@@ -264,6 +386,7 @@ function GeneralField({
           value={value}
           placeholder={placeholder}
           disabled={disabled}
+          autoFocus={autoFocus}
           onChange={(e) => onChange(e.target.value)}
           autoCapitalize="none"
           autoCorrect="off"

@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import type { SqlSnippet } from "@/lib/api/snippets";
 import {
+  buildGlobalPaletteActions,
   pickSqlTabForSnippet,
   searchPaletteItems,
+  type PaletteActionItem,
 } from "@/lib/command-palette";
 import type { StoredConnection, TableMeta } from "@/lib/tauri-api";
 
@@ -186,5 +188,92 @@ describe("command-palette", () => {
         "sql-1",
       ),
     ).toEqual({ kind: "use", tabId: "sql-1" });
+  });
+
+  it("支持全局动作：无查询时置于末尾，有查询时按关键词与多词匹配", () => {
+    const actions: PaletteActionItem[] = [
+      {
+        kind: "action",
+        id: "action:toggle-theme",
+        title: "切换浅色 / 深色外观",
+        subtitle: "当前：浅色",
+        keywords: ["theme", "dark", "light", "主题", "暗色"],
+      },
+      {
+        kind: "action",
+        id: "action:shortcut-help",
+        title: "查看键盘快捷键列表",
+        subtitle: "打开快捷键速查窗口",
+        keywords: ["shortcut", "keymap", "快捷键"],
+        shortcut: "⌘/",
+      },
+    ];
+
+    const idle = searchPaletteItems({
+      query: "",
+      connections,
+      tables,
+      snippets,
+      openConnectionId: null,
+      actions,
+    });
+    expect(idle.map((i) => i.id)).toEqual([
+      "conn:c1",
+      "conn:c2",
+      "snippet:s-global",
+      "action:toggle-theme",
+      "action:shortcut-help",
+    ]);
+
+    const byKeyword = searchPaletteItems({
+      query: "dark",
+      connections,
+      tables,
+      snippets,
+      openConnectionId: "c1",
+      actions,
+    });
+    expect(byKeyword.map((i) => i.id)).toEqual(["action:toggle-theme"]);
+
+    const byMultiToken = searchPaletteItems({
+      query: "快捷键 速查",
+      connections,
+      tables,
+      snippets,
+      openConnectionId: "c1",
+      actions,
+    });
+    expect(byMultiToken.map((i) => i.id)).toEqual(["action:shortcut-help"]);
+  });
+
+  it("buildGlobalPaletteActions 按连接态控制新建标签页与工作区视图动作", () => {
+    const shortcuts = { newTab: "⌘T", openSettings: "⌘,", shortcutHelp: "⌘/" };
+    const disconnected = buildGlobalPaletteActions({
+      isConnected: false,
+      theme: "light",
+      isDarkNow: false,
+      density: "compact",
+      shortcuts,
+    });
+    expect(disconnected.map((a) => a.id)).toEqual([
+      "action:new-connection",
+      "action:toggle-theme",
+      "action:toggle-density",
+      "action:open-settings",
+      "action:shortcut-help",
+    ]);
+
+    const connected = buildGlobalPaletteActions({
+      isConnected: true,
+      theme: "dark",
+      isDarkNow: true,
+      density: "standard",
+      shortcuts,
+    });
+    expect(connected.map((a) => a.id)).toContain("action:new-tab");
+    expect(connected.map((a) => a.id)).toContain("action:workspace-er");
+    expect(connected.find((a) => a.id === "action:toggle-theme")?.title).toBe(
+      "切换为浅色外观",
+    );
   });
 });

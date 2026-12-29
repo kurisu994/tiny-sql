@@ -12,7 +12,10 @@ import {
 } from "@/components/shared/shortcut-manager";
 import { TopologyGraph } from "@/components/topology-graph";
 import { WorkbenchDialogsHost } from "@/components/workbench/dialogs-host";
-import { ObjectExplorer } from "@/components/workbench/object-explorer";
+import {
+  ObjectExplorer,
+  type TableActionTarget,
+} from "@/components/workbench/object-explorer";
 import { QueryPane } from "@/components/workbench/query-pane";
 import { TabStrip } from "@/components/workbench/tab-strip";
 import {
@@ -24,6 +27,7 @@ import { buildAiTableSchemas, summarizeExplainNodes } from "@/lib/ai-context";
 import type { AiAssistMode } from "@/lib/api/ai";
 import type { SqlSnippet } from "@/lib/api/snippets";
 import { isReadOnly } from "@/lib/connection-meta";
+import { buildSelectPreviewSql } from "@/lib/session-ux-helpers";
 import type { StoredConnection } from "@/lib/tauri-api";
 import { selectActiveTab, useSessionStore } from "@/stores/session-store";
 import { useSettingsStore } from "@/stores/settings-store";
@@ -66,7 +70,10 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
     toggleTableColumns,
     refreshMetadata,
     selectTable,
+    openFilteredBrowse,
+    cancelConnect,
     newTab,
+    duplicateTab,
     setActiveTab,
     setSqlText,
     cancelQuery,
@@ -94,6 +101,12 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
   } | null>(null);
   const [createTableOpen, setCreateTableOpen] = useState(false);
   const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneTargetOverride, setCloneTargetOverride] =
+    useState<TableActionTarget | null>(null);
+  const [alterTableTarget, setAlterTableTarget] =
+    useState<TableActionTarget | null>(null);
+  const [indexDesignerTarget, setIndexDesignerTarget] =
+    useState<TableActionTarget | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
   const [aiMode, setAiMode] = useState<AiAssistMode>("generate");
@@ -225,6 +238,11 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
     table: activeTab?.browse?.table ?? activeTab?.selectedTable ?? null,
   };
 
+  function copyObjectName(name: string, label: string) {
+    void navigator.clipboard?.writeText(name).catch(() => {});
+    actions.setStatusNotice({ text: `已复制${label}：${name}`, tone: "info" });
+  }
+
   return (
     <div className="flex h-full flex-col bg-background">
       <WorkspaceToolbar
@@ -244,6 +262,7 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
         pendingDbSwitch={pendingDbSwitch}
         onReconnect={() => void actions.handleReconnect()}
         onDisconnect={() => void actions.handleDisconnect()}
+        onCancelConnect={() => void cancelConnect()}
         onSwitchDatabase={() => void actions.handleSwitchDatabase()}
       />
 
@@ -293,7 +312,24 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               onToggleTableColumns={toggleTableColumns}
               onSelectTable={(table, target) => selectTable(table, target)}
               onOpenCreateTable={() => setCreateTableOpen(true)}
-              onOpenCloneTable={() => setCloneOpen(true)}
+              onOpenCloneTable={(target) => {
+                setCloneTargetOverride(target ?? null);
+                setCloneOpen(true);
+              }}
+              onNewQuery={() => newTab()}
+              onGenerateSelect={(target) =>
+                newTab(buildSelectPreviewSql(connection.driver, target))
+              }
+              onAlterTable={(target) => setAlterTableTarget(target)}
+              onDesignIndexes={(target) => setIndexDesignerTarget(target)}
+              onFilterByColumn={(target) =>
+                void openFilteredBrowse(
+                  target.table,
+                  [{ column: target.column, op: "isNotNull", value: "" }],
+                  { database: target.database, schema: target.schema },
+                )
+              }
+              onCopyObjectName={copyObjectName}
               onImportDump={() => void actions.importDump()}
               onOpenBackup={() => setBackupOpen(true)}
               onRefreshMetadata={() => void refreshMetadata()}
@@ -309,7 +345,14 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               activeTab={activeTab}
               onSelectTab={setActiveTab}
               onNewTab={() => newTab()}
+              onDuplicateTab={duplicateTab}
               onCloseTab={(tab) => void actions.closeTabWithConfirm(tab)}
+              onCloseOtherTabs={(tab) =>
+                void actions.closeTabsBatchWithConfirm("others", tab)
+              }
+              onCloseTabsToRight={(tab) =>
+                void actions.closeTabsBatchWithConfirm("right", tab)
+              }
               onOpenFileDialog={() => void actions.openFileDialog()}
               onOpenRecentFile={(path) => void actions.openRecentFile(path)}
               onSaveTab={(tab, saveAs) => void actions.saveSqlTab(tab, saveAs)}
@@ -342,6 +385,8 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
               explainSummary={explainSummary}
               formatting={actions.formatting}
               exporting={actions.exporting}
+              dumpImportProgress={actions.dumpImportProgress}
+              onCancelImportDump={() => void actions.cancelImportDump()}
               statusNotice={actions.statusNotice}
               onDismissNotice={() => actions.setStatusNotice(null)}
               onSqlChange={setSqlText}
@@ -377,13 +422,20 @@ export function SchemaBrowser({ connection }: { connection: StoredConnection }) 
         connection={connection}
         selectedDb={selectedDb}
         selectedSchema={selectedSchema}
-        cloneTarget={activeTableScope}
+        cloneTarget={cloneTargetOverride ?? activeTableScope}
         createTableOpen={createTableOpen}
         onCreateTableOpenChange={setCreateTableOpen}
         cloneOpen={cloneOpen}
-        onCloneOpenChange={setCloneOpen}
+        onCloneOpenChange={(open) => {
+          setCloneOpen(open);
+          if (!open) setCloneTargetOverride(null);
+        }}
         backupOpen={backupOpen}
         onBackupOpenChange={setBackupOpen}
+        alterTableTarget={alterTableTarget}
+        onCloseAlterTable={() => setAlterTableTarget(null)}
+        indexDesignerTarget={indexDesignerTarget}
+        onCloseIndexDesigner={() => setIndexDesignerTarget(null)}
         snippetParamTarget={snippetParamTarget}
         onCloseSnippetParam={() => setSnippetParamTarget(null)}
         onBlockedMessage={(msg) =>

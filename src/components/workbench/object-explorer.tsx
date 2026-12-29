@@ -14,10 +14,15 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DatabaseContextMenu,
+  SchemaContextMenu,
+} from "@/components/workbench/object-context-menu";
 import { ObjectSearchBox } from "@/components/workbench/object-search-box";
 import {
   TableTreeList,
   type ActiveTableScope,
+  type TableActionTarget,
 } from "@/components/workbench/object-tree-nodes";
 import { isReadOnly } from "@/lib/connection-meta";
 import type {
@@ -37,7 +42,7 @@ const EXPLORER_MIN_WIDTH = 216;
 const EXPLORER_MAX_WIDTH = 420;
 const EXPLORER_DEFAULT_WIDTH = 256;
 
-export type { ActiveTableScope };
+export type { ActiveTableScope, TableActionTarget };
 
 export interface ObjectExplorerProps {
   connection: StoredConnection;
@@ -72,8 +77,20 @@ export interface ObjectExplorerProps {
     table: string,
     target: { database: string; schema: string | null },
   ) => Promise<void>;
-  onOpenCreateTable: () => void;
-  onOpenCloneTable: () => void;
+  onOpenCreateTable: (target?: { database: string; schema: string | null }) => void;
+  onOpenCloneTable: (target?: TableActionTarget) => void;
+  /** 对象树右键：新建查询 */
+  onNewQuery?: () => void;
+  /** 对象树右键：生成 SELECT 查询 */
+  onGenerateSelect?: (target: TableActionTarget) => void;
+  /** 对象树右键：修改表结构 */
+  onAlterTable?: (target: TableActionTarget) => void;
+  /** 对象树右键：设计索引 */
+  onDesignIndexes?: (target: TableActionTarget) => void;
+  /** 对象树右键：按列筛选浏览 */
+  onFilterByColumn?: (target: TableActionTarget & { column: string }) => void;
+  /** 对象树右键：复制对象名称 */
+  onCopyObjectName?: (name: string, label: string) => void;
   onImportDump: () => void;
   onOpenBackup: () => void;
   onRefreshMetadata: () => void;
@@ -115,6 +132,12 @@ export function ObjectExplorer({
   onSelectTable,
   onOpenCreateTable,
   onOpenCloneTable,
+  onNewQuery,
+  onGenerateSelect,
+  onAlterTable,
+  onDesignIndexes,
+  onFilterByColumn,
+  onCopyObjectName,
   onImportDump,
   onOpenBackup,
   onRefreshMetadata,
@@ -160,6 +183,14 @@ export function ObjectExplorer({
     ? (resolvedTriggersByTable[expandedTable] ?? [])
     : [];
 
+  function copyName(name: string, label: string) {
+    if (onCopyObjectName) {
+      onCopyObjectName(name, label);
+    } else {
+      void navigator.clipboard?.writeText(name);
+    }
+  }
+
   function renderTableTree(databaseName: string, schemaName: string | null) {
     return (
       <TableTreeList
@@ -174,8 +205,15 @@ export function ObjectExplorer({
         activeTableScope={activeTableScope}
         databaseName={databaseName}
         schemaName={schemaName}
+        readOnly={readOnly}
         onToggleColumns={onToggleTableColumns}
         onSelectTable={onSelectTable}
+        onGenerateSelect={onGenerateSelect}
+        onAlterTable={onAlterTable}
+        onDesignIndexes={onDesignIndexes}
+        onCloneTable={(target) => onOpenCloneTable(target)}
+        onFilterByColumn={onFilterByColumn}
+        onCopyObjectName={copyName}
         indentClass="pl-4"
         columnIndentClass="pl-8"
       />
@@ -214,7 +252,7 @@ export function ObjectExplorer({
                   title: "新建表",
                   disabled:
                     readOnly || !connected || !selectedDb || (isPg && !selectedSchema),
-                  onClick: onOpenCreateTable,
+                  onClick: () => onOpenCreateTable(),
                   icon: <PlusIcon className="size-3.5" strokeWidth={1.75} />,
                 },
                 {
@@ -226,7 +264,7 @@ export function ObjectExplorer({
                     !selectedDb ||
                     !hasSelectedTable ||
                     (isPg && !selectedSchema),
-                  onClick: onOpenCloneTable,
+                  onClick: () => onOpenCloneTable(),
                   icon: <CopyIcon className="size-3.5" strokeWidth={1.75} />,
                 },
                 {
@@ -322,68 +360,103 @@ export function ObjectExplorer({
               const isDbExpanded = expandedDb === db.name;
               return (
                 <div key={db.name} role="treeitem" aria-expanded={isDbExpanded}>
-                  <div
-                    className={cn(
-                      "group relative flex min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[13px] transition-colors",
-                      isDbActive
-                        ? "bg-sidebar-accent font-medium text-sidebar-foreground"
-                        : "text-sidebar-foreground/85 hover:bg-sidebar-accent/70",
-                    )}
+                  <DatabaseContextMenu
+                    database={db.name}
+                    isActive={isDbActive}
+                    isExpanded={isDbExpanded}
+                    readOnly={readOnly}
+                    canCreateTable={!isPg || (isDbActive && Boolean(selectedSchema))}
+                    onSelect={() => void onSelectDb(db.name)}
+                    onToggleExpand={() => {
+                      if (!isDbActive) {
+                        void onSelectDb(db.name);
+                      } else {
+                        onToggleExpandedDb(db.name);
+                      }
+                    }}
+                    onCreateTable={() => {
+                      void (async () => {
+                        if (!isDbActive) {
+                          await onSelectDb(db.name);
+                        }
+                        onOpenCreateTable({
+                          database: db.name,
+                          schema: isPg ? selectedSchema : null,
+                        });
+                      })();
+                    }}
+                    onNewQuery={() => {
+                      if (!isDbActive) {
+                        void onSelectDb(db.name);
+                      }
+                      onNewQuery?.();
+                    }}
+                    onRefresh={onRefreshMetadata}
+                    onCopyName={() => copyName(db.name, "数据库名")}
                   >
-                    {isDbActive && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute top-1 bottom-1 left-0 w-0.5 rounded-full bg-primary"
-                      />
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onToggleExpandedDb(db.name)}
-                      onDoubleClick={() => void onSelectDb(db.name)}
-                      title={`${db.name}（单击展开，双击设为当前）`}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    <div
+                      className={cn(
+                        "group relative flex min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 text-[13px] transition-colors",
+                        isDbActive
+                          ? "bg-sidebar-accent font-medium text-sidebar-foreground"
+                          : "text-sidebar-foreground/85 hover:bg-sidebar-accent/70",
+                      )}
                     >
-                      <ChevronRightIcon
-                        className={cn(
-                          "size-3.5 shrink-0 text-muted-foreground transition-transform duration-120",
-                          isDbExpanded && "rotate-90",
-                        )}
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      <DatabaseIcon
-                        className={cn(
-                          "size-3.5 shrink-0",
-                          isDbActive
-                            ? "text-primary-accent"
-                            : "text-muted-foreground",
-                        )}
-                        strokeWidth={1.75}
-                        aria-hidden="true"
-                      />
-                      <span className="min-w-0 flex-1 truncate">{db.name}</span>
-                    </button>
-                    {db.temporary && (
-                      <Badge variant="muted" size="xs">
-                        临时
-                      </Badge>
-                    )}
-                    {isPg && db.isCurrent && (
-                      <Badge variant="success" size="xs">
-                        当前
-                      </Badge>
-                    )}
-                    {!isDbActive && (
+                      {isDbActive && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-1 bottom-1 left-0 w-0.5 rounded-full bg-primary"
+                        />
+                      )}
                       <button
                         type="button"
-                        onClick={() => void onSelectDb(db.name)}
-                        title={`将 ${db.name} 设为当前数据库`}
-                        className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-background hover:text-foreground group-hover:inline-flex"
+                        onClick={() => onToggleExpandedDb(db.name)}
+                        onDoubleClick={() => void onSelectDb(db.name)}
+                        title={`${db.name}（单击展开，双击设为当前）`}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                       >
-                        切换
+                        <ChevronRightIcon
+                          className={cn(
+                            "size-3.5 shrink-0 text-muted-foreground transition-transform duration-120",
+                            isDbExpanded && "rotate-90",
+                          )}
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <DatabaseIcon
+                          className={cn(
+                            "size-3.5 shrink-0",
+                            isDbActive
+                              ? "text-primary-accent"
+                              : "text-muted-foreground",
+                          )}
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <span className="min-w-0 flex-1 truncate">{db.name}</span>
                       </button>
-                    )}
-                  </div>
+                      {db.temporary && (
+                        <Badge variant="muted" size="xs">
+                          临时
+                        </Badge>
+                      )}
+                      {isPg && db.isCurrent && (
+                        <Badge variant="success" size="xs">
+                          当前
+                        </Badge>
+                      )}
+                      {!isDbActive && (
+                        <button
+                          type="button"
+                          onClick={() => void onSelectDb(db.name)}
+                          title={`将 ${db.name} 设为当前数据库`}
+                          className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-background hover:text-foreground group-hover:inline-flex"
+                        >
+                          切换
+                        </button>
+                      )}
+                    </div>
+                  </DatabaseContextMenu>
 
                   {isDbExpanded &&
                     !isPg &&
@@ -412,59 +485,93 @@ export function ObjectExplorer({
                         const isSchemaExpanded = expandedSchema === schema.name;
                         return (
                           <li key={schema.name}>
-                            <div
-                              className={cn(
-                                "group relative flex min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 text-xs transition-colors",
-                                isSchemaActive
-                                  ? "bg-sidebar-accent font-medium text-sidebar-foreground"
-                                  : "text-sidebar-foreground/80 hover:bg-sidebar-accent/70",
-                              )}
+                            <SchemaContextMenu
+                              schema={schema.name}
+                              isActive={isSchemaActive}
+                              isExpanded={isSchemaExpanded}
+                              readOnly={readOnly}
+                              onSelect={() => void onSelectSchema(schema.name)}
+                              onToggleExpand={() => {
+                                if (!isSchemaActive) {
+                                  void onSelectSchema(schema.name);
+                                } else {
+                                  onToggleExpandedSchema(schema.name);
+                                }
+                              }}
+                              onCreateTable={() => {
+                                void (async () => {
+                                  if (!isSchemaActive) {
+                                    await onSelectSchema(schema.name);
+                                  }
+                                  onOpenCreateTable({
+                                    database: db.name,
+                                    schema: schema.name,
+                                  });
+                                })();
+                              }}
+                              onNewQuery={() => {
+                                if (!isSchemaActive) {
+                                  void onSelectSchema(schema.name);
+                                }
+                                onNewQuery?.();
+                              }}
+                              onRefresh={onRefreshMetadata}
+                              onCopyName={() => copyName(schema.name, "Schema 名")}
                             >
-                              <button
-                                type="button"
-                                onClick={() => onToggleExpandedSchema(schema.name)}
-                                onDoubleClick={() => void onSelectSchema(schema.name)}
-                                title={`${schema.name}（单击展开，双击设为当前 Schema）`}
-                                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                              <div
+                                className={cn(
+                                  "group relative flex min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 text-xs transition-colors",
+                                  isSchemaActive
+                                    ? "bg-sidebar-accent font-medium text-sidebar-foreground"
+                                    : "text-sidebar-foreground/80 hover:bg-sidebar-accent/70",
+                                )}
                               >
-                                <ChevronRightIcon
-                                  className={cn(
-                                    "size-3 shrink-0 text-muted-foreground transition-transform duration-120",
-                                    isSchemaExpanded && "rotate-90",
-                                  )}
-                                  strokeWidth={1.75}
-                                  aria-hidden="true"
-                                />
-                                <LayersIcon
-                                  className={cn(
-                                    "size-3.5 shrink-0",
-                                    isSchemaActive
-                                      ? "text-primary-accent"
-                                      : "text-muted-foreground",
-                                  )}
-                                  strokeWidth={1.75}
-                                  aria-hidden="true"
-                                />
-                                <span className="min-w-0 flex-1 truncate">
-                                  {schema.name}
-                                </span>
-                              </button>
-                              {schema.isDefault && (
-                                <Badge variant="muted" size="xs">
-                                  默认
-                                </Badge>
-                              )}
-                              {!isSchemaActive && (
                                 <button
                                   type="button"
-                                  onClick={() => void onSelectSchema(schema.name)}
-                                  title={`将 ${schema.name} 设为当前 Schema`}
-                                  className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-background hover:text-foreground group-hover:inline-flex"
+                                  onClick={() => onToggleExpandedSchema(schema.name)}
+                                  onDoubleClick={() => void onSelectSchema(schema.name)}
+                                  title={`${schema.name}（单击展开，双击设为当前 Schema）`}
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                                 >
-                                  切换
+                                  <ChevronRightIcon
+                                    className={cn(
+                                      "size-3 shrink-0 text-muted-foreground transition-transform duration-120",
+                                      isSchemaExpanded && "rotate-90",
+                                    )}
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                  <LayersIcon
+                                    className={cn(
+                                      "size-3.5 shrink-0",
+                                      isSchemaActive
+                                        ? "text-primary-accent"
+                                        : "text-muted-foreground",
+                                    )}
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="min-w-0 flex-1 truncate">
+                                    {schema.name}
+                                  </span>
                                 </button>
-                              )}
-                            </div>
+                                {schema.isDefault && (
+                                  <Badge variant="muted" size="xs">
+                                    默认
+                                  </Badge>
+                                )}
+                                {!isSchemaActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onSelectSchema(schema.name)}
+                                    title={`将 ${schema.name} 设为当前 Schema`}
+                                    className="hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-background hover:text-foreground group-hover:inline-flex"
+                                  >
+                                    切换
+                                  </button>
+                                )}
+                              </div>
+                            </SchemaContextMenu>
                             {isSchemaExpanded &&
                               renderTableTree(db.name, schema.name)}
                           </li>

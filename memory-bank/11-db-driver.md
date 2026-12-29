@@ -12,6 +12,7 @@ paths:
 ## 文件划分
 
 - `src/lib.rs`：公共契约、MySQL 实现与共享 SQL guard；
+- `src/error_sanitize.rs`：SQL 引擎诊断文本清洗与脱敏模块（屏蔽池超时/IO/TLS/传输层错误、剥离驱动前缀、脱敏 URI 账密与 `password=`/`pwd=`、压缩空白并截断 320 字符）；
 - `src/postgres.rs` + `src/postgres_ssl.rs` + `src/postgres_edits.rs`：PostgreSQL metadata / query / cancel、TLS 证书映射（`PgConnectOptions`）与列类型感知参数绑定；
 - `src/sqlite.rs`：SQLite（文件型连接 + progress handler 取消，**无 control pool**）；
 - `src/data_diff.rs`：小表主键级单向数据对比引擎（FR-261c，限同方言、显式主键、非二进制/不透明列且 ≤ 1 万行）；
@@ -60,7 +61,7 @@ control pool 是「同一连接参数独立连接池」，**不是**独立本地
 
 - 连接模型：`DriverKind::is_file_based()` 是新判据；`StoredConnection.database` 承载 `.db` 文件路径，host / port / 账号与 SSH 隧道、SSL 全部旁路。
 - 无 schema 层级：`MetadataScope.schema` 恒为 `None`、`list_schemas` 返回空。`PRAGMA database_list` 里的 `temp` 要标 `temporary`，它是 TEMPORARY 表的宿主，不是用户库。
-- **动态类型按取值真实类型解码**：`SqliteColumn::type_info()` 给的是**列声明类型**，表达式列（`COUNT(*)`、`a + b`）没有声明类型 → 按它分派会把非空值一律解码成 NULL；必须按 `ValueRef` 的取值真实类型（INTEGER / REAL / TEXT / BLOB / NULL）分派。
+- **动态类型按取值真实类型解码**：`SqliteColumn::type_info()` 给的是**列声明类型**，表达式列（`COUNT(*)`、`a + b`）没有声明类型 → 按它分派会把非空值一律解码成 NULL；必须按 `ValueRef` 的取值真实类型（INTEGER / REAL / TEXT / BLOB / NULL）分派。`list_columns` 元数据遇到无声明类型列时回退返回 `"ANY"`（不再误标 `"BLOB"`），同时严禁改动 `ValueRef` 的 `Some("BLOB")` 解码分支。
 - 数据库文件不存在时连接失败（不自动建库）；外键约束默认开启（SQLite 自身默认关闭）；改写数据库的 `PRAGMA`（如 `PRAGMA journal_mode = WAL`）按写操作处理。
 - 备份 / 恢复依赖用户机器上有 `sqlite3` 命令行（`.dump` / stdin 灌入），与 mysqldump / pg_dump 同一套外部工具链路。
 - 有意不做：账号权限视图（`db_list_accounts` 返回 `error.privilege.unsupported`）；`ALTER TABLE` 改类型 / 空性 / 默认值（需重建表，`validateAlterTable` 阶段拒绝）；结构页不列 CHECK 约束；复制表不带索引（索引名库级唯一会撞名）。
@@ -73,7 +74,7 @@ control pool 是「同一连接参数独立连接池」，**不是**独立本地
 
 - ❌ **不把方言专属对象操作塞进 `Driver`** —— 通用契约只覆盖 ping、metadata、query/cancel、close；连接创建与 MySQL `CREATE DATABASE` 等能力留在具体实现 / factory。
 - ❌ **不用 regex 检测 SQL 的 LIMIT** —— 会被注释 / 字符串 / CTE / UNION 骗，用顶层安全追加 LIMIT（也不做 derived table 包装）。
-- ❌ **不向前端泄露原始 Rust / sqlx / 数据库错误** —— 必须走 i18n key。
+- ❌ **不向前端泄露原始 Rust / sqlx / 传输层错误** —— `DriverError::Display` 只输出稳定 i18n key；仅 `QueryFailed` / `EditApplyFailed` 允许经 `error_sanitize::sanitize_sql_diagnostic` 产出脱敏、截断（≤ 320 字符）的 SQL 诊断 `detail`，屏蔽连接池/IO/TLS 原文与任何凭据。
 - ❌ **不伪造 FOREIGN KEY 关系** —— 数据库设计不定义 FOREIGN KEY，关联由代码与索引控制；补全候选只基于已加载的实际列。
 
 相关：[[10-ssh-multihop]] · [[12-tauri-shell]] · [[20-frontend]]

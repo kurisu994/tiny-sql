@@ -4,7 +4,9 @@
 
 [![CI](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml/badge.svg)](https://github.com/kurisu994/tiny-sql/actions/workflows/ci.yml)
 
-**状态：稳定 Release 为 v0.8.0（含 SQLite driver、应用设置与 ER 画布）；`main` 上已落地 Phase 0~2 新特性与优化（SSH 信任主机 / `~/.ssh/config` 只读导入 / SSH Agent、加密 SQL 收藏夹与 `:param` 参数、单层连接分组与 `⌘K` 面板、PostgreSQL SSL 与完整 DDL/Dump、小表主键级单向 Data Diff、Quick Chart 图表、隐私优先 BYOK AI 副驾驶、启动自动连接、拖拽排序与光标单句执行 `⌘↩` 等），落在 CHANGELOG 的 `[Unreleased]` 段。** GitHub Actions 为 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 产出安装包与签名更新包；正式版附四平台 `latest.json`。历史与计划见 [CHANGELOG.md](./CHANGELOG.md) 与 [docs/ROADMAP.md](./docs/ROADMAP.md)。
+**状态：当前最新稳定版为 [v0.9.0](https://github.com/kurisu994/tiny-sql/releases/tag/v0.9.0)（含 Apple macOS HIG 全界面重构、双密度外观、命令面板 `⌘K`、FIFO 确认队列、操作目标身份徽章、SSH 信任主机 / `~/.ssh/config` 只读导入 / SSH Agent、加密 SQL 收藏夹、PG SSL 与完整 DDL/Dump、Data Diff、Quick Chart、隐私优先 BYOK AI 副驾驶与启动自动连接等）；当前开发版本为 `v0.10`（已切出 `v0.10.0-rc1` 并同步推进自用体验优化：多行复制、检查器原位编辑、`IN`/`NOT IN` 与原生 `WHERE`、加密查询草稿持久化、SSH `keyboard-interactive` OTP/2FA、语句级读超时、视图 DDL 与触发器查看、AI 模型列表与连通性探测、SQL 脱敏报错诊断、流式 Dump 导入进度与取消、连接 URI 一键解析与连接中取消、对象树/标签栏右键菜单、提交前 DML SQL 预览、ER 虚拟关联与 SVG/PNG 导出、`⌘K` 全局动作与 `⌘/` 快捷键速查）。**
+
+GitHub Actions 为 macOS（Apple Silicon / Intel）、Windows x64、Linux x64 产出安装包与签名更新包；正式版附四平台 `latest.json`。历史与计划见 [CHANGELOG.md](./CHANGELOG.md) 与 [docs/ROADMAP.md](./docs/ROADMAP.md)。
 
 ## 为什么又造一个 SQL 客户端
 
@@ -23,45 +25,42 @@ tiny-sql 把每一跳都当成 UI 上的一等公民：
 
 **连接与 SSH**
 
-- N 跳 SSH：密码 / 私钥 / SSH Agent 认证、passphrase 会话缓存（可选加密持久化）、TOFU host key 校验、指纹变更硬拒绝；支持设置页管理「信任主机」指纹与从 `~/.ssh/config` 单次只读导入 `ProxyJump` 链路；连接配置支持启动自动连接与侧栏单层分组折叠。
-- 可视化拓扑：本机 → N 跳 → 数据库，展示每跳 `pending / connected / failed / lost` 状态与累计协议 RTT；keepalive 默认 180s 内感知断开，支持手动幂等重连。
+- **N 跳 SSH**：支持密码 / 私钥 / SSH Agent / `keyboard-interactive`（OTP / 2FA 多轮挑战，答案仅 `Zeroizing` 内存驻留不落盘）认证；支持 passphrase 会话缓存（启用主密码后可选加密持久化）、TOFU host key 校验与指纹变更硬拒绝；设置页可管理自有 `known_hosts.json`「信任主机」，SSH 页支持从 `~/.ssh/config` 单次只读导入 `ProxyJump` 链路。
+- **高效连接体验**：支持连接 URI 一键解析填充（`mysql://` / `postgres://` / `postgresql://` / `sqlite://`）、测试连接分段耗时（隧道 / 握手 / `SELECT 1` / 总计）、连接中主动取消（清理迟到握手防孤儿隧道）、启动自动连接（`autoConnect`）、侧栏单层分组折叠与拖拽排序，以及打开连接后自动选中默认库 / SQLite `main` / PostgreSQL 默认 Schema。
+- **可视化三模式拓扑**：本机 → N 跳 → 数据库，支持「自动紧凑 / 始终展开 / 手动紧凑」三模式，展示每跳 `pending / connected / failed / lost` 状态与累计协议 RTT；keepalive 默认 180s 内感知断开，支持手动幂等重连。
 
-**数据库**
+**数据库与浏览**
 
-- 三 driver：MySQL（5.7 / 8.0 / 8.4）、PostgreSQL、SQLite，编辑器按连接切换方言；PostgreSQL 支持 SSL 模式与 CA / 客户端证书配置，建表 DDL 预览、同库复制表与 SQL Dump 均完整包含索引、`PRIMARY KEY`、`UNIQUE`、`CHECK` 与 `FOREIGN KEY`。
-- SQLite 直接打开本地 `.db` 文件：不需要主机 / 账号，也不经过 SSH 隧道。
-- 元数据树：database / schema / table / column / index / constraint 按需展开 + 对象搜索。
-- 数据浏览：服务端筛选 / 排序 / 分页（不整拉全表），结果上限 10 万行。
+- **三 driver**：MySQL（5.7 / 8.0 / 8.4）、PostgreSQL（15+）、SQLite（本地 `.db` 文件，不经 SSH/SSL，无声明类型列清晰显示为 `ANY`）。PostgreSQL 支持 SSL 模式与 CA / 客户端证书配置，建表 DDL 预览、同库复制表与 SQL Dump 完整包含索引、`PRIMARY KEY`、`UNIQUE`、`CHECK` 与 `FOREIGN KEY`。
+- **元数据树与对象查看**：database / schema / table / view / column / index / constraint / trigger 按需展开 + 对象搜索 + 对象树右键菜单（库/Schema、表/视图、按列筛选浏览、改表/索引设计、复制表/名称）；支持查看表级触发器与服务端视图定义 DDL（MySQL `SHOW CREATE VIEW`、PostgreSQL `pg_get_viewdef`、SQLite `sqlite_master.sql`）。
+- **服务端数据浏览**：支持多列筛选（含 `IN` / `NOT IN` 逗号/换行多值参数化绑定）、单行原生 `WHERE (...)` 快捷过滤（后端词法状态机校验防注入）、排序、分页与页码直跳，单次结果硬上限 10 万行。
 
-**SQL 编辑器**
+**SQL 编辑器与工作台**
 
-- CodeMirror 三方言高亮（MySQL / PostgreSQL / SQLite）、schema-aware 补全、多语句执行与格式化；「执行」/ ⌘↩ 默认只执行光标所在语句或选区，「全部」执行整段脚本；编辑器高度可拖拽调整并记住；写操作二次确认；网络型独立 control pool 取消（SQLite 走原生 progress handler）。
-- 可靠事务：独占 session 上 `BEGIN` / `COMMIT` / `ROLLBACK`。
-- SQL 文件打开 / 保存 / 最近文件；SQL 历史（最近 100 条加密落盘）；加密 SQL 收藏夹（`snippets.enc`，支持全局或绑定连接、`:param` 命名参数填参执行及随连接加密分享）；`⌘K` 全局快速面板直达连接、表与收藏 SQL。
-- 隐私优先 BYOK AI 副驾驶（默认关闭）：支持 OpenAI 兼容接口或本地 Ollama（API Key 加密存 `secrets.enc`），严禁读取或发送任何业务表行数据，仅发送 DDL 摘要与 SQL / 报错 / EXPLAIN 文本（全模式发送前先预览上下文），`⌘I` 内联生成、报错诊断修复与索引优化建议；返回 SQL 仍 100% 受本地只读与写确认护栏控制。
+- **CodeMirror 6 三方言编辑**：MySQL / PostgreSQL / SQLite 高亮、schema-aware 补全、启发式 JOIN 候选、多语句拆分执行与格式化；「执行」/ `⌘↩` 默认执行光标所在语句或选区，「全部」顺序执行整段脚本；编辑器高度可拖拽调整并记住。
+- **诊断、超时与安全护栏**：写操作首 token 白名单二次确认、应用层只读开关、FIFO 确认弹窗队列（`z-[70]` 最高层级）与操作目标身份徽章；语句级读取超时（`readTimeout`）与网络型独立 control pool 取消（MySQL `KILL QUERY` / PostgreSQL `pg_cancel_backend` / SQLite `progress_handler`）；SQL 引擎报错在保持稳定 i18n key 的同时透传脱敏诊断信息（剔除连接串账密与传输层噪声）。
+- **多标签、草稿持久化与历史**：支持可靠事务（独占 session 上 `BEGIN` / `COMMIT` / `ROLLBACK`）、标签双击内联重命名、标签栏右键菜单（重命名/复制/关闭其他/关闭右侧）、底部查询耗时与行数状态栏；未关闭查询草稿按连接加密持久化至 `workbench_drafts.enc` 并与离开守卫协同；SQL 文件打开/保存/最近文件；SQL 历史（最近 100 条加密落盘，写入前自动脱敏密码字面量，支持按连接/失败筛选与一键存为收藏）；加密 SQL 收藏夹（`snippets.enc`，支持 `:param` 命名参数填参执行及随连接加密分享）。
+- **快捷检索与 BYOK AI 副驾驶**：`⌘K` 全局命令面板支持连接、表、收藏 SQL 与全局动作直达，`⌘/` 打开快捷键速查弹窗；隐私优先 BYOK AI 副驾驶（默认关闭）支持 OpenAI 兼容接口或本地 Ollama，提供设置页 `/v1/models` 模型拉取与连通性测试，编译期严禁接触业务表行数据，仅发送 DDL 摘要与 SQL / 报错 / EXPLAIN 文本且全模式发送前先预览上下文，返回 SQL 仅填回不自动执行。
 
-**数据工作流**
+**数据工作流与桌面体验**
 
-- 查询结果导出 CSV / Excel（后端流式写文件，区分 SQL NULL 与空字符串）；SQL 结果工具栏提供「图表」切换（Quick Chart），自动识别维度列与数值列绘制折线图 / 柱状图 / 饼图并支持复制或导出 PNG。
-- 表格安全编辑：仅带主键单表，dirty 暂存 + 单事务批量提交。
-- 结构查看 / DDL 预览 / 新建表 / 修改表与索引。
-- CSV 导入 + SQL dump 导入导出；官方 mysqldump/pg_dump/sqlite3 备份恢复（需本机工具）。
-- 加密分享连接（独立口令，可选打包绑定连接的 SQL 收藏夹）；双连接结构对比、可审阅同步 SQL 与小表主键级单向数据对比/同步（Data Diff，≤ 1 万行、单事务参数化 DML）；只读 ER 关系图。
-- 同方言表数据拷贝（追加或先清空再插入，须手输目标表）；MySQL 权限预览（PG 角色只读）；EXPLAIN 计划树（ANALYZE 需确认）。
-- 连接可设应用只读与生产/预发/开发标签；同库复制为新表；结果格检查器与外键跳转；非主键列可预览重命名（MySQL 8.0+ / PostgreSQL / SQLite 生成 `RENAME COLUMN`，MySQL 5.7 生成 `CHANGE COLUMN`）。
-- 应用设置弹窗（macOS 菜单 `⌘,`）：自动检查更新、更新代理、数据浏览默认每页行数、SQL 编辑器字号、写操作二次确认开关、主密码入口、SSH 信任主机管理与 BYOK AI 设置，改动即时生效。
+- **网格与检查器**：结果集与编辑表支持多行选中并通过「复制为 ▾」菜单或快捷键导出 JSON（`⇧⌘J`）/ GFM Markdown（`⇧⌘M`）/ 方言 `INSERT INTO`（`⇧⌘I`）；自由查询结果支持轻量客户端三态列头排序与双击列分隔线自适应列宽；右侧单元格检查器支持外键穿透跳转，编辑模式下支持多行长文本与 JSON 原位编辑、实时校验、一键格式化及「置为 NULL」。
+- **安全编辑与 DDL**：仅带显式主键单表可进入编辑模式，dirty 暂存 + 提交前按方言生成 DML SQL 预览 + 单事务原子提交；支持结构查看、DDL 预览、新建表、修改表（含 MySQL 5.7 `CHANGE COLUMN` / 8.0+·PG·SQLite `RENAME COLUMN`）与索引设计。
+- **导入导出、对比与 ER 图**：查询结果后端流式导出 CSV / Excel；SQL 结果工具栏支持 Quick Chart（折线 / 柱状 / 饼图）与 PNG 导出；CSV 导入与 SQL dump 流式导出/导入（支持导入进度条 `dump:import-progress` 与中途取消）；官方 `mysqldump` / `pg_dump` / `sqlite3` 备份恢复；加密分享连接；双连接结构对比、可审阅同步 SQL、小表主键级单向 Data Diff（≤ 1 万行）与同方言表数据拷贝（对比台支持显式「快捷打开连接」）；Freeform ER 关系图支持可选命名推断虚拟关联（纯视图层虚线展示）与 SVG / PNG 导出；MySQL 权限管理（PG 角色只读）与 EXPLAIN 计划树。
+- **Apple macOS HIG 桌面体验**：浅色 / 深色语义色彩、双密度界面（「紧凑」24px / 「标准」28px）、原生 macOS Overlay 标题栏、全界面零 Emoji 线性图标与双栏设置中心（`⌘,`）。
 
 **安全与分发**
 
-- 连接配置 AES-GCM 加密落盘；可选主密码（Argon2id）加护并支持锁定 / 重置。
-- 跨平台打包 + 正式版自动更新（RC / beta / alpha 不作为更新源）。
+- 连接配置、SQL 历史、SQL 收藏夹、工作台草稿与敏感密钥（`connections.enc` / `history.enc` / `snippets.enc` / `workbench_drafts.enc` / `secrets.enc`）统一由 AES-GCM 加密落盘；可选主密码（Argon2id）加护，锁定时清空内存明文并拒绝所有加密存储读写。
+- 跨平台打包 + 正式版自动更新（支持 HTTP / HTTPS / SOCKS 更新代理；RC / beta / alpha 不作为更新源）。
+- **Phase 3（暂缓规划）**：① macOS Apple Developer 公证签名与 Windows WebView2 全量真机 QA；② `crates/ssh-multihop` 独立发布至 `crates.io`；③ 中英双语 i18n 字典切换。
 
 ## 技术栈
 
 | 层 | 选型 |
 |---|---|
-| 桌面框架 | Tauri 2.x |
-| 前端 | Next.js 16 (Turbopack) + React 19 + TypeScript + Tailwind CSS 4 + shadcn/ui |
+| 桌面框架 | Tauri 2.x（`~2.12`） |
+| 前端 | Next.js 16 (Turbopack) + React 19 + TypeScript + Tailwind CSS 4 + shadcn/ui + Lucide |
 | 后端 | Rust (Edition 2021, MSRV 1.77.2) + Tokio |
 | SSH 隧道 | russh 0.54（N 跳，纯 Rust 异步） |
 | 数据库 | sqlx 0.8（MySQL + PostgreSQL + SQLite 三 driver，SQLite 静态内建） |
@@ -110,36 +109,44 @@ just build-web    # 仅构建前端（静态导出到 out/）
 | `just fmt-check` | 仅检查格式不修改（CI 用） |
 | `just test` | Rust workspace + 前端 Vitest 单元测试 |
 | `just test-integration` | integration 测试（连本地 MySQL / PostgreSQL，需 `.env` 设 `TINY_SQL_TEST_MYSQL_URL` 与 `TINY_SQL_TEST_POSTGRES_URL`，见 `.env.example`；SQLite 用临时文件库，已并入 `just test`） |
-| `just version <ver>` | 同步更新各配置版本号（如 `just version 0.4.0`） |
-| `just release <tag>` | 🚀 一键发布：更新版本号 + Commit + 打 Tag + 推送触发云端构建（如 `just release v0.4.0`） |
+| `just version <ver>` | 同步更新各配置版本号（如 `just version 0.10.0`） |
+| `just release <tag>` | 🚀 一键发布：更新版本号 + Commit + 打 Tag + 推送触发云端构建（如 `just release v0.10.0`） |
 | `just clean` | 清理构建产物 |
 
 ## 项目结构
 
 ```
 crates/                     # Rust workspace 成员（与 Tauri 解耦，未来可独立 publish）
-├── ssh-multihop/           # N 跳 SSH 隧道（russh，Tauri-free）
-└── db-driver/              # 数据库 driver（对象安全 Driver 契约 + MySQL/PostgreSQL/SQLite 三实现）
+├── ssh-multihop/           # N 跳 SSH 隧道（russh，Tauri-free，含 Agent / ssh_config / OTP）
+└── db-driver/              # 数据库 driver（对象安全 Driver 契约 + MySQL/PG/SQLite 三实现 + 筛选/对比/错误清洗）
 
 src-tauri/                  # Tauri 壳
 ├── src/
-│   ├── lib.rs              # Tauri 入口 + commands
-│   └── main.rs
+│   ├── lib.rs              # Tauri 入口 + 全部 77 个 #[tauri::command] 注册
+│   ├── commands/           # 按领域拆分的 IPC command 层
+│   ├── config/             # AES-GCM 加密 store（连接 / 历史 / 收藏夹 / 草稿 / known_hosts / 最近文件）
+│   ├── ai.rs               # BYOK AI 客户端与 /v1/models 探测（与 db-driver 零依赖硬隔离）
+│   ├── security.rs         # Argon2id 主密码状态机与 secrets.enc 管理
+│   ├── ssh_challenge.rs    # SSH keyboard-interactive OTP/2FA 挑战通道
+│   ├── tofu.rs             # SSH TOFU 决策通道
+│   └── state.rs            # AppState 活跃连接 / 查询 / 事务注册表
 ├── capabilities/           # 权限配置
 └── tauri.conf.json
 
 src/                        # 前端源码（Next.js App Router）
-├── app/                    # layout / page / globals.css
-├── components/             # 业务组件（连接表单 / schema 树 / SQL 编辑器 / 拓扑图等）
-├── lib/                    # tauri-api / ddl / connection-meta / clone-table / cell-inspect / explain 等
-├── stores/                 # zustand（connection / security / session / confirm）
+├── app/                    # layout / page / globals.css（Apple HIG 语义令牌与双密度样式）
+├── components/             # 按领域拆分的业务组件（workbench / grid / ddl / er / compare / settings / shell / shared / connection）
+├── lib/                    # tauri-api / api/* / ddl / grid-copy / connection-uri / edit-sql-preview / er-* / quick-chart / ai-context 等
+├── stores/                 # zustand（connection / security / session / snippet / settings / confirm）
 └── hooks/                  # use-auto-connect / use-drag-sort / use-update-checker / use-column-widths
 
 docs/                       # 项目文档
 ├── REQUIREMENTS.md         # 需求文档
-├── PLAN.md                 # 待办（只留未完成项）
-├── ARCHITECTURE.md         # 架构设计
-└── ROADMAP.md              # 路线图
+├── PLAN.md                 # 待办与验收计划
+├── ARCHITECTURE.md         # 架构设计（含 77 个 command 与事件契约）
+├── ROADMAP.md              # 路线图
+├── RELEASE_CHECKLIST.md    # 发布检查清单
+└── UI_UX_DESIGN_REVIEW.md  # Apple HIG 视觉与交互评审
 
 CHANGELOG.md                # 变更日志
 justfile                    # 项目命令入口
@@ -147,17 +154,13 @@ justfile                    # 项目命令入口
 
 ## 安装
 
-> 从 [v0.8.0 Release](https://github.com/kurisu994/tiny-sql/releases/tag/v0.8.0) 下载当前稳定版（云端打包完成后资产才会齐）。
+> 从 [v0.9.0 Release](https://github.com/kurisu994/tiny-sql/releases/tag/v0.9.0) 下载当前最新稳定版；如需抢先体验 `v0.10` 新特性，可查看 [v0.10.0-rc1 预发布](https://github.com/kurisu994/tiny-sql/releases/tag/v0.10.0-rc1) 或从源码自行构建。
 
-v0.8.0 提供 **macOS（Apple Silicon + Intel）** `.dmg`、**Windows x64** `.exe` 和 **Linux x64** `.AppImage`。
-
-v0.8.0 之后的未发布改动（Phase 0~2：SSH 信任主机/Config 导入/Agent、加密 SQL 收藏夹、连接分组与 `⌘K` 面板、PG SSL 与完整 DDL/Dump、Data Diff、Quick Chart、BYOK AI 副驾驶、启动自动连接、拖拽排序、光标单句执行 `⌘↩` 等）暂需自行构建。
-
-正式版会在 GitHub Release 中附带 `latest.json` 与签名更新包，应用内自动更新只跟随 GitHub 的 latest 正式版。`v*-rc*`、beta、alpha 预发布版本仍需手动下载验证。
+正式版提供 **macOS（Apple Silicon + Intel）** `.dmg`、**Windows x64** `.exe` 和 **Linux x64** `.AppImage`，并在 GitHub Release 中附带 `latest.json` 与签名更新包。应用内自动更新只跟随 GitHub 的 latest 正式版，`v*-rc*`、beta、alpha 预发布版本需手动下载验证。
 
 ### macOS 首次打开
 
-当前版本暂未配置 Apple Developer 代码签名 / notarization。安装 `.dmg` 后首次打开时，优先在 Finder 中对 `tiny-sql.app` 右键选择「打开」，再在系统弹窗中确认打开。
+macOS Apple Developer 公证签名当前列入 **Phase 3（暂缓规划）**。安装 `.dmg` 后首次打开时，优先在 Finder 中对 `tiny-sql.app` 右键选择「打开」，再在系统弹窗中确认打开。
 
 如果仍提示**"已损坏，无法打开"**，在终端执行：
 

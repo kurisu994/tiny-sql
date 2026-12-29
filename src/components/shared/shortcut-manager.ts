@@ -9,8 +9,10 @@
 
 /** 单个快捷键定义 */
 export interface ShortcutSpec {
-  /** 目标键（大小写不敏感，如 "s" / "k" / "Enter" / "Escape" / "\\" / ","） */
+  /** 目标键（大小写不敏感，如 "s" / "k" / "Enter" / "Escape" / "\\" / "," / "/"） */
   key: string;
+  /** 可选物理键位 code（如 "Slash"），用于键盘布局差异或修饰键改写 event.key 时兜底 */
+  code?: string;
   /** 平台主修饰键：macOS 为 Cmd (metaKey)，Windows / Linux 为 Ctrl (ctrlKey) */
   mod?: boolean;
   /** 显式要求 Control 键 */
@@ -48,6 +50,7 @@ export type ShortcutKeyEvent = Pick<
 /** 规范化的全站快捷键目录（见 UI_UX_DESIGN_REVIEW §2.4） */
 export const APP_SHORTCUTS = {
   commandPalette: { key: "k", mod: true },
+  shortcutHelp: { key: "/", code: "Slash", mod: true },
   saveSql: { key: "s", mod: true },
   saveSqlAs: { key: "s", mod: true, shift: true },
   openSql: { key: "o", mod: true },
@@ -106,12 +109,13 @@ function expectedPhysicalCode(key: string): string | null {
   return null;
 }
 
-function matchesKey(event: ShortcutKeyEvent, targetKey: string): boolean {
-  const normalizedTarget = targetKey.toLowerCase();
+function matchesKey(event: ShortcutKeyEvent, spec: ShortcutSpec): boolean {
+  const normalizedTarget = spec.key.toLowerCase();
   if (event.key.toLowerCase() === normalizedTarget) return true;
+  if (spec.code && event.code === spec.code) return true;
   // 仅当按下 Alt/Option（macOS 产生扩展字符）且提供了物理 code 时按 code 兜底
   if (event.altKey && event.code) {
-    const physical = expectedPhysicalCode(targetKey);
+    const physical = expectedPhysicalCode(spec.key);
     if (physical && event.code === physical) return true;
   }
   return false;
@@ -145,7 +149,7 @@ export function matchesShortcut(
     return false;
   }
 
-  return matchesKey(event, spec.key);
+  return matchesKey(event, spec);
 }
 
 /** 格式化单键展示标签（macOS 用符号，其他平台用清晰英文名）。 */

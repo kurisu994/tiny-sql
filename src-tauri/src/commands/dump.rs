@@ -21,7 +21,7 @@ use db_driver::{
     TableBrowseQuery,
 };
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -34,6 +34,24 @@ const DUMP_PAGE_SIZE: usize = 10_000;
 const DUMP_INSERT_BATCH: usize = 500;
 /// dump 导入流式读取的块大小（64 KiB）。
 const IMPORT_CHUNK_SIZE: usize = 64 * 1024;
+/// dump 导入每隔多少条语句主动上报一次进度。
+const IMPORT_PROGRESS_STMT_INTERVAL: usize = 25;
+/// dump 导入进度事件名。
+pub const DUMP_IMPORT_PROGRESS_EVENT: &str = "dump:import-progress";
+
+/// dump 导入进度事件载荷（`dump:import-progress`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DumpImportProgressPayload {
+    /// 导入任务对应的查询 ID，供前端按任务过滤与复用 `db_query_cancel` 取消。
+    pub query_id: String,
+    /// 已成功执行的 SQL 语句条数。
+    pub executed: usize,
+    /// 已从文件流式读取的字节数。
+    pub bytes_read: u64,
+    /// 文件总字节数；读取元信息失败时为 0。
+    pub total_bytes: u64,
+}
 
 /// dump 导出输入（FR-252）。
 #[derive(Debug, Deserialize)]
@@ -536,12 +554,17 @@ pub struct ImportDumpInput {
     pub database: String,
     pub schema: Option<String>,
     pub path: String,
+    /// 可选导入任务 ID；缺省由后端自动生成 UUID，前端可据此取消与匹配进度事件。
+    #[serde(default)]
+    pub query_id: Option<String>,
 }
 
 /// 导入 SQL dump（FR-252）：流式读取 + 增量分句 + 逐条执行。
-/// 写确认一次性覆盖整个文件；失败后中止并返回失败语句序号与预览。
+/// 写确认一次性覆盖整个文件；支持 `dump:import-progress` 进度上报与 `db_query_cancel` 取消；
+/// 语句失败后中止并返回失败语句序号与预览。
 #[tauri::command]
 pub async fn db_import_dump(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     input: ImportDumpInput,
@@ -551,8 +574,12 @@ pub async fn db_import_dump(
         database,
         schema,
         path,
+        query_id,
     } = input;
-    let query_id = Uuid::new_v4().to_string();
+    let query_id = query_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let (driver, token) = {
         let lifecycle = state.connection_lifecycle(&id);
         let _lifecycle = lifecycle.lock().await;
@@ -569,7 +596,20 @@ pub async fn db_import_dump(
         );
         (driver, token)
     };
-    let result = run_import_dump(&driver, &database, schema, &path, token).await;
+    let progress_app = app.clone();
+    let mut emit_progress = move |payload: DumpImportProgressPayload| {
+        let _ = progress_app.emit(DUMP_IMPORT_PROGRESS_EVENT, payload);
+    };
+    let result = run_import_dump(
+        &driver,
+        &database,
+        schema,
+        &path,
+        &query_id,
+        token,
+        Some(&mut emit_progress),
+    )
+    .await;
     state.queries.lock().await.remove(&query_id);
     result
 }
@@ -582,13 +622,20 @@ fn sql_dialect_for_driver(kind: DriverKind) -> db_driver::SqlDialect {
     }
 }
 
+/// 执行流式 SQL dump 导入：按块读取、增量分句、逐条执行，并按语句间隔/块边界/完成上报进度。
 async fn run_import_dump(
     driver: &crate::state::ActiveDriver,
     database: &str,
     schema: Option<String>,
     path: &str,
+    query_id: &str,
     token: CancellationToken,
+    mut on_progress: Option<&mut (dyn FnMut(DumpImportProgressPayload) + Send)>,
 ) -> Result<ImportDumpResult, QueryCommandError> {
+    if token.is_cancelled() {
+        return Err(QueryCommandError::from(DriverError::QueryCancelled));
+    }
+
     // PG：dump 语句不带 schema 限定时在当前 search_path 执行；这里显式校验
     // 目标 database 是当前连接库，schema 存在性交给语句自身（SET search_path 由文件内容决定）。
     if Driver::kind(driver) == DriverKind::PostgreSql {
@@ -604,11 +651,30 @@ async fn run_import_dump(
 
     let file =
         File::open(path).map_err(|_| QueryCommandError::from_key("error.sqlfile.read_failed"))?;
+    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = std::io::BufReader::new(file);
     let dialect = sql_dialect_for_driver(Driver::kind(driver));
     let mut splitter = db_driver::StatementSplitter::new(dialect);
     let mut executed = 0usize;
+    let mut bytes_read = 0u64;
     let mut buffer = [0u8; IMPORT_CHUNK_SIZE];
+    let mut last_reported: Option<(usize, u64)> = None;
+
+    let mut report_progress = |executed: usize, bytes_read: u64| {
+        // 避免 chunk 边界与 25 条边界或最终完成态重复发送完全相同的进度点
+        if last_reported == Some((executed, bytes_read)) {
+            return;
+        }
+        last_reported = Some((executed, bytes_read));
+        if let Some(callback) = on_progress.as_deref_mut() {
+            callback(DumpImportProgressPayload {
+                query_id: query_id.to_string(),
+                executed,
+                bytes_read,
+                total_bytes,
+            });
+        }
+    };
 
     loop {
         if token.is_cancelled() {
@@ -618,12 +684,16 @@ async fn run_import_dump(
             .read(&mut buffer)
             .map_err(|_| QueryCommandError::from_key("error.sqlfile.read_failed"))?;
         let eof = read == 0;
+        bytes_read = bytes_read.saturating_add(read as u64);
         let chunk = String::from_utf8_lossy(&buffer[..read]);
         let statements = splitter
             .feed(&chunk, eof)
             .map_err(QueryCommandError::from)?;
         for sql in statements {
-            executed += 1;
+            if token.is_cancelled() {
+                return Err(QueryCommandError::from(DriverError::QueryCancelled));
+            }
+            let stmt_index = executed + 1;
             let result = Driver::query(
                 driver,
                 &sql,
@@ -635,19 +705,38 @@ async fn run_import_dump(
                 token.clone(),
             )
             .await;
-            if result.is_err() {
-                // 失败属正常返回：语句序号 + 截断预览；原始错误不外泄（同查询错误模型）
-                return Ok(ImportDumpResult {
-                    executed: executed - 1,
-                    failed_at: Some(executed),
-                    failed_preview: Some(sql.chars().take(200).collect::<String>()),
-                });
+            match result {
+                Ok(_) => {
+                    executed = stmt_index;
+                    if executed % IMPORT_PROGRESS_STMT_INTERVAL == 0 {
+                        report_progress(executed, bytes_read);
+                    }
+                }
+                Err(DriverError::QueryCancelled) => {
+                    return Err(QueryCommandError::from(DriverError::QueryCancelled));
+                }
+                Err(_) if token.is_cancelled() => {
+                    return Err(QueryCommandError::from(DriverError::QueryCancelled));
+                }
+                Err(_) => {
+                    // 语句失败属正常返回：语句序号 + 截断预览；原始错误不外泄（同查询错误模型）
+                    return Ok(ImportDumpResult {
+                        executed,
+                        failed_at: Some(stmt_index),
+                        failed_preview: Some(sql.chars().take(200).collect::<String>()),
+                    });
+                }
             }
         }
         if eof {
             break;
         }
+        // 每读完一个 chunk 上报一次进度，覆盖大语句跨多块的场景
+        report_progress(executed, bytes_read);
     }
+
+    // 完成时补报最终状态（含空文件或 EOF 刷出尾句的场景）
+    report_progress(executed, bytes_read);
     Ok(ImportDumpResult {
         executed,
         failed_at: None,
@@ -910,7 +999,9 @@ mod tests {
             &current_db,
             Some(schema.clone()),
             &dump_path_str,
+            "pg-dump-test",
             CancellationToken::new(),
+            None,
         )
         .await
         .expect("多表 dump 导入失败");
@@ -1065,7 +1156,9 @@ mod tests {
             "main",
             None,
             dump_path.to_str().unwrap(),
+            "sqlite-dump-test",
             CancellationToken::new(),
+            None,
         )
         .await
         .expect("SQLite dump 导入失败");
@@ -1103,5 +1196,177 @@ mod tests {
 
         let pg_ddl = "CREATE TABLE \"public\".\"t\" (\n  \"id\" integer NOT NULL\n);";
         assert_eq!(ensure_trailing_semicolon(pg_ddl), pg_ddl);
+    }
+
+    #[test]
+    fn import_dump_input_and_progress_payload_serialize_in_camel_case() {
+        let without_qid: ImportDumpInput = serde_json::from_value(serde_json::json!({
+            "database": "main",
+            "schema": null,
+            "path": "/tmp/a.sql"
+        }))
+        .expect("缺省 queryId 应反序列化成功");
+        assert_eq!(without_qid.query_id, None);
+
+        let with_qid: ImportDumpInput = serde_json::from_value(serde_json::json!({
+            "database": "main",
+            "schema": null,
+            "path": "/tmp/a.sql",
+            "queryId": "dump-job-1"
+        }))
+        .expect("带 queryId 应反序列化成功");
+        assert_eq!(with_qid.query_id.as_deref(), Some("dump-job-1"));
+
+        let payload = DumpImportProgressPayload {
+            query_id: "dump-job-1".to_string(),
+            executed: 25,
+            bytes_read: 1024,
+            total_bytes: 4096,
+        };
+        let value = serde_json::to_value(&payload).expect("进度载荷序列化失败");
+        assert_eq!(value["queryId"], "dump-job-1");
+        assert_eq!(value["executed"], 25);
+        assert_eq!(value["bytesRead"], 1024);
+        assert_eq!(value["totalBytes"], 4096);
+    }
+
+    #[tokio::test]
+    async fn sqlite_import_dump_emits_progress_and_supports_midway_cancel() {
+        let dir = std::env::temp_dir().join(format!("tiny-sql-dump-progress-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("progress.db");
+        let dump_path = dir.join("batch.sql");
+
+        // 构造 60 条语句（1 条建表 + 59 条 INSERT），覆盖每 25 条与完成时的进度上报
+        let mut sql_content =
+            String::from("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\n");
+        for i in 1..=59 {
+            sql_content.push_str(&format!(
+                "INSERT INTO items (id, label) VALUES ({i}, 'row-{i}');\n"
+            ));
+        }
+        std::fs::write(&dump_path, &sql_content).unwrap();
+        let expected_bytes = sql_content.len() as u64;
+
+        let driver = db_driver::SqliteDriver::connect_with_settings(
+            db_path.to_str().unwrap(),
+            db_driver::SqliteConnectSettings {
+                create_if_missing: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("SQLite 建库失败");
+        let active = crate::state::ActiveDriver::Sqlite(driver);
+
+        // 1. 完整导入：进度事件包含 25、50 与最终 60，且字节数与 query_id 对齐
+        let mut events: Vec<DumpImportProgressPayload> = Vec::new();
+        let mut collect = |payload: DumpImportProgressPayload| {
+            events.push(payload);
+        };
+        let imported = run_import_dump(
+            &active,
+            "main",
+            None,
+            dump_path.to_str().unwrap(),
+            "import-full",
+            CancellationToken::new(),
+            Some(&mut collect),
+        )
+        .await
+        .expect("完整导入不应失败");
+        assert_eq!(imported.executed, 60);
+        assert_eq!(imported.failed_at, None);
+        assert!(
+            events.len() >= 3,
+            "60 条语句至少应上报 25/50/60 三次进度，实际: {events:?}"
+        );
+        assert!(events.iter().all(|e| e.query_id == "import-full"));
+        assert!(events.iter().all(|e| e.total_bytes == expected_bytes));
+        let executed_steps: Vec<usize> = events.iter().map(|e| e.executed).collect();
+        assert!(
+            executed_steps.contains(&25),
+            "应包含第 25 条进度点: {executed_steps:?}"
+        );
+        assert!(
+            executed_steps.contains(&50),
+            "应包含第 50 条进度点: {executed_steps:?}"
+        );
+        assert_eq!(events.last().map(|e| e.executed), Some(60));
+        assert_eq!(events.last().map(|e| e.bytes_read), Some(expected_bytes));
+
+        // 2. 中途取消：在第 25 条进度回调触发 cancel，立即返回 error.driver.query_cancelled 且停止后续写入
+        Driver::query(
+            &active,
+            "DROP TABLE items",
+            db_driver::QueryOptions {
+                row_limit: 10,
+                allow_write: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let cancel_token = CancellationToken::new();
+        let trigger_token = cancel_token.clone();
+        let mut cancelled_events: Vec<DumpImportProgressPayload> = Vec::new();
+        let mut cancel_on_25 = |payload: DumpImportProgressPayload| {
+            if payload.executed >= 25 {
+                trigger_token.cancel();
+            }
+            cancelled_events.push(payload);
+        };
+        let err = run_import_dump(
+            &active,
+            "main",
+            None,
+            dump_path.to_str().unwrap(),
+            "import-cancel",
+            cancel_token,
+            Some(&mut cancel_on_25),
+        )
+        .await
+        .expect_err("中途取消必须返回错误");
+        let err_json = serde_json::to_value(&err).unwrap();
+        assert_eq!(err_json["key"], "error.driver.query_cancelled");
+        assert!(
+            !cancelled_events.is_empty(),
+            "取消前应已收到第 25 条的进度回调"
+        );
+
+        let count_row = Driver::query(
+            &active,
+            "SELECT COUNT(*) FROM items",
+            db_driver::QueryOptions::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        // 1 条 CREATE TABLE + 24 条 INSERT = 共 25 条语句后立即中断
+        assert_eq!(count_row.rows[0][0].as_deref(), Some("24"));
+
+        // 3. 预取消 token 应立刻返回 QueryCancelled，不执行任何语句
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let pre_err = run_import_dump(
+            &active,
+            "main",
+            None,
+            dump_path.to_str().unwrap(),
+            "import-pre-cancel",
+            pre_cancelled,
+            None,
+        )
+        .await
+        .expect_err("预取消 token 必须立即返回错误");
+        assert_eq!(
+            serde_json::to_value(&pre_err).unwrap()["key"],
+            "error.driver.query_cancelled"
+        );
+
+        Driver::close(&active).await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

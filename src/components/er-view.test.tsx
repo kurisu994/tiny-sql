@@ -6,6 +6,7 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 import { invoke } from "@tauri-apps/api/core";
 
 import { ErView } from "@/components/er-view";
+import { buildErExportSvg } from "@/lib/er-export";
 import { metadataCache } from "@/lib/metadata-cache";
 import type { StoredConnection, TableOverview } from "@/lib/tauri-api";
 import { useSessionStore } from "@/stores/session-store";
@@ -146,5 +147,163 @@ describe("ErView", () => {
 
     fireEvent.click(screen.getByLabelText("切换关系清单"));
     expect(screen.getByLabelText("表与外键关系清单")).toBeInTheDocument();
+  });
+
+  it("支持开启「推断关联」虚线展示虚拟边并在关系清单标出「命名推断」", async () => {
+    const tablesWithoutFk: TableOverview[] = [
+      {
+        name: "users",
+        comment: null,
+        columns: [
+          { name: "id", dataType: "bigint", nullable: false, columnKey: "PRI", defaultValue: null, comment: null },
+        ],
+        constraints: [
+          { name: "PRIMARY", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+        ],
+      },
+      {
+        name: "posts",
+        comment: null,
+        columns: [
+          { name: "id", dataType: "bigint", nullable: false, columnKey: "PRI", defaultValue: null, comment: null },
+          { name: "user_id", dataType: "bigint", nullable: false, columnKey: "", defaultValue: null, comment: null },
+        ],
+        constraints: [
+          { name: "PRIMARY", constraintType: "PRIMARY KEY", columns: ["id"], reference: null },
+        ],
+      },
+    ];
+    vi.mocked(invoke).mockResolvedValueOnce(tablesWithoutFk);
+
+    const { container } = render(<ErView />);
+    await screen.findByTestId("er-entity-posts");
+
+    // 默认关闭推断关联：无连线
+    expect(container.querySelectorAll("[data-edge]")).toHaveLength(0);
+
+    // 开启「推断关联」：渲染虚线虚拟边，且关系抽屉显示「命名推断」徽章
+    fireEvent.click(screen.getByLabelText("显示命名推断关联"));
+    await waitFor(() =>
+      expect(container.querySelectorAll('[data-inferred="true"]')).toHaveLength(1),
+    );
+    const inferredPath = container.querySelector(
+      '[data-inferred="true"] path[stroke-dasharray]',
+    );
+    expect(inferredPath?.getAttribute("stroke-dasharray")).toBe("5 4");
+
+    fireEvent.click(screen.getByLabelText("切换关系清单"));
+    expect(screen.getByText("命名推断")).toBeInTheDocument();
+  });
+
+  it("提供导出按钮，且 buildErExportSvg 生成不依赖 CSS 变量的自包含 SVG", async () => {
+    render(<ErView />);
+    await screen.findByTestId("er-entity-orders");
+    expect(screen.getByRole("button", { name: "导出 ER 图" })).toBeEnabled();
+
+    const lightSvg = buildErExportSvg(
+      {
+        nodes: [
+          {
+            id: "users",
+            name: "users",
+            comment: null,
+            x: 40,
+            y: 40,
+            width: 220,
+            height: 80,
+            columns: [
+              {
+                name: "id",
+                dataType: "bigint",
+                nullable: false,
+                comment: null,
+                primary: true,
+                foreign: false,
+                unique: false,
+                indexed: false,
+              },
+            ],
+          },
+          {
+            id: "posts",
+            name: "posts",
+            comment: null,
+            x: 340,
+            y: 40,
+            width: 220,
+            height: 80,
+            columns: [
+              {
+                name: "user_id",
+                dataType: "bigint",
+                nullable: false,
+                comment: null,
+                primary: false,
+                foreign: false,
+                unique: false,
+                indexed: false,
+              },
+            ],
+          },
+        ],
+        edges: [
+          {
+            id: "inferred:posts.user_id->users.id",
+            from: "posts",
+            to: "users",
+            label: "推断",
+            fromColumns: ["user_id"],
+            toColumns: ["id"],
+            inferred: true,
+          },
+        ],
+        width: 640,
+        height: 240,
+      },
+      { dark: false },
+    );
+
+    expect(lightSvg).toContain("<svg");
+    expect(lightSvg).toContain("users");
+    expect(lightSvg).toContain("stroke-dasharray=\"5 4\"");
+    expect(lightSvg).not.toContain("var(--");
+
+    const darkSvg = buildErExportSvg(
+      { nodes: [], edges: [], width: 400, height: 200 },
+      { dark: true },
+    );
+    expect(darkSvg).toContain("#161618");
+    expect(darkSvg).not.toContain("var(--");
+
+    // 回归：等长中文表名（用户 / 订单）或特殊符号表名生成的 clipPath id 必须唯一
+    const cjkSvg = buildErExportSvg({
+      nodes: [
+        {
+          id: "用户",
+          name: "用户",
+          comment: null,
+          x: 20,
+          y: 20,
+          width: 200,
+          height: 80,
+          columns: [],
+        },
+        {
+          id: "订单",
+          name: "订单",
+          comment: null,
+          x: 260,
+          y: 20,
+          width: 200,
+          height: 120,
+          columns: [],
+        },
+      ],
+      edges: [],
+      width: 520,
+      height: 200,
+    });
+    const clipIds = [...cjkSvg.matchAll(/clipPath id="([^"]+)"/g)].map((m) => m[1]);
+    expect(clipIds).toEqual(["er-clip-0", "er-clip-1"]);
   });
 });

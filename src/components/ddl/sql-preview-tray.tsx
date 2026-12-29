@@ -100,7 +100,7 @@ export function SqlPreviewTray({
           <span>{title}</span>
           {invalid ? (
             <Badge variant="warning" size="xs">
-              待完善
+              待填写必填项
             </Badge>
           ) : dangerCount > 0 ? (
             <Badge variant="danger" size="xs" className="tabular-nums">

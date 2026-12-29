@@ -13,6 +13,7 @@ import {
   SquareIcon,
 } from "lucide-react";
 
+import { CompareQuickOpenBar } from "@/components/compare/compare-quick-open-bar";
 import { CompareTargetPicker } from "@/components/compare/compare-target-picker";
 import {
   EMPTY_SIDE_PICK,
@@ -54,6 +55,7 @@ import { useSessionStore } from "@/stores/session-store";
  */
 export function CompareView() {
   const openSessions = useSessionStore((s) => s.openSessions);
+  const activeConnection = useSessionStore((s) => s.activeConnection);
   const connections = useConnectionStore((s) => s.connections);
 
   const [compareMode, setCompareMode] = useState<CompareMode>("schema");
@@ -321,6 +323,22 @@ export function CompareView() {
   const counts = diff ? tableCounts(diff) : null;
   const pickersLocked = loading || syncExecuting || copyRunning;
 
+  // 兼容方言且尚未打开的已保存连接（仅供显式「快捷打开连接」按钮触发，严禁在 <select> 隐式打开）
+  const quickOpenCandidates = useMemo(() => {
+    const openIds = new Set(openSessions.map((item) => item.id));
+    const preferredDriver =
+      leftSession?.connection.driver ??
+      rightSession?.connection.driver ??
+      activeConnection?.driver ??
+      openSessions[0]?.connection.driver ??
+      null;
+    return connections.filter((conn) => {
+      if (openIds.has(conn.id)) return false;
+      if (preferredDriver && conn.driver !== preferredDriver) return false;
+      return true;
+    });
+  }, [activeConnection?.driver, connections, leftSession?.connection.driver, openSessions, rightSession?.connection.driver]);
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden bg-background p-3.5 text-xs">
       {/* 顶栏：三模式 Apple Segmented Control */}
@@ -405,6 +423,16 @@ export function CompareView() {
             onChangeLeft={handleChangeLeft}
             onChangeRight={handleChangeRight}
             onSwap={handleSwapSides}
+          />
+
+          <CompareQuickOpenBar
+            candidates={quickOpenCandidates}
+            disabled={pickersLocked}
+            onOpened={(conn) => {
+              setError(null);
+              setNotice(`已打开连接「${conn.name}」，可在上方选择器中直接选用。`);
+            }}
+            onError={setError}
           />
 
           {compareMode === "copy" ? (

@@ -130,12 +130,7 @@ export function MultiResultView({
           <div className="p-4">
             <div className="inline-flex max-w-2xl items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle px-3 py-2.5 text-xs text-danger-foreground">
               <AlertCircleIcon className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-              <span>
-                {translateError({
-                  key: current.outcome.key,
-                  line: current.outcome.line,
-                })}
-              </span>
+              <span>{translateError(current.outcome)}</span>
             </div>
           </div>
         ) : (

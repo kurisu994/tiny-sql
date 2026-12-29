@@ -8,6 +8,7 @@ import {
 import {
   confirmDiscardSessionChanges,
   confirmDiscardTabChanges,
+  confirmDiscardTabsChanges,
   confirmUnsavedChanges,
   summarizeUnsavedTabs,
 } from "@/components/shared/unsaved-changes";
@@ -186,6 +187,118 @@ describe("unsaved-changes 共享脏状态守卫（P0-06）", () => {
   it("无未保存改动时直接放行，不弹确认框", async () => {
     expect(await confirmUnsavedChanges(false)).toBe(true);
     expect(useConfirmStore.getState().current).toBeNull();
+  });
+
+  function sampleSqlTab(overrides: Partial<QueryTab> = {}): QueryTab {
+    return {
+      id: "t-sql",
+      title: "查询 1",
+      sqlText: "SELECT * FROM orders",
+      initialSql: "SELECT 1",
+      rowSet: null,
+      loadingData: false,
+      queryRunning: false,
+      currentQueryId: null,
+      queryErrorMsg: null,
+      selectedTable: null,
+      transaction: null,
+      browse: null,
+      multiResults: null,
+      activeResultIndex: 0,
+      lastErrorKey: null,
+      filePath: null,
+      lastExecutionMs: null,
+      ...overrides,
+    };
+  }
+
+  it("草稿自动落盘协同：会话切换忽略自由查询标签，但严格守护外部 SQL 文件、事务与运行中查询", async () => {
+    const scratchTab = sampleSqlTab({ id: "t-scratch", filePath: null });
+    const fileTab = sampleSqlTab({
+      id: "t-file",
+      title: "report.sql",
+      filePath: "/tmp/report.sql",
+    });
+
+    // 默认 includeScratchSqlTabs = true 计入自由查询标签
+    const defaultSummary = summarizeUnsavedTabs([scratchTab]);
+    expect(defaultSummary.hasChanges).toBe(true);
+    expect(defaultSummary.dirtySqlTabs).toBe(1);
+    expect(defaultSummary.reasons[0]).toContain("未保存的 SQL 标签页");
+
+    // includeScratchSqlTabs = false 忽略自由查询，仅计入外部 SQL 文件并区分文案
+    const sessionSummaryOnlyScratch = summarizeUnsavedTabs([scratchTab], {
+      includeScratchSqlTabs: false,
+    });
+    expect(sessionSummaryOnlyScratch.hasChanges).toBe(false);
+    expect(sessionSummaryOnlyScratch.dirtySqlTabs).toBe(0);
+
+    const sessionSummaryWithFile = summarizeUnsavedTabs([scratchTab, fileTab], {
+      includeScratchSqlTabs: false,
+    });
+    expect(sessionSummaryWithFile.hasChanges).toBe(true);
+    expect(sessionSummaryWithFile.dirtySqlTabs).toBe(1);
+    expect(sessionSummaryWithFile.reasons[0]).toContain("未保存的 SQL 文件标签页");
+
+    // confirmDiscardSessionChanges 对纯自由查询草稿直接放行，不弹红色丢弃警告
+    expect(
+      await confirmDiscardSessionChanges([scratchTab], {
+        actionLabel: "切换连接",
+      }),
+    ).toBe(true);
+    expect(useConfirmStore.getState().current).toBeNull();
+
+    // 对外部 SQL 文件未保存修改必须弹窗拦截
+    const fileDecision = confirmDiscardSessionChanges([scratchTab, fileTab], {
+      actionLabel: "断开连接",
+    });
+    expect(useConfirmStore.getState().current?.message).toContain(
+      "1 个未保存的 SQL 文件标签页",
+    );
+    useConfirmStore.getState().respond(false);
+    expect(await fileDecision).toBe(false);
+
+    // 对活跃事务与运行中查询依然严格拦截
+    const txTab = sampleSqlTab({
+      id: "t-tx",
+      sqlText: "SELECT 1",
+      initialSql: "SELECT 1",
+      transaction: { sessionId: "tx-1", inTransaction: true },
+    });
+    const txDecision = confirmDiscardSessionChanges([txTab], {
+      actionLabel: "断开连接",
+    });
+    expect(useConfirmStore.getState().current?.message).toContain("未提交的数据库事务");
+    useConfirmStore.getState().respond(false);
+    expect(await txDecision).toBe(false);
+
+    const runningTab = sampleSqlTab({
+      id: "t-run",
+      sqlText: "SELECT 1",
+      initialSql: "SELECT 1",
+      queryRunning: true,
+    });
+    const runDecision = confirmDiscardSessionChanges([runningTab], {
+      actionLabel: "断开连接",
+    });
+    expect(useConfirmStore.getState().current?.message).toContain("正在执行的查询");
+    useConfirmStore.getState().respond(false);
+    expect(await runDecision).toBe(false);
+
+    // 关闭单标签与批量关闭标签仍对自由查询草稿弹确认框（关闭后会移出草稿）
+    const closeSingle = confirmDiscardTabChanges(scratchTab, {
+      actionLabel: "关闭标签页",
+    });
+    expect(useConfirmStore.getState().current?.message).toContain("1 个未保存的 SQL 标签页");
+    useConfirmStore.getState().respond(false);
+    expect(await closeSingle).toBe(false);
+
+    const closeBatch = confirmDiscardTabsChanges([scratchTab], {
+      actionLabel: "关闭其他标签页",
+    });
+    expect(useConfirmStore.getState().current?.message).toContain("1 个未保存的 SQL 标签页");
+    useConfirmStore.getState().respond(true);
+    expect(await closeBatch).toBe(true);
   });
 });
 

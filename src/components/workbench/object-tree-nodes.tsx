@@ -13,6 +13,10 @@ import {
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import {
+  ColumnContextMenu,
+  TableContextMenu,
+} from "@/components/workbench/object-context-menu";
 import type {
   ColumnMeta,
   ConstraintMeta,
@@ -21,6 +25,13 @@ import type {
   TriggerMeta,
 } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
+
+/** 对象树右键动作绑定的表作用域 */
+export interface TableActionTarget {
+  database: string;
+  schema: string | null;
+  table: string;
+}
 
 /** 当前活跃表作用域（用于跨库/跨 Schema 同名表精准高亮） */
 export interface ActiveTableScope {
@@ -41,11 +52,25 @@ export interface TableTreeListProps {
   activeTableScope: ActiveTableScope;
   databaseName: string;
   schemaName: string | null;
+  /** 连接是否处于应用只读模式（决定右键菜单是否展示结构写操作） */
+  readOnly?: boolean;
   onToggleColumns: (table: string) => Promise<void>;
   onSelectTable: (
     table: string,
     target: { database: string; schema: string | null },
   ) => Promise<void>;
+  /** 右键生成 SELECT 查询 */
+  onGenerateSelect?: (target: TableActionTarget) => void;
+  /** 右键修改表结构 */
+  onAlterTable?: (target: TableActionTarget) => void;
+  /** 右键设计索引 */
+  onDesignIndexes?: (target: TableActionTarget) => void;
+  /** 右键复制为新表 */
+  onCloneTable?: (target: TableActionTarget) => void;
+  /** 列节点右键按该列筛选浏览 */
+  onFilterByColumn?: (target: TableActionTarget & { column: string }) => void;
+  /** 复制对象名称 */
+  onCopyObjectName?: (name: string, label: string) => void;
   indentClass: string;
   columnIndentClass: string;
 }
@@ -68,8 +93,15 @@ export function TableTreeList({
   activeTableScope,
   databaseName,
   schemaName,
+  readOnly = false,
   onToggleColumns,
   onSelectTable,
+  onGenerateSelect,
+  onAlterTable,
+  onDesignIndexes,
+  onCloneTable,
+  onFilterByColumn,
+  onCopyObjectName,
   indentClass,
   columnIndentClass,
 }: TableTreeListProps) {
@@ -95,77 +127,127 @@ export function TableTreeList({
           (schemaName === null ||
             activeTableScope.schema === null ||
             activeTableScope.schema === schemaName);
+        const tableTarget: TableActionTarget = {
+          database: databaseName,
+          schema: schemaName,
+          table: table.name,
+        };
 
         return (
           <li key={table.name}>
-            <div
-              className={cn(
-                "flex min-w-0 items-center gap-0.5 rounded-lg py-0.5 pr-1.5 text-xs transition-colors",
-                indentClass,
-                isSelected
-                  ? "bg-primary-subtle font-medium text-primary dark:text-primary-accent"
-                  : "text-sidebar-foreground/85 hover:bg-sidebar-accent/70",
-              )}
+            <TableContextMenu
+              table={table.name}
+              isView={isView}
+              isExpanded={isExpanded}
+              readOnly={readOnly}
+              onBrowse={() =>
+                void onSelectTable(table.name, {
+                  database: databaseName,
+                  schema: schemaName,
+                })
+              }
+              onGenerateSelect={() => onGenerateSelect?.(tableTarget)}
+              onToggleColumns={() => void onToggleColumns(table.name)}
+              onAlterTable={
+                onAlterTable ? () => onAlterTable(tableTarget) : undefined
+              }
+              onDesignIndexes={
+                onDesignIndexes
+                  ? () => onDesignIndexes(tableTarget)
+                  : undefined
+              }
+              onCloneTable={
+                onCloneTable ? () => onCloneTable(tableTarget) : undefined
+              }
+              onCopyName={() =>
+                onCopyObjectName
+                  ? onCopyObjectName(table.name, "表名")
+                  : void navigator.clipboard?.writeText(table.name)
+              }
             >
-              <button
-                type="button"
-                onClick={() => void onToggleColumns(table.name)}
-                aria-label={`${isExpanded ? "收起" : "展开"} ${table.name} 的列`}
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+              <div
+                className={cn(
+                  "flex min-w-0 items-center gap-0.5 rounded-lg py-0.5 pr-1.5 text-xs transition-colors",
+                  indentClass,
+                  isSelected
+                    ? "bg-primary-subtle font-medium text-primary dark:text-primary-accent"
+                    : "text-sidebar-foreground/85 hover:bg-sidebar-accent/70",
+                )}
               >
-                <ChevronRightIcon
-                  className={cn(
-                    "size-3 transition-transform duration-120",
-                    isExpanded && "rotate-90",
+                <button
+                  type="button"
+                  onClick={() => void onToggleColumns(table.name)}
+                  aria-label={`${isExpanded ? "收起" : "展开"} ${table.name} 的列`}
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+                >
+                  <ChevronRightIcon
+                    className={cn(
+                      "size-3 transition-transform duration-120",
+                      isExpanded && "rotate-90",
+                    )}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onSelectTable(table.name, {
+                      database: databaseName,
+                      schema: schemaName,
+                    })
+                  }
+                  title={table.comment ?? table.name}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
+                >
+                  {isView ? (
+                    <EyeIcon
+                      className={cn(
+                        "size-3.5 shrink-0",
+                        isSelected ? "text-primary-accent" : "text-muted-foreground",
+                      )}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Table2Icon
+                      className={cn(
+                        "size-3.5 shrink-0",
+                        isSelected ? "text-primary-accent" : "text-muted-foreground",
+                      )}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
                   )}
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void onSelectTable(table.name, {
-                    database: databaseName,
-                    schema: schemaName,
-                  })
-                }
-                title={table.comment ?? table.name}
-                className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
-              >
-                {isView ? (
-                  <EyeIcon
-                    className={cn(
-                      "size-3.5 shrink-0",
-                      isSelected ? "text-primary-accent" : "text-muted-foreground",
-                    )}
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <Table2Icon
-                    className={cn(
-                      "size-3.5 shrink-0",
-                      isSelected ? "text-primary-accent" : "text-muted-foreground",
-                    )}
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                  />
-                )}
-                <span className="min-w-0 flex-1 truncate">{table.name}</span>
-                {isView && (
-                  <Badge variant="muted" size="xs">
-                    VIEW
-                  </Badge>
-                )}
-              </button>
-            </div>
+                  <span className="min-w-0 flex-1 truncate">{table.name}</span>
+                  {isView && (
+                    <Badge variant="muted" size="xs">
+                      VIEW
+                    </Badge>
+                  )}
+                </button>
+              </div>
+            </TableContextMenu>
             {isExpanded && (
               <>
                 <ColumnTreeList
                   columns={columns}
                   loading={loadingColumns}
                   indentClass={columnIndentClass}
+                  onFilterByColumn={
+                    onFilterByColumn
+                      ? (columnName) =>
+                          onFilterByColumn({
+                            ...tableTarget,
+                            column: columnName,
+                          })
+                      : undefined
+                  }
+                  onCopyColumnName={(columnName) =>
+                    onCopyObjectName
+                      ? onCopyObjectName(columnName, "列名")
+                      : void navigator.clipboard?.writeText(columnName)
+                  }
                 />
                 {!loadingColumns && (
                   <>
@@ -196,10 +278,14 @@ function ColumnTreeList({
   columns,
   loading,
   indentClass,
+  onFilterByColumn,
+  onCopyColumnName,
 }: {
   columns: ColumnMeta[];
   loading: boolean;
   indentClass: string;
+  onFilterByColumn?: (columnName: string) => void;
+  onCopyColumnName: (columnName: string) => void;
 }) {
   if (loading) {
     return (
@@ -220,63 +306,69 @@ function ColumnTreeList({
       {columns.map((column) => {
         const isPrimary = column.columnKey.toUpperCase() === "PRI";
         return (
-          <li
+          <ColumnContextMenu
             key={column.name}
-            className={cn(
-              "rounded-md py-1 pr-2 text-[11px] text-muted-foreground",
-              indentClass,
-            )}
+            column={column.name}
+            onFilterBrowse={() => onFilterByColumn?.(column.name)}
+            onCopyName={() => onCopyColumnName(column.name)}
           >
-            <div className="flex min-w-0 items-center gap-1.5">
-              {isPrimary ? (
-                <KeyRoundIcon
-                  className="size-3 shrink-0 text-warning"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
-              ) : (
-                <Columns3Icon
-                  className="size-3 shrink-0 opacity-70"
-                  strokeWidth={1.75}
-                  aria-hidden="true"
-                />
+            <li
+              className={cn(
+                "rounded-md py-1 pr-2 text-[11px] text-muted-foreground transition-colors hover:bg-sidebar-accent/55",
+                indentClass,
               )}
-              <span className="min-w-0 truncate font-medium text-foreground">
-                {column.name}
-              </span>
-              {column.columnKey && (
-                <Badge
-                  variant={isPrimary ? "warning" : "muted"}
-                  size="xs"
-                  className="font-mono text-[9px]"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                {isPrimary ? (
+                  <KeyRoundIcon
+                    className="size-3 shrink-0 text-warning"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Columns3Icon
+                    className="size-3 shrink-0 opacity-70"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="min-w-0 truncate font-medium text-foreground">
+                  {column.name}
+                </span>
+                {column.columnKey && (
+                  <Badge
+                    variant={isPrimary ? "warning" : "muted"}
+                    size="xs"
+                    className="font-mono text-[9px]"
+                  >
+                    {column.columnKey}
+                  </Badge>
+                )}
+              </div>
+              <div className="ml-4.5 flex flex-wrap gap-x-2 font-mono text-[10px] leading-4 text-muted-foreground">
+                <span title="列类型">{column.dataType}</span>
+                <span title="是否允许 NULL">
+                  {column.nullable ? "NULL" : "NOT NULL"}
+                </span>
+              </div>
+              {column.defaultValue !== null && (
+                <p
+                  className="ml-4.5 truncate font-mono text-[10px] leading-4 text-muted-foreground/90"
+                  title={column.defaultValue}
                 >
-                  {column.columnKey}
-                </Badge>
+                  默认 {column.defaultValue}
+                </p>
               )}
-            </div>
-            <div className="ml-4.5 flex flex-wrap gap-x-2 font-mono text-[10px] leading-4 text-muted-foreground">
-              <span title="列类型">{column.dataType}</span>
-              <span title="是否允许 NULL">
-                {column.nullable ? "NULL" : "NOT NULL"}
-              </span>
-            </div>
-            {column.defaultValue !== null && (
-              <p
-                className="ml-4.5 truncate font-mono text-[10px] leading-4 text-muted-foreground/90"
-                title={column.defaultValue}
-              >
-                默认 {column.defaultValue}
-              </p>
-            )}
-            {column.comment && (
-              <p
-                className="ml-4.5 line-clamp-2 text-[10px] leading-4 text-muted-foreground/85"
-                title={column.comment}
-              >
-                {column.comment}
-              </p>
-            )}
-          </li>
+              {column.comment && (
+                <p
+                  className="ml-4.5 line-clamp-2 text-[10px] leading-4 text-muted-foreground/85"
+                  title={column.comment}
+                >
+                  {column.comment}
+                </p>
+              )}
+            </li>
+          </ColumnContextMenu>
         );
       })}
     </ul>

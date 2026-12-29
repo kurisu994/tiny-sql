@@ -2,6 +2,7 @@
 
 import {
   AlertCircleIcon,
+  Clock3Icon,
   DatabaseIcon,
   Loader2Icon,
   SparklesIcon,
@@ -21,6 +22,7 @@ import { QueryActionBar } from "@/components/workbench/query-action-bar";
 import { extractTargetTableFromSql } from "@/lib/grid-copy";
 import type { AiAssistMode, AiTableSchema } from "@/lib/api/ai";
 import type { ExplainNode } from "@/lib/explain";
+import { formatQueryDurationMs } from "@/lib/session-ux-helpers";
 import type {
   ColumnMeta,
   ExportFormat,
@@ -39,6 +41,16 @@ import {
 export interface WorkbenchStatusNotice {
   text: string;
   tone: "info" | "success" | "warning" | "error";
+}
+
+/** 底部状态栏展示的 SQL Dump 流式导入实时进度 */
+export interface DumpImportProgressState {
+  queryId: string;
+  executed: number;
+  bytesRead: number;
+  totalBytes: number;
+  /** 0~100 百分比；总字节未知时为 null */
+  percent: number | null;
 }
 
 export interface QueryPaneProps {
@@ -60,6 +72,9 @@ export interface QueryPaneProps {
   explainSummary: string | null;
   formatting: boolean;
   exporting: boolean;
+  /** SQL dump 流式导入实时进度（非空时在底部状态栏展示进度与取消按钮） */
+  dumpImportProgress?: DumpImportProgressState | null;
+  onCancelImportDump?: () => void;
   statusNotice: WorkbenchStatusNotice | null;
   onDismissNotice: () => void;
   onSqlChange: (sql: string) => void;
@@ -105,6 +120,8 @@ export function QueryPane({
   explainSummary,
   formatting,
   exporting,
+  dumpImportProgress = null,
+  onCancelImportDump,
   statusNotice,
   onDismissNotice,
   onSqlChange,
@@ -137,6 +154,24 @@ export function QueryPane({
     schema: boundSchema,
     table: boundTable,
   });
+
+  // 为自由查询标签构造紧凑的行数与执行耗时摘要（启用 tabular-nums）
+  const queryMetricsText = (() => {
+    if (!activeTab || activeTab.browse) return null;
+    const durationText =
+      activeTab.lastExecutionMs != null
+        ? formatQueryDurationMs(activeTab.lastExecutionMs)
+        : null;
+    if (activeTab.multiResults && activeTab.multiResults.length > 0) {
+      const countText = `共 ${activeTab.multiResults.length} 条`;
+      return durationText ? `${countText} · ${durationText}` : countText;
+    }
+    if (activeTab.rowSet) {
+      const rowText = `${activeTab.rowSet.rows.length}${activeTab.rowSet.truncated ? "+" : ""} 行`;
+      return durationText ? `${rowText} · ${durationText}` : rowText;
+    }
+    return null;
+  })();
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -307,7 +342,7 @@ export function QueryPane({
         )}
       </div>
 
-      {/* 常驻 24px 底部状态栏：左展示实际会话目标，右就近承接操作反馈 */}
+      {/* 常驻 24px 底部状态栏：左展示实际会话目标，右就近承接导入进度、查询耗时摘要与操作反馈 */}
       <footer className="flex h-6 shrink-0 items-center justify-between gap-3 border-t border-border bg-sidebar/70 px-3 text-[11px] text-muted-foreground">
         <div className="flex min-w-0 items-center gap-1.5">
           <DatabaseIcon
@@ -324,28 +359,73 @@ export function QueryPane({
           </span>
         </div>
 
-        {statusNotice && (
-          <div
-            role={statusNotice.tone === "error" ? "alert" : "status"}
-            aria-live={statusNotice.tone === "error" ? "assertive" : "polite"}
-            className={cn(
-              "flex min-w-0 items-center gap-1.5 truncate",
-              statusNotice.tone === "error" && "text-danger-foreground",
-              statusNotice.tone === "warning" && "text-warning-foreground",
-              statusNotice.tone === "success" && "text-success-foreground",
-            )}
-          >
-            <span className="truncate">{statusNotice.text}</span>
-            <button
-              type="button"
-              onClick={onDismissNotice}
-              aria-label="关闭状态提示"
-              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+        <div className="flex min-w-0 shrink-0 items-center gap-2.5">
+          {dumpImportProgress ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2 text-primary-accent"
             >
-              <XIcon className="size-2.5" strokeWidth={2} />
-            </button>
-          </div>
-        )}
+              <Loader2Icon
+                className="size-3 shrink-0 animate-spin"
+                strokeWidth={2}
+                aria-hidden="true"
+              />
+              <span className="truncate font-mono tabular-nums">
+                正在导入 SQL：已执行 {dumpImportProgress.executed} 条
+                {dumpImportProgress.percent !== null
+                  ? ` · ${dumpImportProgress.percent}%`
+                  : ""}
+              </span>
+              {onCancelImportDump && (
+                <button
+                  type="button"
+                  onClick={onCancelImportDump}
+                  className="inline-flex h-4 shrink-0 items-center rounded border border-border bg-background/80 px-1.5 text-[10px] font-medium text-foreground transition-colors hover:bg-danger-subtle hover:text-danger-foreground"
+                >
+                  取消导入
+                </button>
+              )}
+            </div>
+          ) : (
+            queryMetricsText && (
+              <span
+                data-slot="query-metrics"
+                className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums"
+              >
+                <Clock3Icon
+                  className="size-3 shrink-0 opacity-70"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <span>{queryMetricsText}</span>
+              </span>
+            )
+          )}
+
+          {statusNotice && (
+            <div
+              role={statusNotice.tone === "error" ? "alert" : "status"}
+              aria-live={statusNotice.tone === "error" ? "assertive" : "polite"}
+              className={cn(
+                "flex min-w-0 max-w-96 items-center gap-1.5 truncate",
+                statusNotice.tone === "error" && "text-danger-foreground",
+                statusNotice.tone === "warning" && "text-warning-foreground",
+                statusNotice.tone === "success" && "text-success-foreground",
+              )}
+            >
+              <span className="truncate">{statusNotice.text}</span>
+              <button
+                type="button"
+                onClick={onDismissNotice}
+                aria-label="关闭状态提示"
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <XIcon className="size-2.5" strokeWidth={2} />
+              </button>
+            </div>
+          )}
+        </div>
       </footer>
     </div>
   );

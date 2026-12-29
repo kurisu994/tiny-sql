@@ -20,6 +20,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { connectionEnv, envLabel, isReadOnly } from "@/lib/connection-meta";
+import { sortQuickConnections } from "@/lib/session-ux-helpers";
 import {
   driverLabel,
   isFileBasedDriver,
@@ -70,8 +71,8 @@ export function WelcomeStage({
   });
   const settingsKey = formatShortcut(APP_SHORTCUTS.openSettings, { isMac });
 
-  // 优先展示最近使用或排在前面的前 4 条连接，方便单手直连
-  const quickConnections = connections.slice(0, 4);
+  // 优先按最近使用时间（lastUsedAt）倒序展示前 4 条，无使用记录的保持原顺序
+  const quickConnections = sortQuickConnections(connections, 4);
 
   if (loading && connections.length === 0) {
     return (

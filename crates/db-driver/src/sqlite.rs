@@ -199,9 +199,10 @@ impl SqliteDriver {
                     String::new()
                 },
                 name: column.name.clone(),
-                // 无声明类型的列（如 rowid 别名的表达式列）统一显示 BLOB 亲和性
+                // 无声明类型的列（如视图计算列、表达式列或未指定类型的普通列）显示为 ANY，
+                // 避免误导为 BLOB；运行时行数据仍按 ValueRef 真实类型动态解码。
                 data_type: if column.data_type.is_empty() {
-                    "BLOB".to_string()
+                    "ANY".to_string()
                 } else {
                     column.data_type.clone()
                 },
@@ -716,10 +717,11 @@ impl SqliteDriver {
                 }
                 Err(error) => {
                     rollback_or_close(&mut conn).await;
-                    return Err(DriverError::EditApplyFailed {
-                        index,
-                        detail: error.to_string(),
-                    });
+                    let detail = match error {
+                        DriverError::QueryFailed(detail) => detail,
+                        other => other.to_string(),
+                    };
+                    return Err(DriverError::EditApplyFailed { index, detail });
                 }
             };
             // UPDATE / DELETE 期望恰好命中 1 行：0 行即他端并发改动，>1 行说明
@@ -788,10 +790,11 @@ impl SqliteDriver {
                 }
                 Err(error) if transactional => {
                     rollback_or_close(&mut conn).await;
-                    return Err(DriverError::EditApplyFailed {
-                        index,
-                        detail: error.to_string(),
-                    });
+                    let detail = match error {
+                        DriverError::QueryFailed(detail) => detail,
+                        other => other.to_string(),
+                    };
+                    return Err(DriverError::EditApplyFailed { index, detail });
                 }
                 Err(_) => failed_rows.push(index),
             }

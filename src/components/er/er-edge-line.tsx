@@ -2,10 +2,11 @@
 
 import { memo } from "react";
 
-import { computeErPortY, type ErEdge, type ErNode } from "@/lib/schema-er";
+import type { ErVisualEdge } from "@/lib/er-virtual-relations";
+import { computeErPortY, type ErNode } from "@/lib/schema-er";
 
 export interface ErEdgeLineProps {
-  edge: ErEdge;
+  edge: ErVisualEdge;
   from: ErNode | undefined;
   to: ErNode | undefined;
   collapsed: boolean;
@@ -33,13 +34,17 @@ export const ErEdgeLine = memo(function ErEdgeLine({
 }: ErEdgeLineProps) {
   if (!from || !to) return null;
 
+  const isInferred = Boolean(edge.inferred);
   const stroke = active
     ? "var(--primary-accent)"
     : connected
       ? "var(--info)"
-      : "var(--muted-foreground)";
+      : isInferred
+        ? "var(--info)"
+        : "var(--muted-foreground)";
   const strokeWidth = active ? 2.2 : connected ? 1.7 : 1.2;
-  const opacity = dimmed ? 0.16 : active || connected ? 1 : 0.62;
+  const strokeDasharray = isInferred ? "5 4" : undefined;
+  const opacity = dimmed ? 0.16 : active || connected ? 1 : isInferred ? 0.72 : 0.62;
 
   if (from.id === to.id) {
     // 自引用外键：从卡片右侧绕回右侧
@@ -51,6 +56,7 @@ export const ErEdgeLine = memo(function ErEdgeLine({
     return (
       <g
         data-edge={edge.id}
+        data-inferred={isInferred ? "true" : undefined}
         opacity={opacity}
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => {
@@ -58,7 +64,13 @@ export const ErEdgeLine = memo(function ErEdgeLine({
           onSelect(edge.id);
         }}
       >
-        <path d={d} fill="none" stroke={stroke} strokeWidth={strokeWidth} />
+        <path
+          d={d}
+          fill="none"
+          stroke={stroke}
+          strokeWidth={strokeWidth}
+          strokeDasharray={strokeDasharray}
+        />
         <path
           d={d}
           fill="none"
@@ -119,6 +131,7 @@ export const ErEdgeLine = memo(function ErEdgeLine({
   return (
     <g
       data-edge={edge.id}
+      data-inferred={isInferred ? "true" : undefined}
       opacity={opacity}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => {
@@ -126,7 +139,13 @@ export const ErEdgeLine = memo(function ErEdgeLine({
         onSelect(edge.id);
       }}
     >
-      <path d={d} fill="none" stroke={stroke} strokeWidth={strokeWidth} />
+      <path
+        d={d}
+        fill="none"
+        stroke={stroke}
+        strokeWidth={strokeWidth}
+        strokeDasharray={strokeDasharray}
+      />
       <path
         d={d}
         fill="none"

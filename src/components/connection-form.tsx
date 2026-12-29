@@ -34,6 +34,7 @@ import {
   normalizeGroupName,
 } from "@/lib/connection-groups";
 import { envLabel, isReadOnly } from "@/lib/connection-meta";
+import type { ParsedConnectionUri } from "@/lib/connection-uri";
 import {
   connectionApi,
   driverLabel,
@@ -89,7 +90,7 @@ const DEFAULT_ADVANCED: AdvancedConfig = {
   connectTimeoutSeconds: 30,
   readTimeoutEnabled: false,
   readTimeoutSeconds: 30,
-  writeTimeoutEnabled: true,
+  writeTimeoutEnabled: false,
   writeTimeoutSeconds: 30,
   compressionEnabled: false,
   autoConnect: false,
@@ -222,6 +223,23 @@ export function ConnectionForm({
           ? nextDefaults.user
           : current.user,
     }));
+    invalidateTest();
+  };
+
+  const applyParsedUri = (parsed: ParsedConnectionUri) => {
+    setDriver(parsed.driver);
+    setForm((current) => ({
+      ...current,
+      name: current.name.trim() ? current.name : (parsed.suggestedName ?? current.name),
+      host: parsed.host,
+      port: parsed.port,
+      user: parsed.user,
+      password: parsed.password,
+      database: parsed.database,
+    }));
+    if (parsed.sslMode) {
+      setSsl((current) => ({ ...current, mode: parsed.sslMode! }));
+    }
     invalidateTest();
   };
 
@@ -391,6 +409,8 @@ export function ConnectionForm({
             onDriverChange={changeDriver}
             form={form}
             onFieldChange={setField}
+            onApplyParsedUri={applyParsedUri}
+            isNew={!editing}
             onPickDatabaseFile={() => void pickDatabaseFile()}
             group={group}
             onGroupChange={setGroup}

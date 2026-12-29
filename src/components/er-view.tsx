@@ -8,6 +8,15 @@ import { ErEntityCard } from "@/components/er/er-entity-card";
 import { ErRelationsDrawer } from "@/components/er/er-relations-drawer";
 import { useErViewport, type Point } from "@/components/er/use-er-viewport";
 import { createOperationTarget } from "@/components/shared/operation-target";
+import {
+  buildErExportSvg,
+  downloadErSvg,
+  exportErPng,
+} from "@/lib/er-export";
+import {
+  inferVirtualErEdges,
+  type ErVisualEdge,
+} from "@/lib/er-virtual-relations";
 import { metadataCache } from "@/lib/metadata-cache";
 import {
   buildErGraph,
@@ -42,11 +51,14 @@ export function ErView() {
   const [unparsed, setUnparsed] = useState<string[]>([]);
   const [filter, setFilter] = useState("");
   const [hideIsolated, setHideIsolated] = useState(false);
+  const [showInferred, setShowInferred] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [moved, setMoved] = useState<Record<string, Point>>({});
+  const [exporting, setExporting] = useState(false);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
   /** 手动刷新计数：+1 表示失效缓存重新拉取库结构 */
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -107,6 +119,7 @@ export function ErView() {
         setMoved({});
         setSelected(null);
         setSelectedEdge(null);
+        setExportMsg(null);
         setCollapsed(graph.nodes.length > COLLAPSE_THRESHOLD);
       } catch (e) {
         if (!cancelled) setError(translateError(e));
@@ -119,14 +132,24 @@ export function ErView() {
     };
   }, [openId, activeConnection, selectedDb, selectedSchema, reloadKey]);
 
+  const inferredEdges = useMemo<ErVisualEdge[]>(
+    () => (showInferred ? inferVirtualErEdges(nodes, edges) : []),
+    [showInferred, nodes, edges],
+  );
+
+  const allEdges = useMemo<ErVisualEdge[]>(
+    () => (inferredEdges.length > 0 ? [...edges, ...inferredEdges] : edges),
+    [edges, inferredEdges],
+  );
+
   const related = useMemo(() => {
     const names = new Set<string>();
-    for (const edge of edges) {
+    for (const edge of allEdges) {
       names.add(edge.from);
       names.add(edge.to);
     }
     return names;
-  }, [edges]);
+  }, [allEdges]);
 
   const layout = useMemo(() => {
     const keyword = filter.trim().toLowerCase();
@@ -136,9 +159,10 @@ export function ErView() {
       return true;
     });
     const ids = new Set(visible.map((node) => node.id));
-    const keptEdges = edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to));
-    return layoutErGraph(visible, keptEdges, { collapsed });
-  }, [nodes, edges, filter, hideIsolated, collapsed, related]);
+    const keptEdges = allEdges.filter((edge) => ids.has(edge.from) && ids.has(edge.to));
+    const computed = layoutErGraph(visible, keptEdges, { collapsed });
+    return { ...computed, edges: keptEdges };
+  }, [nodes, allEdges, filter, hideIsolated, collapsed, related]);
 
   const graph = useMemo(() => {
     const placed = layout.nodes.map((node) => {
@@ -257,6 +281,56 @@ export function ErView() {
     [graph.edges, nodeById, viewport],
   );
 
+  const visibleInferredEdgeCount = useMemo(
+    () => graph.edges.filter((edge) => edge.inferred).length,
+    [graph.edges],
+  );
+
+  const exportFileStem = useMemo(() => {
+    const scope = [selectedDb, activeSchema].filter(Boolean).join("-");
+    return scope ? `er-${scope}` : "er-diagram";
+  }, [activeSchema, selectedDb]);
+
+  useEffect(() => {
+    if (!exportMsg) return;
+    const timer = setTimeout(() => setExportMsg(null), 2400);
+    return () => clearTimeout(timer);
+  }, [exportMsg]);
+
+  const handleExportSvg = useCallback(() => {
+    if (graph.nodes.length === 0) return;
+    const isDark =
+      typeof document !== "undefined" &&
+      document.documentElement.classList.contains("dark");
+    try {
+      const svg = buildErExportSvg(graph, { collapsed, dark: isDark });
+      downloadErSvg(svg, `${exportFileStem}.svg`);
+      setExportMsg("已导出 SVG");
+    } catch {
+      setExportMsg("导出 SVG 失败");
+    }
+  }, [collapsed, exportFileStem, graph]);
+
+  const handleExportPng = useCallback(() => {
+    if (graph.nodes.length === 0 || exporting) return;
+    const isDark =
+      typeof document !== "undefined" &&
+      document.documentElement.classList.contains("dark");
+    setExporting(true);
+    setExportMsg(null);
+    const svg = buildErExportSvg(graph, { collapsed, dark: isDark });
+    void exportErPng(svg, graph.width, graph.height, `${exportFileStem}.png`)
+      .then(() => {
+        setExportMsg("已导出 PNG");
+      })
+      .catch(() => {
+        setExportMsg("导出 PNG 失败");
+      })
+      .finally(() => {
+        setExporting(false);
+      });
+  }, [collapsed, exportFileStem, exporting, graph]);
+
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background text-xs">
       <div
@@ -322,6 +396,8 @@ export function ErView() {
           onFilterChange={setFilter}
           hideIsolated={hideIsolated}
           onHideIsolatedChange={setHideIsolated}
+          showInferred={showInferred}
+          onShowInferredChange={setShowInferred}
           drawerOpen={drawerOpen}
           onToggleDrawer={() => setDrawerOpen((v) => !v)}
           scopeTarget={scopeTarget}
@@ -331,8 +407,13 @@ export function ErView() {
           totalNodes={nodes.length}
           visibleNodeCount={graph.nodes.length}
           visibleEdgeCount={graph.edges.length}
+          visibleInferredEdgeCount={visibleInferredEdgeCount}
           unparsed={unparsed}
           collapsed={collapsed}
+          exporting={exporting}
+          exportMsg={exportMsg}
+          onExportSvg={handleExportSvg}
+          onExportPng={handleExportPng}
           onReload={() => setReloadKey((n) => n + 1)}
           onToggleCollapse={() => {
             setCollapsed((v) => !v);

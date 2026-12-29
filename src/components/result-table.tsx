@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
   ArrowDownIcon,
@@ -19,6 +19,10 @@ import { Virtuoso } from "react-virtuoso";
 
 import { CellInspector } from "@/components/grid/cell-inspector";
 import { GridCellValue } from "@/components/grid/cell-value";
+import {
+  CopySelectionMenu,
+  type GridCopyFormat,
+} from "@/components/grid/copy-selection-menu";
 import { useRowSelection } from "@/components/grid/use-row-selection";
 import { QuickChartPanel } from "@/components/quick-chart-panel";
 import {
@@ -53,14 +57,55 @@ interface CellCoords {
   ci: number;
 }
 
-type CopyFormat = "json" | "markdown" | "insert";
+/** 轻量客户端排序状态（仅在未提供外部 onSort 时生效） */
+interface ClientSortState {
+  columnIndex: number;
+  column: string;
+  descending: boolean;
+}
+
+const NUMERIC_LITERAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** 比较两个网格单元格值：纯数字按数值序，其余按本地字典序，NULL 始终排末尾 */
+function compareGridValues(
+  a: string | null,
+  b: string | null,
+  descending: boolean,
+): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+
+  const trimA = a.trim();
+  const trimB = b.trim();
+  let cmp: number;
+  if (NUMERIC_LITERAL_RE.test(trimA) && NUMERIC_LITERAL_RE.test(trimB)) {
+    const numA = Number(trimA);
+    const numB = Number(trimB);
+    cmp =
+      Number.isFinite(numA) && Number.isFinite(numB)
+        ? numA - numB
+        : a.localeCompare(b);
+  } else {
+    cmp = a.localeCompare(b);
+  }
+  return descending ? -cmp : cmp;
+}
+
+/** 双击只读单元格时回调载荷 */
+export interface ResultTableCellDoubleClickInfo {
+  ri: number;
+  ci: number;
+  column: string;
+  value: string | null;
+}
 
 /** ResultTable 公开属性契约（与 schema-browser.tsx 保持完全向后兼容） */
 export interface ResultTableProps {
   rowSet: RowSet;
   connectionId: string;
   truncated?: boolean;
-  /** 当前排序（FR-242）；与 onSort 同时提供时列头可点击切换 */
+  /** 当前排序（FR-242）；与 onSort 同时提供时走服务端排序，否则启用轻量客户端排序 */
   sort?: { column: string; descending: boolean } | null;
   onSort?: (column: string) => void;
   constraints?: ConstraintMeta[];
@@ -68,6 +113,8 @@ export interface ResultTableProps {
     table: string,
     filters: { column: string; value: string }[],
   ) => void;
+  /** 双击单元格后的可选外部回调（如 BrowseView 只读浏览编辑引导） */
+  onCellDoubleClick?: (info: ResultTableCellDoubleClickInfo) => void;
   /** 仅 SQL 查询结果启用「图表」切换；表数据浏览模式保持 false */
   showChartToggle?: boolean;
   /** 当前连接数据库方言（用于 INSERT 语句转义；缺省按 mysql 处理） */
@@ -96,6 +143,7 @@ export function ResultTable({
   onSort,
   constraints,
   onOpenForeignKey,
+  onCellDoubleClick,
   showChartToggle = false,
   driver = "mysql",
   tableName = null,
@@ -107,14 +155,29 @@ export function ResultTable({
   const [viewMode, setViewMode] = useState<"table" | "chart">("table");
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [containerWidth, setContainerWidth] = useState<number>(0);
+  const [clientSort, setClientSort] = useState<ClientSortState | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { widthOf, customized, startResize, reset } = useColumnWidths(
-    connectionId,
-    rowSet.columns,
-  );
+  const { widthOf, customized, startResize, autoFitColumn, reset } =
+    useColumnWidths(connectionId, rowSet.columns);
+
+  const displayRows = useMemo(() => {
+    if (onSort || !clientSort) return rowSet.rows;
+    const { columnIndex, descending } = clientSort;
+    if (columnIndex < 0 || columnIndex >= rowSet.columns.length) {
+      return rowSet.rows;
+    }
+    return [...rowSet.rows].sort((rowA, rowB) =>
+      compareGridValues(
+        rowA[columnIndex] ?? null,
+        rowB[columnIndex] ?? null,
+        descending,
+      ),
+    );
+  }, [clientSort, onSort, rowSet.columns.length, rowSet.rows]);
+
   const {
     selectedRows,
     selectRow,
@@ -122,7 +185,7 @@ export function ResultTable({
     selectAll,
     clearSelection,
     orderedSelectedIndices,
-  } = useRowSelection(rowSet.rows.length);
+  } = useRowSelection(displayRows.length);
 
   // 统一的横纵滚动容器：Virtuoso 通过 customScrollParent 复用它，
   // 表头 sticky top 与序号列 sticky left 才能相对同一滚动框生效
@@ -140,12 +203,32 @@ export function ResultTable({
     return () => observer.disconnect();
   }, []);
 
-  // 结果集变化时收起过期焦点、多行选区与检查器，避免越界引用旧行
+  // 结果集变化时收起过期焦点、多行选区、检查器与客户端排序态
   useEffect(() => {
     setActiveCell(null);
     setInspectorOpen(false);
+    setClientSort(null);
     clearSelection();
   }, [rowSet, clearSelection]);
+
+  /** 无外部 onSort 时，切换轻量客户端三态排序并同步清空行选区 */
+  const handleToggleClientSort = useCallback(
+    (columnIndex: number, column: string) => {
+      clearSelection();
+      setActiveCell(null);
+      setInspectorOpen(false);
+      setClientSort((prev) => {
+        if (!prev || prev.columnIndex !== columnIndex) {
+          return { columnIndex, column, descending: false };
+        }
+        if (!prev.descending) {
+          return { columnIndex, column, descending: true };
+        }
+        return null;
+      });
+    },
+    [clearSelection],
+  );
 
   useEffect(() => {
     return () => {
@@ -178,19 +261,19 @@ export function ResultTable({
 
   const copyActiveCell = useCallback(() => {
     if (!activeCell) return;
-    const row = rowSet.rows[activeCell.ri];
+    const row = displayRows[activeCell.ri];
     if (!row) return;
     const raw = row[activeCell.ci];
     const text = raw === null || raw === undefined ? "NULL" : raw;
     writeClipboard(text, "已复制单元格");
-  }, [activeCell, rowSet.rows, writeClipboard]);
+  }, [activeCell, displayRows, writeClipboard]);
 
   const copySelectedRows = useCallback(
-    (format: CopyFormat) => {
+    (format: GridCopyFormat) => {
       const indices = orderedSelectedIndices(activeCell?.ri ?? null);
       if (indices.length === 0) return;
       const targetRows = indices
-        .map((i) => rowSet.rows[i])
+        .map((i) => displayRows[i])
         .filter((row): row is (string | null)[] => Boolean(row));
       if (targetRows.length === 0) return;
 
@@ -221,10 +304,10 @@ export function ResultTable({
     [
       activeCell?.ri,
       database,
+      displayRows,
       driver,
       orderedSelectedIndices,
       rowSet.columns,
-      rowSet.rows,
       schema,
       tableName,
       writeClipboard,
@@ -235,7 +318,7 @@ export function ResultTable({
   const handleGridKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
       if (isImeComposing(e.nativeEvent) || isEditableTarget(e.target)) return;
-      const rowCount = rowSet.rows.length;
+      const rowCount = displayRows.length;
       const colCount = rowSet.columns.length;
       if (rowCount === 0 || colCount === 0) return;
 
@@ -325,9 +408,9 @@ export function ResultTable({
       activeCell,
       copyActiveCell,
       copySelectedRows,
+      displayRows.length,
       inspectorOpen,
       rowSet.columns.length,
-      rowSet.rows.length,
       scrollEl,
       selectAll,
     ],
@@ -356,7 +439,7 @@ export function ResultTable({
     52 + rowSet.columns.reduce((sum, _, i) => sum + widthOf(i), 0);
 
   const inspectedRow =
-    inspectorOpen && activeCell ? rowSet.rows[activeCell.ri] : null;
+    inspectorOpen && activeCell ? displayRows[activeCell.ri] : null;
   const inspectedColumn =
     inspectorOpen && activeCell ? (rowSet.columns[activeCell.ci] ?? "") : "";
   const inspectedValue =
@@ -424,6 +507,13 @@ export function ResultTable({
             </Badge>
           )}
 
+          {effectiveMode === "table" && displayRows.length > 0 && (
+            <CopySelectionMenu
+              rowCount={copyTargetCount}
+              onCopy={copySelectedRows}
+            />
+          )}
+
           {copyFeedback && (
             <Badge variant="success" size="xs" className="animate-in fade-in-0">
               <CheckIcon className="size-2.5" strokeWidth={2} />
@@ -473,21 +563,35 @@ export function ResultTable({
                       #
                     </div>
                     {rowSet.columns.map((c, ci) => {
-                      const isSorted = sort?.column === c;
+                      const isSorted = onSort
+                        ? sort?.column === c
+                        : clientSort?.columnIndex === ci;
+                      const isDescending = onSort
+                        ? Boolean(sort?.descending)
+                        : Boolean(clientSort?.descending);
                       return (
                         <div
                           key={`${ci}-${c}`}
-                          className={cn(
-                            "relative flex h-[var(--density-row-height)] items-center gap-1 border-r border-grid-border px-[var(--density-pad-x)] text-left font-medium text-foreground/90 select-none last:border-r-0",
-                            onSort &&
-                              "cursor-pointer transition-colors hover:bg-accent/70",
-                          )}
+                          aria-sort={
+                            isSorted
+                              ? isDescending
+                                ? "descending"
+                                : "ascending"
+                              : "none"
+                          }
+                          className="relative flex h-[var(--density-row-height)] cursor-pointer items-center gap-1 border-r border-grid-border px-[var(--density-pad-x)] text-left font-medium text-foreground/90 transition-colors select-none last:border-r-0 hover:bg-accent/70"
                           title={c}
-                          onClick={onSort ? () => onSort(c) : undefined}
+                          onClick={() => {
+                            if (onSort) {
+                              onSort(c);
+                            } else {
+                              handleToggleClientSort(ci, c);
+                            }
+                          }}
                         >
                           <span className="truncate">{c}</span>
                           {isSorted &&
-                            (sort.descending ? (
+                            (isDescending ? (
                               <ArrowDownIcon
                                 className="size-3 shrink-0 text-primary-accent"
                                 strokeWidth={2}
@@ -504,7 +608,15 @@ export function ResultTable({
                             role="separator"
                             aria-orientation="vertical"
                             aria-label={`拖拽调整 ${c} 列宽`}
+                            title="拖拽调整列宽，双击自适应列宽"
                             onMouseDown={(e) => startResize(ci, e)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              autoFitColumn(
+                                ci,
+                                displayRows.slice(0, 200).map((r) => r[ci] ?? null),
+                              );
+                            }}
                             onClick={(e) => e.stopPropagation()}
                             className="absolute inset-y-0 -right-1 z-10 w-2.5 cursor-col-resize after:absolute after:inset-y-1 after:left-1 after:w-0.5 after:rounded-full after:bg-transparent hover:after:bg-primary-accent/70"
                           />
@@ -513,14 +625,14 @@ export function ResultTable({
                     })}
                   </div>
 
-                  {rowSet.rows.length === 0 ? (
+                  {displayRows.length === 0 ? (
                     <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
                       暂无匹配数据（0 行）
                     </div>
                   ) : (
                     <Virtuoso
                       customScrollParent={scrollEl ?? undefined}
-                      data={rowSet.rows}
+                      data={displayRows}
                       itemContent={(ri, row) => {
                         const isEven = ri % 2 === 1;
                         const isActiveRow = activeCell?.ri === ri;
@@ -603,6 +715,12 @@ export function ResultTable({
                                   onDoubleClick={() => {
                                     setActiveCell({ ri, ci });
                                     setInspectorOpen(true);
+                                    onCellDoubleClick?.({
+                                      ri,
+                                      ci,
+                                      column: rowSet.columns[ci] ?? "",
+                                      value: cell,
+                                    });
                                   }}
                                   className={cn(
                                     "flex h-[var(--density-row-height)] items-center overflow-hidden border-r border-b border-grid-border px-[var(--density-pad-x)] outline-none last:border-r-0",

@@ -29,6 +29,12 @@ export interface UnsavedChangesSummary {
   reasons: string[];
 }
 
+/** 汇总未保存标签时的筛选选项 */
+export interface SummarizeUnsavedTabsOptions {
+  /** 是否将自动持久化的自由查询标签（无外部 filePath）计入未保存 SQL；默认 true */
+  includeScratchSqlTabs?: boolean;
+}
+
 /** 脏状态确认参数 */
 export interface ConfirmUnsavedOptions {
   /** 弹窗标题，默认「存在未保存的更改」 */
@@ -45,6 +51,8 @@ export interface ConfirmUnsavedOptions {
   cancelText?: string;
   /** 可选操作目标身份摘要 */
   target?: OperationTarget | null;
+  /** 可选覆盖是否计入自由查询草稿标签 */
+  includeScratchSqlTabs?: boolean;
 }
 
 /** 判断浏览标签是否存在未提交编辑草稿（不依赖 editMode 开关，堵住 P0-06 漏口）。 */
@@ -55,7 +63,11 @@ export function hasUnsavedBrowseEdits(tab: QueryTab | null | undefined): boolean
 }
 
 /** 汇总一组标签页中所有尚未保存、正在提交或正在进行的风险状态。 */
-export function summarizeUnsavedTabs(tabs: readonly QueryTab[]): UnsavedChangesSummary {
+export function summarizeUnsavedTabs(
+  tabs: readonly QueryTab[],
+  options?: SummarizeUnsavedTabsOptions,
+): UnsavedChangesSummary {
+  const includeScratchSqlTabs = options?.includeScratchSqlTabs ?? true;
   let submittingEditTabs = 0;
   let dirtySqlTabs = 0;
   let pendingEditTabs = 0;
@@ -72,7 +84,9 @@ export function summarizeUnsavedTabs(tabs: readonly QueryTab[]): UnsavedChangesS
         pendingEditCount += tab.browse.pendingEdits.length;
       }
     } else if (tab.sqlText !== tab.initialSql) {
-      dirtySqlTabs += 1;
+      if (includeScratchSqlTabs || Boolean(tab.filePath)) {
+        dirtySqlTabs += 1;
+      }
     }
     if (tab.transaction?.inTransaction) {
       activeTransactions += 1;
@@ -93,7 +107,11 @@ export function summarizeUnsavedTabs(tabs: readonly QueryTab[]): UnsavedChangesS
     reasons.push(`${activeTransactions} 个未提交的数据库事务（继续将自动回滚）`);
   }
   if (dirtySqlTabs > 0) {
-    reasons.push(`${dirtySqlTabs} 个未保存的 SQL 标签页`);
+    reasons.push(
+      includeScratchSqlTabs
+        ? `${dirtySqlTabs} 个未保存的 SQL 标签页`
+        : `${dirtySqlTabs} 个未保存的 SQL 文件标签页`,
+    );
   }
   if (runningQueries > 0) {
     reasons.push(`${runningQueries} 个正在执行的查询（继续将被取消）`);
@@ -152,12 +170,14 @@ export async function confirmUnsavedChanges(
   });
 }
 
-/** 关闭或重置单个标签页前的统一离开保护（编辑提交中将直接阻断并返回 false）。 */
+/** 关闭或重置单个标签页前的统一离开保护（关闭会移出草稿，保留对自由查询标签的确认）。 */
 export async function confirmDiscardTabChanges(
   tab: QueryTab,
   options: ConfirmUnsavedOptions = {},
 ): Promise<boolean> {
-  const summary = summarizeUnsavedTabs([tab]);
+  const summary = summarizeUnsavedTabs([tab], {
+    includeScratchSqlTabs: options.includeScratchSqlTabs ?? true,
+  });
   if (!summary.hasChanges) return true;
   const action = options.actionLabel?.trim() || "关闭标签页";
   if (summary.hasBlockingOperations) {
@@ -173,12 +193,42 @@ export async function confirmDiscardTabChanges(
   });
 }
 
-/** 断开连接、删除连接、切换会话或更新重启前的全会话离开保护（编辑提交中直接阻断）。 */
+/** 批量关闭多个标签页（如关闭其他 / 关闭右侧）前的统一离开保护。 */
+export async function confirmDiscardTabsChanges(
+  tabs: readonly QueryTab[],
+  options: ConfirmUnsavedOptions = {},
+): Promise<boolean> {
+  if (tabs.length === 0) return true;
+  const summary = summarizeUnsavedTabs(tabs, {
+    includeScratchSqlTabs: options.includeScratchSqlTabs ?? true,
+  });
+  if (!summary.hasChanges) return true;
+  const action = options.actionLabel?.trim() || "关闭标签页";
+  if (summary.hasBlockingOperations) {
+    return blockWhileSubmitting(summary.submittingEditTabs, action, options.target);
+  }
+  const reasonLines = summary.reasons.map((item) => `• ${item}`).join("\n");
+  return confirmUnsavedChanges(true, {
+    ...options,
+    title: options.title ?? `确认${action}`,
+    message:
+      options.message ??
+      `即将关闭的标签页存在以下未完成状态，${action}将丢弃或中断它们：\n${reasonLines}`,
+  });
+}
+
+/**
+ * 断开连接、删除连接、切换会话或更新重启前的全会话离开保护：
+ * - 自由查询标签会自动加密落盘到 `workbench_drafts.enc`，默认不计入丢弃警告；
+ * - 严格守护外部 `.sql` 文件未保存修改、表格编辑草稿/在途提交、进行中事务与运行中查询。
+ */
 export async function confirmDiscardSessionChanges(
   tabs: readonly QueryTab[],
   options: ConfirmUnsavedOptions = {},
 ): Promise<boolean> {
-  const summary = summarizeUnsavedTabs(tabs);
+  const summary = summarizeUnsavedTabs(tabs, {
+    includeScratchSqlTabs: options.includeScratchSqlTabs ?? false,
+  });
   if (!summary.hasChanges) return true;
   const action = options.actionLabel?.trim() || "离开当前会话";
   if (summary.hasBlockingOperations) {

@@ -142,9 +142,11 @@ export function SchemaSyncPreview({
       const failed = result.statements.findIndex((item) => item.outcome.status === "error");
       if (failed >= 0) {
         const item = result.statements[failed];
-        const key =
-          item.outcome.status === "error" ? item.outcome.key : "error.driver.query_failed";
-        partialFailure = `第 ${failed + 1} 条已失败：${translateError(key)}（此前语句可能已生效）`;
+        const reason =
+          item.outcome.status === "error"
+            ? translateError(item.outcome)
+            : translateError("error.driver.query_failed");
+        partialFailure = `第 ${failed + 1} 条已失败：${reason}（此前语句可能已生效）`;
       }
       await onSuccessAfterExecute();
       if (partialFailure) {
