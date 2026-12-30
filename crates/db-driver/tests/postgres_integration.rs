@@ -118,6 +118,7 @@ async fn postgres_query_decodes_values_and_enforces_guards() {
                 row_limit: 2,
                 allow_write: false,
                 read_timeout: None,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -143,6 +144,7 @@ async fn postgres_query_decodes_values_and_enforces_guards() {
                 row_limit: QUERY_RESULT_LIMIT,
                 allow_write: true,
                 read_timeout: None,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -183,6 +185,7 @@ fn write_opts() -> QueryOptions {
         row_limit: 100,
         allow_write: true,
         read_timeout: None,
+        ..Default::default()
     }
 }
 
@@ -191,6 +194,7 @@ fn read_opts() -> QueryOptions {
         row_limit: 100,
         allow_write: false,
         read_timeout: None,
+        ..Default::default()
     }
 }
 
@@ -1795,6 +1799,7 @@ async fn postgres_read_timeout_cancels_backend_and_keeps_pool_healthy() {
                 row_limit: 10,
                 allow_write: false,
                 read_timeout: Some(Duration::from_millis(120)),
+                ..Default::default()
             },
             CancellationToken::new(),
         ),

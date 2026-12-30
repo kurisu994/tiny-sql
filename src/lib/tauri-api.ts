@@ -452,6 +452,8 @@ export interface ColumnMeta {
   columnKey: string;
   defaultValue: string | null;
   comment: string | null;
+  /** 枚举列候选值（PostgreSQL pg_enum 返回；MySQL 也可从 dataType 解析） */
+  enumValues?: string[] | null;
 }
 
 /** 索引元信息（FR-241） */
@@ -500,6 +502,8 @@ export interface QueryOptions {
   queryId?: string;
   rowLimit?: number;
   allowWrite?: boolean;
+  /** 当前会话选中的 database（MySQL 用于切库执行与 SQL 历史；PG/SQLite 用于 SQL 历史） */
+  database?: string | null;
   /** 仅用于 SQL 历史元信息；PostgreSQL 传当前选中 schema */
   schema?: string | null;
 }
@@ -592,6 +596,7 @@ export const dbApi = {
       queryId: options.queryId ?? null,
       rowLimit: options.rowLimit ?? null,
       allowWrite: options.allowWrite ?? false,
+      database: options.database ?? null,
       schema: options.schema ?? null,
     }),
   cancelQuery: (queryId: string) =>
@@ -716,6 +721,7 @@ export const dbApi = {
       sql,
       queryId: options.queryId ?? null,
       allowWrite: options.allowWrite ?? false,
+      database: options.database ?? null,
       schema: options.schema ?? null,
     }),
 };
@@ -982,7 +988,11 @@ export const sqlFileApi = {
 };
 /** 事务命令（FR-244）：每个事务 tab 对应一个独占 session */
 export const transactionApi = {
-  begin: (id: string) => invoke<string>("transaction_begin", { id }),
+  begin: (id: string, database?: string | null) =>
+    invoke<string>("transaction_begin", {
+      id,
+      database: database ?? null,
+    }),
   query: (
     id: string,
     sessionId: string,
@@ -997,6 +1007,7 @@ export const transactionApi = {
         queryId: options.queryId ?? null,
         rowLimit: options.rowLimit ?? null,
         allowWrite: options.allowWrite ?? false,
+        database: options.database ?? null,
         schema: options.schema ?? null,
       },
     }),
@@ -1117,8 +1128,20 @@ export interface ExportResult {
 
 export const exportApi = {
   /** 重新执行 SQL 并在后端流式写出文件；结果不经过前端序列化 */
-  query: (id: string, sql: string, format: ExportFormat, path: string) =>
-    invoke<ExportResult>("db_export_query", { id, sql, format, path }),
+  query: (
+    id: string,
+    sql: string,
+    format: ExportFormat,
+    path: string,
+    database?: string | null,
+  ) =>
+    invoke<ExportResult>("db_export_query", {
+      id,
+      sql,
+      format,
+      path,
+      database: database ?? null,
+    }),
 };
 
 export { sshApi, type KnownHostEntry, type SshConfigImportResponse } from "@/lib/api/ssh";

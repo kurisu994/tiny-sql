@@ -649,6 +649,9 @@ async fn run_import_dump(
             .map_err(QueryCommandError::from)?;
     }
 
+    let import_db = (Driver::kind(driver) == DriverKind::MySql && !database.trim().is_empty())
+        .then(|| database.trim().to_string());
+
     let file =
         File::open(path).map_err(|_| QueryCommandError::from_key("error.sqlfile.read_failed"))?;
     let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -700,6 +703,7 @@ async fn run_import_dump(
                 db_driver::QueryOptions {
                     row_limit: 1,
                     allow_write: true,
+                    database: import_db.clone(),
                     ..Default::default()
                 },
                 token.clone(),
@@ -775,6 +779,7 @@ mod tests {
                 column_key: "PRI".to_string(),
                 default_value: Some("nextval('t_id_seq'::regclass)".to_string()),
                 comment: None,
+                enum_values: None,
             },
             ColumnMeta {
                 name: "email".to_string(),
@@ -783,6 +788,7 @@ mod tests {
                 column_key: "UNI".to_string(),
                 default_value: None,
                 comment: None,
+                enum_values: None,
             },
             ColumnMeta {
                 name: "parent_id".to_string(),
@@ -791,6 +797,7 @@ mod tests {
                 column_key: "MUL".to_string(),
                 default_value: None,
                 comment: None,
+                enum_values: None,
             },
         ];
         let constraints = vec![

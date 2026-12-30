@@ -139,7 +139,7 @@ export function TableStructureView({
     });
     if (!ok) return;
     try {
-      await dbApi.query(connectionId, sql, { allowWrite: true, schema });
+      await dbApi.query(connectionId, sql, { allowWrite: true, database, schema });
       await reloadStructure();
     } catch (e) {
       setError(translateError(e));

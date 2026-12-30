@@ -41,6 +41,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { isReadOnly } from "@/lib/connection-meta";
 import { buildPendingEditsSqlPreview } from "@/lib/edit-sql-preview";
+import { metadataCache } from "@/lib/metadata-cache";
 import {
   dbApi,
   translateError,
@@ -84,6 +85,7 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
   const selectedSchema = useSessionStore((s) => s.selectedSchema);
   const activeConnection = useSessionStore((s) => s.activeConnection);
   const tables = useSessionStore((s) => s.tables);
+  const columnsByTable = useSessionStore((s) => s.columnsByTable);
   const constraintsByTable = useSessionStore((s) => s.constraintsByTable);
   const openFilteredBrowse = useSessionStore((s) => s.openFilteredBrowse);
   const openId = useSessionStore((s) => s.openId);
@@ -115,6 +117,62 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
   const [dumpMsg, setDumpMsg] = useState<string | null>(null);
   // 只读浏览态双击可编辑表单元格时的温和内联引导条
   const [readOnlyEditHintOpen, setReadOnlyEditHintOpen] = useState(false);
+  // 当前绑定表的列元信息（用于枚举列识别与下拉编辑）
+  const [tableColumnMetas, setTableColumnMetas] = useState<ColumnMeta[]>([]);
+
+  useEffect(() => {
+    const table = browse?.table;
+    if (!table || !targetDb || !targetConnId) {
+      setTableColumnMetas([]);
+      return;
+    }
+    const cacheKey = {
+      connectionId: targetConnId,
+      driver,
+      database: targetDb,
+      schema: targetSchema,
+      resource: "columns" as const,
+      table,
+    };
+    const cached = metadataCache.get<ColumnMeta[]>(cacheKey);
+    if (Array.isArray(cached)) {
+      setTableColumnMetas(cached);
+      return;
+    }
+    const sameSidebarScope =
+      targetConnId === openId &&
+      targetDb === selectedDb &&
+      targetSchema === (driver === "postgresql" ? selectedSchema : null);
+    if (sameSidebarScope && Array.isArray(columnsByTable[table])) {
+      setTableColumnMetas(columnsByTable[table]);
+      return;
+    }
+    if (targetConnId !== openId || !openId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cols = await dbApi.listColumns(openId, targetDb, targetSchema, table);
+        if (cancelled || !Array.isArray(cols)) return;
+        metadataCache.set(cacheKey, cols);
+        setTableColumnMetas(cols);
+      } catch {
+        // 列元信息拉取失败不影响常规文本编辑
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    browse?.table,
+    columnsByTable,
+    driver,
+    openId,
+    selectedDb,
+    selectedSchema,
+    targetConnId,
+    targetDb,
+    targetSchema,
+  ]);
 
   useEffect(() => {
     setReadOnlyEditHintOpen(false);
@@ -467,8 +525,17 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
                     : "border border-input bg-background text-foreground shadow-2xs hover:bg-accent dark:bg-card/80",
                 )}
               >
-                <PencilIcon className="size-3" strokeWidth={1.75} />
-                {editMode ? "编辑中" : "编辑"}
+                {editMode ? (
+                  <>
+                    <XIcon className="size-3" strokeWidth={1.75} />
+                    退出编辑
+                  </>
+                ) : (
+                  <>
+                    <PencilIcon className="size-3" strokeWidth={1.75} />
+                    编辑
+                  </>
+                )}
               </button>
             )}
 
@@ -620,6 +687,7 @@ export function BrowseView({ tab, connectionId }: BrowseViewProps) {
               readOnly={readOnly}
               submitting={browse.submitting}
               constraints={constraintsByTable[browse.table] ?? []}
+              columnMetas={tableColumnMetas}
               driver={driver}
               tableName={browse.table}
               database={targetDb}

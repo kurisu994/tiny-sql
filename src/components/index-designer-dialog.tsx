@@ -127,7 +127,7 @@ export function IndexDesignerDialog({
     setSaving(true);
     setError(null);
     try {
-      await dbApi.query(openId, sql, { allowWrite: true, schema });
+      await dbApi.query(openId, sql, { allowWrite: true, database, schema });
       await onApplied();
       return true;
     } catch (err) {

@@ -15,11 +15,13 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/select";
 import {
   beautifyJsonDraft,
   formatCellDisplay,
   inspectJsonDraft,
 } from "@/lib/cell-inspect";
+import type { ColumnEnumSpec } from "@/lib/column-enum";
 import { parseForeignKey } from "@/lib/schema-er";
 import type { ConstraintMeta } from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
@@ -32,6 +34,8 @@ export interface CellInspectorProps {
   row: (string | null)[];
   columns: string[];
   constraints: ConstraintMeta[];
+  /** 若为枚举列，提供下拉候选值与可空性 */
+  enumSpec?: ColumnEnumSpec | null;
   /** 主区宽度 < 480px 时自动切换为覆盖式抽屉，避免挤压表格列宽 */
   overlay?: boolean;
   /** 是否允许在检查器中直接编辑并写回 dirty 暂存区 */
@@ -53,10 +57,12 @@ export interface CellInspectorProps {
 function resolveTypeMeta(
   value: string | null,
   kind: ReturnType<typeof formatCellDisplay>["kind"],
+  isEnumColumn = false,
 ): {
   label: string;
   variant: "muted" | "info" | "success" | "secondary";
 } {
+  if (isEnumColumn) return { label: "ENUM", variant: "info" };
   if (kind === "null") return { label: "SQL NULL", variant: "muted" };
   if (kind === "empty") return { label: "空字符串", variant: "muted" };
   if (kind === "json") return { label: "JSON", variant: "info" };
@@ -82,6 +88,7 @@ export function CellInspector({
   row,
   columns,
   constraints,
+  enumSpec = null,
   overlay = false,
   editable = false,
   readOnlyReason = null,
@@ -118,7 +125,11 @@ export function CellInspector({
 
   const effectiveValue = canEdit ? (isNullDraft ? null : draftText) : value;
   const display = formatCellDisplay(effectiveValue);
-  const typeMeta = resolveTypeMeta(effectiveValue, display.kind);
+  const typeMeta = resolveTypeMeta(
+    effectiveValue,
+    display.kind,
+    Boolean(enumSpec),
+  );
   const charLength = effectiveValue !== null ? effectiveValue.length : 0;
   const jsonStatus =
     canEdit && !isNullDraft
@@ -264,75 +275,125 @@ export function CellInspector({
         )}
 
         {canEdit ? (
-          <>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={isNullDraft || !jsonStatus.valid}
-                onClick={handleBeautifyJson}
-                className="h-6 gap-1 text-[11px]"
+          enumSpec ? (
+            <div className="flex flex-col gap-2">
+              <NativeSelect
+                aria-label="枚举值选择"
+                value={isNullDraft ? "null" : `v:${draftText}`}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  if (raw === "null") {
+                    if (enumSpec.nullable) applyDraftChange(null);
+                    return;
+                  }
+                  applyDraftChange(raw.startsWith("v:") ? raw.slice(2) : raw);
+                }}
+                wrapperClassName="w-full"
+                className="font-mono text-xs"
               >
-                <BracesIcon className="size-3" strokeWidth={1.75} />
-                格式化 JSON
-              </Button>
-              <Button
-                type="button"
-                variant={isNullDraft ? "secondary" : "outline"}
-                size="xs"
-                onClick={() => applyDraftChange(null)}
-                className="h-6 text-[11px]"
-              >
-                置为 NULL
-              </Button>
+                {enumSpec.nullable ? (
+                  <option value="null">NULL</option>
+                ) : isNullDraft ? (
+                  <option value="null" disabled>
+                    请选择…
+                  </option>
+                ) : null}
+                {!isNullDraft && !enumSpec.options.includes(draftText) && (
+                  <option value={`v:${draftText}`} disabled>
+                    {draftText === "" ? '""（当前值）' : `${draftText}（当前值）`}
+                  </option>
+                )}
+                {enumSpec.options.map((opt) => (
+                  <option key={opt} value={`v:${opt}`}>
+                    {opt === "" ? '""（空串）' : opt}
+                  </option>
+                ))}
+              </NativeSelect>
+              {enumSpec.nullable && (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant={isNullDraft ? "secondary" : "outline"}
+                    size="xs"
+                    onClick={() => applyDraftChange(null)}
+                    className="h-6 text-[11px]"
+                  >
+                    置为 NULL
+                  </Button>
+                </div>
+              )}
             </div>
-
-            {jsonStatus.looksLikeJson && (
-              <div
-                role="status"
-                className={cn(
-                  "flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]",
-                  jsonStatus.valid
-                    ? "border-success/30 bg-success-subtle/60 text-success-foreground"
-                    : "border-danger/30 bg-danger-subtle/60 text-danger-foreground",
-                )}
-              >
-                {jsonStatus.valid ? (
-                  <>
-                    <CheckCircle2Icon
-                      className="mt-0.5 size-3.5 shrink-0"
-                      strokeWidth={1.75}
-                    />
-                    <span>JSON 语法有效</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertCircleIcon
-                      className="mt-0.5 size-3.5 shrink-0"
-                      strokeWidth={1.75}
-                    />
-                    <span className="min-w-0 break-all">
-                      JSON 语法错误：{jsonStatus.error}
-                    </span>
-                  </>
-                )}
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={isNullDraft || !jsonStatus.valid}
+                  onClick={handleBeautifyJson}
+                  className="h-6 gap-1 text-[11px]"
+                >
+                  <BracesIcon className="size-3" strokeWidth={1.75} />
+                  格式化 JSON
+                </Button>
+                <Button
+                  type="button"
+                  variant={isNullDraft ? "secondary" : "outline"}
+                  size="xs"
+                  onClick={() => applyDraftChange(null)}
+                  className="h-6 text-[11px]"
+                >
+                  置为 NULL
+                </Button>
               </div>
-            )}
 
-            <textarea
-              aria-label="单元格编辑区"
-              spellCheck={false}
-              value={isNullDraft ? "" : draftText}
-              placeholder={
-                isNullDraft
-                  ? "当前为 SQL NULL（输入内容将转为文本）"
-                  : "输入多行文本或 JSON…"
-              }
-              onChange={(e) => applyDraftChange(e.target.value)}
-              className="min-h-40 w-full flex-1 resize-y rounded-lg border border-border bg-card p-2.5 font-mono text-[11.5px] leading-relaxed text-foreground shadow-2xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-          </>
+              {jsonStatus.looksLikeJson && (
+                <div
+                  role="status"
+                  className={cn(
+                    "flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]",
+                    jsonStatus.valid
+                      ? "border-success/30 bg-success-subtle/60 text-success-foreground"
+                      : "border-danger/30 bg-danger-subtle/60 text-danger-foreground",
+                  )}
+                >
+                  {jsonStatus.valid ? (
+                    <>
+                      <CheckCircle2Icon
+                        className="mt-0.5 size-3.5 shrink-0"
+                        strokeWidth={1.75}
+                      />
+                      <span>JSON 语法有效</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircleIcon
+                        className="mt-0.5 size-3.5 shrink-0"
+                        strokeWidth={1.75}
+                      />
+                      <span className="min-w-0 break-all">
+                        JSON 语法错误：{jsonStatus.error}
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <textarea
+                aria-label="单元格编辑区"
+                spellCheck={false}
+                value={isNullDraft ? "" : draftText}
+                placeholder={
+                  isNullDraft
+                    ? "当前为 SQL NULL（输入内容将转为文本）"
+                    : "输入多行文本或 JSON…"
+                }
+                onChange={(e) => applyDraftChange(e.target.value)}
+                className="min-h-40 w-full flex-1 resize-y rounded-lg border border-border bg-card p-2.5 font-mono text-[11.5px] leading-relaxed text-foreground shadow-2xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+            </>
+          )
         ) : (
           <div className="min-h-20 flex-1 overflow-auto rounded-lg border border-border bg-card p-2.5 shadow-2xs">
             {display.kind === "null" ? (

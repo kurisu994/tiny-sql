@@ -2219,11 +2219,15 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   beginTransaction: async () => {
-    const openId = get().openId;
-    const tab = selectActiveTab(get());
+    const state = get();
+    const openId = state.openId;
+    const tab = selectActiveTab(state);
     if (!openId || !tab || tab.transaction) return;
     try {
-      const sessionId = await transactionApi.begin(openId);
+      const sessionId = await transactionApi.begin(
+        openId,
+        resolveExecutionDatabase(state),
+      );
       set((s) => ({
         tabs: patchTab(s.tabs, tab.id, {
           transaction: { sessionId, inTransaction: true },
@@ -2717,6 +2721,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 type Get = () => SessionState;
 type Set = (fn: (s: SessionState) => Partial<SessionState>) => void;
 
+/** 解析当前 SQL 执行应归属的数据库：PG 待切换时保留实际已连库，其余取侧栏 selectedDb。 */
+function resolveExecutionDatabase(state: SessionState): string | null {
+  if (state.activeConnection?.driver === "postgresql" && state.pendingDbSwitch) {
+    return (
+      state.switchedDatabase ??
+      state.databases.find((db) => db.isCurrent)?.name ??
+      (state.activeConnection.database.trim() || null)
+    );
+  }
+  return state.selectedDb;
+}
+
 /**
  * 在指定 tab 上执行 SQL：query_id / 取消 token / 结果全部 tab 隔离。
  * 迟到守卫：只有 tab 当前 query_id 仍匹配时才写回结果（T6.5 并发隔离）。
@@ -2729,13 +2745,15 @@ async function runTabQuery(
   options: { rowLimit: number; allowWrite?: boolean; preserveEditor?: boolean },
   selectedTable: string | null = null,
 ): Promise<void> {
-  const openId = get().openId;
+  const initialState = get();
+  const openId = initialState.openId;
   if (!openId) return;
   const queryId = createQueryId();
   const startedAt = performance.now();
+  const database = resolveExecutionDatabase(initialState);
   const schema =
-    get().activeConnection?.driver === "postgresql"
-      ? get().selectedSchema
+    initialState.activeConnection?.driver === "postgresql"
+      ? initialState.selectedSchema
       : null;
   // 执行光标语句或 EXPLAIN 时保留编辑器原文，避免脚本被覆盖成单句。
   const editorSql = options.preserveEditor
@@ -2766,6 +2784,7 @@ async function runTabQuery(
         queryId,
         rowLimit: options.rowLimit,
         allowWrite: options.allowWrite ?? false,
+        database,
         schema,
       });
       rowSet = result.rowSet;
@@ -2776,6 +2795,7 @@ async function runTabQuery(
           queryId,
           rowLimit: options.rowLimit,
           allowWrite: options.allowWrite ?? false,
+          database,
           schema,
         });
       } catch (singleError) {
@@ -2786,6 +2806,7 @@ async function runTabQuery(
         const multi = await dbApi.queryMany(openId, sql, {
           queryId,
           allowWrite: options.allowWrite ?? false,
+          database,
           schema,
         });
         const tab = get().tabs.find((t) => t.id === tabId);

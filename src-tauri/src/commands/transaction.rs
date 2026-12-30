@@ -43,12 +43,20 @@ async fn session_of(
 }
 
 /// 开启事务：建立独占 session 并 BEGIN，返回 session_id。
+///
+/// `database` 为当前选中库（MySQL 在 START TRANSACTION 前执行 `USE` 绑定默认库）。
 #[tauri::command]
 pub async fn transaction_begin(
     state: State<'_, AppState>,
     id: String,
+    database: Option<String>,
 ) -> Result<String, QueryCommandError> {
     crate::commands::query::reject_if_read_only(&state, &id)?;
+    let active_db = database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     // 与 close/reconnect 串行化「取 driver + 建 session + 注册」：
     // session 要么注册后被重连清理，要么就建立在新连接上，不会落进两阶段之间。
     let lifecycle = state.connection_lifecycle(&id);
@@ -56,7 +64,7 @@ pub async fn transaction_begin(
     let driver = driver_of(&state, &id)
         .await
         .map_err(QueryCommandError::from_key)?;
-    let session = Driver::begin_session(&driver)
+    let session = Driver::begin_session_with_database(&driver, active_db.as_deref())
         .await
         .map_err(QueryCommandError::from)?;
     let session_id = Uuid::new_v4().to_string();
@@ -79,6 +87,8 @@ pub struct TxQueryInput {
     pub query_id: Option<String>,
     pub row_limit: Option<u32>,
     pub allow_write: Option<bool>,
+    #[serde(default)]
+    pub database: Option<String>,
     pub schema: Option<String>,
 }
 
@@ -101,8 +111,14 @@ pub async fn transaction_query(
         query_id,
         row_limit,
         allow_write,
+        database,
         schema,
     } = input;
+    let active_db = database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let session = session_of(&state, &id, &session_id).await?;
     let query_id = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let token = CancellationToken::new();
@@ -122,6 +138,7 @@ pub async fn transaction_query(
                 row_limit: row_limit.map(|v| v as usize).unwrap_or(QUERY_RESULT_LIMIT),
                 allow_write: allow_write.unwrap_or(false),
                 read_timeout,
+                database: active_db.clone(),
             },
             token,
         )
@@ -136,6 +153,7 @@ pub async fn transaction_query(
             &id,
             &driver,
             &sql,
+            active_db.as_deref(),
             schema.as_deref(),
             result.is_ok(),
         );
@@ -203,5 +221,31 @@ mod tests {
         .unwrap();
         assert!(value.get("rowSet").is_some());
         assert_eq!(value["inTransaction"], true);
+    }
+
+    #[test]
+    fn tx_query_input_supports_optional_database() {
+        let without_db: TxQueryInput = serde_json::from_value(serde_json::json!({
+            "sessionId": "tx-1",
+            "sql": "SELECT 1",
+            "queryId": null,
+            "rowLimit": 100,
+            "allowWrite": false,
+            "schema": null
+        }))
+        .expect("缺省 database 字段应反序列化成功");
+        assert_eq!(without_db.database, None);
+
+        let with_db: TxQueryInput = serde_json::from_value(serde_json::json!({
+            "sessionId": "tx-1",
+            "sql": "SELECT * FROM follow_record",
+            "queryId": "q-1",
+            "rowLimit": 100,
+            "allowWrite": false,
+            "database": "fw_agreas",
+            "schema": null
+        }))
+        .expect("携带 database 字段应反序列化成功");
+        assert_eq!(with_db.database.as_deref(), Some("fw_agreas"));
     }
 }

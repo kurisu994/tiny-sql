@@ -209,6 +209,7 @@ impl SqliteDriver {
                 nullable: !column.not_null && column.pk == 0,
                 default_value: column.default_value.clone(),
                 comment: None,
+                enum_values: None,
             })
             .collect())
     }
@@ -439,7 +440,7 @@ impl SqliteDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let prepared = prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite)?;
+        let prepared = prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite)?;
         // 与 MySQL / PG 一致：事务控制语句必须走独占 session（FR-244）
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
@@ -492,7 +493,7 @@ impl SqliteDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::Sqlite)?;
+        let (statements, prepared_list) = prepare_statements(sql, &options, SqlDialect::Sqlite)?;
         let driver = self.clone();
         let read_timeout = options.read_timeout;
         query_many_with(
@@ -1088,7 +1089,7 @@ impl DriverSession for SqliteSession {
             if cancel_token.is_cancelled() {
                 return Err(DriverError::QueryCancelled);
             }
-            let prepared = prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite)?;
+            let prepared = prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite)?;
             let Some(conn) = self.conn.as_mut() else {
                 return Err(DriverError::SessionBroken);
             };

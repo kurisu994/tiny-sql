@@ -531,7 +531,13 @@ export function useWorkbenchActions(
         filters: [{ name: format.toUpperCase(), extensions: [format] }],
       });
       if (!path) return;
-      const result = await exportApi.query(state.openId, sql, format, path);
+      const result = await exportApi.query(
+        state.openId,
+        sql,
+        format,
+        path,
+        state.selectedDb,
+      );
       setStatusNotice({
         text: `已导出 ${result.rows} 行${result.truncated ? "（结果受 10 万行上限截断）" : ""}`,
         tone: "success",

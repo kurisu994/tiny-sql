@@ -229,9 +229,19 @@ impl PostgresDriver {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or(DriverError::SchemaRequired)?;
-        let rows =
-            sqlx::query_as::<_, (String, String, bool, String, Option<String>, Option<String>)>(
-                "SELECT a.attname, \
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                bool,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<Vec<String>>,
+            ),
+        >(
+            "SELECT a.attname, \
                     format_type(a.atttypid, a.atttypmod), \
                     NOT a.attnotnull, \
                     CASE \
@@ -256,7 +266,10 @@ impl PostgresDriver {
                         ELSE '' \
                     END, \
                     pg_get_expr(ad.adbin, ad.adrelid), \
-                    col_description(a.attrelid, a.attnum) \
+                    col_description(a.attrelid, a.attnum), \
+                    (SELECT array_agg(e.enumlabel::TEXT ORDER BY e.enumsortorder) \
+                     FROM pg_enum AS e \
+                     WHERE e.enumtypid = a.atttypid) \
              FROM pg_attribute AS a \
              JOIN pg_class AS c ON c.oid = a.attrelid \
              JOIN pg_namespace AS n ON n.oid = c.relnamespace \
@@ -268,22 +281,25 @@ impl PostgresDriver {
                AND a.attnum > 0 \
                AND NOT a.attisdropped \
              ORDER BY a.attnum",
-            )
-            .bind(schema)
-            .bind(table)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(query_failed)?;
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(query_failed)?;
         Ok(rows
             .into_iter()
             .map(
-                |(name, data_type, nullable, column_key, default_value, comment)| ColumnMeta {
-                    name,
-                    data_type,
-                    nullable,
-                    column_key,
-                    default_value,
-                    comment,
+                |(name, data_type, nullable, column_key, default_value, comment, enum_values)| {
+                    ColumnMeta {
+                        name,
+                        data_type,
+                        nullable,
+                        column_key,
+                        default_value,
+                        comment,
+                        enum_values: enum_values.filter(|vals| !vals.is_empty()),
+                    }
                 },
             )
             .collect())
@@ -425,6 +441,7 @@ impl PostgresDriver {
                 column_key,
                 default_value,
                 comment,
+                enum_values: None,
             });
         }
         for (table, name, constraint_type, columns, definition) in constraints {
@@ -637,7 +654,7 @@ impl PostgresDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let prepared = prepare_query_sql_for_dialect(sql, options, SqlDialect::PostgreSql)?;
+        let prepared = prepare_query_sql_for_dialect(sql, &options, SqlDialect::PostgreSql)?;
         // 同 MySQL：事务控制语句必须走独占 session，禁止泄漏到 pool 连接（FR-244）
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
@@ -765,7 +782,8 @@ impl PostgresDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::PostgreSql)?;
+        let (statements, prepared_list) =
+            prepare_statements(sql, &options, SqlDialect::PostgreSql)?;
         let driver = self.clone();
         let read_timeout = options.read_timeout;
         query_many_with(
@@ -1589,7 +1607,7 @@ impl DriverSession for PostgresSession {
             if cancel_token.is_cancelled() {
                 return Err(DriverError::QueryCancelled);
             }
-            let prepared = prepare_query_sql_for_dialect(sql, options, SqlDialect::PostgreSql)?;
+            let prepared = prepare_query_sql_for_dialect(sql, &options, SqlDialect::PostgreSql)?;
             let Some(conn) = self.conn.as_mut() else {
                 return Err(DriverError::SessionBroken);
             };

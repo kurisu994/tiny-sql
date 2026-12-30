@@ -47,7 +47,13 @@ pub async fn db_export_query(
     sql: String,
     format: ExportFormat,
     path: String,
+    database: Option<String>,
 ) -> Result<ExportResult, String> {
+    let active_db = database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let (driver, read_timeout) = driver_and_timeout_of(&state, &id).await?;
     let row_set = Driver::query(
         &driver,
@@ -56,6 +62,7 @@ pub async fn db_export_query(
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: false,
             read_timeout,
+            database: active_db,
         },
         CancellationToken::new(),
     )

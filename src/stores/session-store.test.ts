@@ -1533,8 +1533,101 @@ describe("session-store", () => {
       queryId: expect.any(String),
       rowLimit: 100000,
       allowWrite: false,
+      database: null,
       schema: null,
     });
+  });
+
+  it("MySQL 选中数据库后，单句、多语句与事务链路均透传当前 selectedDb 并随切库更新", async () => {
+    useSessionStore.setState({
+      openId: "c1",
+      selectedDb: "fw_agreas",
+    });
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "db_query") {
+        const sql = (args as { sql?: string } | undefined)?.sql ?? "";
+        if (sql.includes(";")) {
+          return Promise.reject({
+            key: "error.driver.multiple_statements",
+            line: null,
+          });
+        }
+        return Promise.resolve({ columns: ["id"], rows: [["1"]], truncated: false });
+      }
+      if (cmd === "db_query_many") {
+        return Promise.resolve({
+          statements: [
+            {
+              sql: "SELECT 1",
+              outcome: {
+                status: "ok",
+                rowSet: { columns: ["1"], rows: [["1"]], truncated: false },
+              },
+            },
+          ],
+        });
+      }
+      if (cmd === "transaction_begin") return Promise.resolve("tx-db");
+      if (cmd === "transaction_query") {
+        return Promise.resolve({
+          rowSet: { columns: ["id"], rows: [["1"]], truncated: false },
+          inTransaction: true,
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    // 1. 单条 SQL 透传 fw_agreas
+    await useSessionStore.getState().executeSql("SELECT * FROM follow_record WHERE id<20");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_query",
+      expect.objectContaining({
+        id: "c1",
+        database: "fw_agreas",
+      }),
+    );
+
+    // 2. 多语句脚本透传 fw_agreas
+    await useSessionStore.getState().executeSql("SELECT 1; SELECT 2");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "db_query_many",
+      expect.objectContaining({
+        id: "c1",
+        database: "fw_agreas",
+      }),
+    );
+
+    // 3. 事务开启与事务内查询透传 fw_agreas，切库至 fw_card 后随切库更新
+    await useSessionStore.getState().beginTransaction();
+    expect(mockInvoke).toHaveBeenCalledWith("transaction_begin", {
+      id: "c1",
+      database: "fw_agreas",
+    });
+
+    await useSessionStore.getState().executeSql("SELECT * FROM follow_record");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "transaction_query",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          sessionId: "tx-db",
+          database: "fw_agreas",
+        }),
+      }),
+    );
+
+    useSessionStore.setState({ selectedDb: "fw_card" });
+    await useSessionStore.getState().executeSql("SELECT * FROM card_orders");
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "transaction_query",
+      expect.objectContaining({
+        id: "c1",
+        input: expect.objectContaining({
+          sessionId: "tx-db",
+          database: "fw_card",
+        }),
+      }),
+    );
   });
 
   it("markHopLost 去重累加断开跳", () => {

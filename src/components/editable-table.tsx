@@ -21,6 +21,7 @@ import {
   CopySelectionMenu,
   type GridCopyFormat,
 } from "@/components/grid/copy-selection-menu";
+import { InlineCellEditor } from "@/components/grid/inline-cell-editor";
 import { useRowSelection } from "@/components/grid/use-row-selection";
 import {
   APP_SHORTCUTS,
@@ -40,12 +41,18 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { useColumnWidths } from "@/hooks/use-column-widths";
+import { getColumnEnumSpec, type ColumnEnumSpec } from "@/lib/column-enum";
 import {
   formatRowsAsInsertSql,
   formatRowsAsJson,
   formatRowsAsMarkdown,
 } from "@/lib/grid-copy";
-import type { ConstraintMeta, DriverKind, RowSet } from "@/lib/tauri-api";
+import type {
+  ColumnMeta,
+  ConstraintMeta,
+  DriverKind,
+  RowSet,
+} from "@/lib/tauri-api";
 import { cn } from "@/lib/utils";
 import { rowKeyOf, type PendingEdit } from "@/stores/session-store";
 
@@ -78,6 +85,8 @@ export interface EditableTableProps {
   submitting?: boolean;
   /** 当前表外键约束（用于检查器外键跳转） */
   constraints?: ConstraintMeta[];
+  /** 当前表列元信息（用于枚举列识别与下拉编辑） */
+  columnMetas?: ColumnMeta[];
   /** 当前连接数据库方言（用于 INSERT 复制转义；缺省按 mysql 处理） */
   driver?: DriverKind;
   /** 当前表名（用于 INSERT 复制目标表） */
@@ -107,6 +116,7 @@ export function EditableTable({
   readOnly = false,
   submitting = false,
   constraints = [],
+  columnMetas = [],
   driver = "mysql",
   tableName = null,
   database = null,
@@ -134,6 +144,16 @@ export function EditableTable({
     () => pendingEdits.filter((e) => e.kind === "insert"),
     [pendingEdits],
   );
+  const enumSpecByColumn = useMemo(() => {
+    const map = new Map<string, ColumnEnumSpec>();
+    for (const meta of columnMetas) {
+      const spec = getColumnEnumSpec(meta);
+      if (spec) {
+        map.set(meta.name.toLowerCase(), spec);
+      }
+    }
+    return map;
+  }, [columnMetas]);
   const totalRowCount = rows.length + insertDrafts.length;
 
   const {
@@ -353,8 +373,11 @@ export function EditableTable({
     });
   }
 
-  /** 提交当前单元格编辑（支持显式提交与失焦保护） */
-  function commitEdit(mode: "value" | "null" | "blur") {
+  /** 提交当前单元格编辑（支持显式提交、枚举直选值覆盖与失焦保护） */
+  function commitEdit(
+    mode: "value" | "null" | "blur",
+    valueOverride?: string,
+  ) {
     if (committedRef.current) return;
     const current = editingRef.current;
     if (!current) return;
@@ -377,7 +400,8 @@ export function EditableTable({
         return;
       }
     }
-    onCellEdit(current.rowKey, current.column, current.draft);
+    const finalValue = valueOverride !== undefined ? valueOverride : current.draft;
+    onCellEdit(current.rowKey, current.column, finalValue);
   }
 
   function cancelEdit() {
@@ -385,57 +409,26 @@ export function EditableTable({
     setEditing(null);
   }
 
-  /** 零抖动内嵌单元格编辑器：贴合单元格内沿，容器级失焦管理允许 Tab 切至「置为 NULL」按钮 */
+  /** 零抖动内嵌单元格编辑器：枚举列渲染下拉选择，普通列渲染等宽文本输入 */
   function renderCellEditor(current: EditingCell) {
+    const enumSpec =
+      enumSpecByColumn.get(current.column.toLowerCase()) ?? null;
     return (
-      <div
-        className="absolute inset-0 z-10 flex items-center bg-background ring-2 ring-inset ring-primary-accent"
-        onBlur={(e) => {
-          // 焦点仍在当前编辑容器内（如 Tab 移到「置为 NULL」按钮）时不触发提交与卸载
-          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-          commitEdit("blur");
-        }}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
-          if (e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            cancelEdit();
-          }
-        }}
-      >
-        <input
-          autoFocus
-          defaultValue={current.draft}
-          title="Enter 保存 · Shift+Enter 置为 NULL · Esc 取消"
-          onChange={(e) => {
-            const nextVal = e.target.value;
-            setEditing((prev) =>
-              prev ? { ...prev, draft: nextVal, dirtyInput: true } : prev,
-            );
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            if (e.key === "Enter" && e.shiftKey) {
-              e.preventDefault();
-              commitEdit("null");
-            } else if (e.key === "Enter") {
-              e.preventDefault();
-              commitEdit("value");
-            }
-          }}
-          className="h-full min-w-0 flex-1 bg-transparent px-1.5 font-mono text-[length:var(--density-grid-font-size)] text-foreground outline-none"
-        />
-        <button
-          type="button"
-          aria-label="置为 NULL"
-          title="置为 SQL NULL (Shift+Enter)"
-          onClick={() => commitEdit("null")}
-          className="mr-1 shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          NULL
-        </button>
-      </div>
+      <InlineCellEditor
+        column={current.column}
+        draft={current.draft}
+        initialValue={current.initialValue}
+        enumSpec={enumSpec}
+        onDraftChange={(nextVal) =>
+          setEditing((prev) =>
+            prev ? { ...prev, draft: nextVal, dirtyInput: true } : prev,
+          )
+        }
+        onCommitValue={(valueOverride) => commitEdit("value", valueOverride)}
+        onCommitNull={() => commitEdit("null")}
+        onCommitBlur={() => commitEdit("blur")}
+        onCancel={cancelEdit}
+      />
     );
   }
 
@@ -1068,6 +1061,10 @@ export function EditableTable({
             row={inspectedResolution.row}
             columns={rowSet.columns}
             constraints={constraints}
+            enumSpec={
+              enumSpecByColumn.get(inspectedResolution.column.toLowerCase()) ??
+              null
+            }
             overlay={useOverlayInspector}
             editable={inspectedResolution.canEdit}
             readOnlyReason={inspectedResolution.readOnlyReason}

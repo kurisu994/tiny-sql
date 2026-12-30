@@ -137,6 +137,7 @@ export function SchemaSyncPreview({
     try {
       const result = await dbApi.queryMany(targetSnap.connectionId, sql, {
         allowWrite: true,
+        database: targetSnap.database,
         schema: targetSnap.schema,
       });
       const failed = result.statements.findIndex((item) => item.outcome.status === "error");

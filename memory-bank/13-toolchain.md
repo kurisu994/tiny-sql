@@ -34,7 +34,7 @@ paths:
 | @tauri-apps/plugin-dialog | ~2.8.4 | 导出路径选择与证书文件浏览系统对话框（与 `tauri-plugin-dialog ~2.8` 对齐） |
 | @tauri-apps/plugin-process | ~2.4.0 | 重启应用（与 `tauri-plugin-process ~2.4` 对齐） |
 | @tauri-apps/plugin-updater | 2.11.0 | 应用内更新（与 `tauri-plugin-updater =2.11.0` 对齐） |
-| codemirror / @codemirror/* | codemirror ^6.0.2；lang-sql ^6.10.0；lint ^6.9.7；state ^6.7.1；view ^6.43.9 | SQL 编辑器、MySQL 高亮、基础 schema/table 补全和错误 gutter |
+| codemirror / @codemirror/* | codemirror ^6.0.2；autocomplete ^6.20.4；lang-sql ^6.10.0；lint ^6.9.7；state ^6.7.6；view ^6.43.15 | SQL 编辑器、三方言高亮、schema/table 补全（支持 Enter/Tab 采纳）和错误 gutter |
 
 > **已装**：`zustand` 5（状态）、`vitest` + `@testing-library/react`（前端单测）、CodeMirror 6、shadcn/ui 体系。
 > **规划未装**：`i18next` / `react-i18next`、`sonner`（toast）、`playwright`（推迟）、`@xyflow/react`（拓扑图最终用纯 CSS）。

@@ -7,7 +7,14 @@
 // SQLite 的 ALTER TABLE 只支持 RENAME / ADD COLUMN / DROP COLUMN，改类型、改空性、
 // 改默认值都要重建表 —— 这类改动在校验阶段直接拒绝，不生成执行必失败的 SQL。
 
+import {
+  buildOrderedMysqlAlterStatements,
+  computeMovedMysqlColumnKeys,
+  hasMysqlColumnOrderChange,
+} from "@/lib/ddl-mysql-order";
 import type { ColumnMeta, ConstraintMeta, DriverKind, IndexMeta } from "@/lib/tauri-api";
+
+export { computeMovedMysqlColumnKeys, hasMysqlColumnOrderChange };
 
 /** PG / SQLite 双引号标识符引用（内部双引号双写转义） */
 function quoteIdent(name: string): string {
@@ -373,7 +380,8 @@ export type AlterKind =
   | "drop_not_null"
   | "set_default"
   | "drop_default"
-  | "rename";
+  | "rename"
+  | "reorder";
 
 /** 一条独立 ALTER TABLE 语句 */
 export interface AlterStatement {
@@ -434,11 +442,18 @@ export function validateAlterTable(input: AlterTableInput): string | null {
   const originals = new Map(
     input.original.map((item) => [item.name.toLowerCase(), item]),
   );
+  const movedMysqlKeys =
+    input.driver === "mysql"
+      ? computeMovedMysqlColumnKeys(input.original, input.columns)
+      : new Set<string>();
   for (const column of input.columns) {
     if (!column.name.trim()) return "列名不能为空";
-    // 完全未修改的存量列不会拼入任何 ALTER SQL，豁免其服务端原始类型校验，避免冷门扩展类型阻断同表改表
+    const movedMysql =
+      column.originName !== null &&
+      movedMysqlKeys.has(column.originName.trim().toLowerCase());
+    // 完全未修改且未移动的存量列不会拼入任何 ALTER SQL，豁免其服务端原始类型校验
     if (
-      !isUnchangedExistingColumn(column, originals) &&
+      (!isUnchangedExistingColumn(column, originals) || movedMysql) &&
       !isValidDataType(column.dataType)
     ) {
       return `列「${column.name}」类型不合法：${column.dataType}`;
@@ -526,6 +541,18 @@ export function mysqlMajorFromVersion(version: string | null | undefined): numbe
 export function buildAlterTableStatements(input: AlterTableInput): AlterStatement[] {
   const quote = input.driver === "mysql" ? quoteMysqlIdent : quoteIdent;
   const table = qualifiedTable(input);
+  // MySQL 检测到列顺序调整或新增列插队时，委托顺序感知引擎生成带 FIRST / AFTER 的最小化语句
+  if (
+    input.driver === "mysql" &&
+    hasMysqlColumnOrderChange(input.original, input.columns)
+  ) {
+    return buildOrderedMysqlAlterStatements({
+      tableSql: table,
+      mysqlMajor: input.mysqlMajor,
+      original: input.original,
+      columns: input.columns,
+    });
+  }
   const originals = new Map(
     input.original.map((column) => [column.name.toLowerCase(), column]),
   );

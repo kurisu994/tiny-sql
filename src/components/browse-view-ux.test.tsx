@@ -184,4 +184,19 @@ describe("BrowseView UX（DML 预览、页码直跳与只读双击引导）", ()
     fireEvent.click(screen.getByRole("button", { name: "进入编辑" }));
     expect(setEditModeSpy).toHaveBeenCalledWith("tab-users", true);
   });
+
+  it("进入编辑模式后右上角按钮显示「退出编辑」，点击后退出编辑模式", () => {
+    const setEditModeSpy = vi.fn();
+    useSessionStore.setState({ browseSetEditMode: setEditModeSpy });
+
+    const { rerender } = render(<BrowseView tab={makeTab({ editMode: false })} connectionId="c1" />);
+    expect(screen.getByRole("button", { name: "编辑" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "退出编辑" })).toBeNull();
+
+    rerender(<BrowseView tab={makeTab({ editMode: true })} connectionId="c1" />);
+    const exitBtn = screen.getByRole("button", { name: "退出编辑" });
+    expect(exitBtn).toBeInTheDocument();
+    fireEvent.click(exitBtn);
+    expect(setEditModeSpy).toHaveBeenCalledWith("tab-users", false);
+  });
 });

@@ -12,6 +12,7 @@ paths:
 ## 文件划分
 
 - `src/lib.rs`：公共契约、MySQL 实现与共享 SQL guard；
+- `src/mysql_context.rs`：MySQL 会话默认库解析、标识符校验转义、`USE` 文本协议切库与预处理缓存清理；
 - `src/error_sanitize.rs`：SQL 引擎诊断文本清洗与脱敏模块（屏蔽池超时/IO/TLS/传输层错误、剥离驱动前缀、脱敏 URI 账密与 `password=`/`pwd=`、压缩空白并截断 320 字符）；
 - `src/postgres.rs` + `src/postgres_ssl.rs` + `src/postgres_edits.rs`：PostgreSQL metadata / query / cancel、TLS 证书映射（`PgConnectOptions`）与列类型感知参数绑定；
 - `src/sqlite.rs`：SQLite（文件型连接 + progress handler 取消，**无 control pool**）；
@@ -49,6 +50,7 @@ control pool 是「同一连接参数独立连接池」，**不是**独立本地
 - 支持 5.7（`mysql_native_password`）与 8.0 / 8.4（`caching_sha2_password`）。
 - SSL 默认 `Disabled`；用户显式选择 Preferred / Required / Verify CA / Verify Identity 时，`src-tauri` 把模式与 CA / 客户端证书 / 私钥路径传给 `db-driver::MySqlConnectSettings`。**不要把「真实 TLS 尚未验收」写成「代码完全未启用」**。
 - `MySqlDriver::list_constraints` 用两条 information_schema 等值查询，避免结构页卡死。
+- `QueryOptions.database` / `begin_session_with_database`：执行前在目标连接上清空 `cache_statement` 并用文本协议 `USE \`db\`` 切库（自由读查询使用 `persistent(false)` 防跨库同名表复用旧库 `statement_id`）；`query_many` 复用单连接顺序执行并在结束后 `RESET CONNECTION` 清理归池；`list_databases` 基于初始 `default_database` 计算 `is_current`，避免被池连接切库污染。
 
 ## PostgreSQL 专属
 

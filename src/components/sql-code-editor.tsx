@@ -1,11 +1,90 @@
 "use client";
 
+import {
+  acceptCompletion,
+  autocompletion,
+  completionStatus,
+} from "@codemirror/autocomplete";
 import { sql } from "@codemirror/lang-sql";
 import { forceLinting, linter, lintGutter, type Diagnostic } from "@codemirror/lint";
-import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
+import {
+  Compartment,
+  EditorSelection,
+  EditorState,
+  Prec,
+  type ChangeSpec,
+  type Extension,
+} from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { useEffect, useMemo, useRef } from "react";
+
+/** 编辑器核心扩展配置代次：调整 keymap / autocompletion 等核心扩展时递增，触发 dev HMR 原地重建 EditorView */
+const EDITOR_SETUP_VERSION = 2;
+
+/** 单光标插入 2 空格，跨行选区对选中行统一右缩进 2 空格（避免按 Tab 焦点飞出编辑器） */
+function indentSqlWithTab(view: EditorView): boolean {
+  if (view.state.readOnly) return false;
+  const changes = view.state.changeByRange((range) => {
+    const startLine = view.state.doc.lineAt(range.from);
+    const endLine = view.state.doc.lineAt(range.to);
+    if (range.empty || startLine.number === endLine.number) {
+      return {
+        changes: { from: range.from, to: range.to, insert: "  " },
+        range: EditorSelection.cursor(range.from + 2),
+      };
+    }
+    const lineChanges: ChangeSpec[] = [];
+    for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+      const line = view.state.doc.line(ln);
+      lineChanges.push({ from: line.from, insert: "  " });
+    }
+    const lineCount = endLine.number - startLine.number + 1;
+    return {
+      changes: lineChanges,
+      range: EditorSelection.range(range.from + 2, range.to + lineCount * 2),
+    };
+  });
+  view.dispatch(changes, { scrollIntoView: true, userEvent: "input.indent" });
+  return true;
+}
+
+/** Shift-Tab 对当前行或选中行左反缩进（移除行首最多 2 个空格或 1 个制表符） */
+function outdentSqlWithShiftTab(view: EditorView): boolean {
+  if (view.state.readOnly) return false;
+  const changes = view.state.changeByRange((range) => {
+    const startLine = view.state.doc.lineAt(range.from);
+    const endLine = view.state.doc.lineAt(range.to);
+    const lineChanges: ChangeSpec[] = [];
+    let removedBeforeFrom = 0;
+    let totalRemoved = 0;
+    for (let ln = startLine.number; ln <= endLine.number; ln += 1) {
+      const line = view.state.doc.line(ln);
+      let removeLen = 0;
+      if (line.text.startsWith("  ")) removeLen = 2;
+      else if (line.text.startsWith("\t") || line.text.startsWith(" ")) removeLen = 1;
+      if (removeLen > 0) {
+        lineChanges.push({ from: line.from, to: line.from + removeLen });
+        if (ln === startLine.number) {
+          removedBeforeFrom = Math.min(removeLen, range.from - line.from);
+        }
+        totalRemoved += removeLen;
+      }
+    }
+    if (lineChanges.length === 0) {
+      return { range };
+    }
+    return {
+      changes: lineChanges,
+      range: EditorSelection.range(
+        Math.max(startLine.from, range.from - removedBeforeFrom),
+        Math.max(startLine.from, range.to - totalRemoved),
+      ),
+    };
+  });
+  view.dispatch(changes, { scrollIntoView: true, userEvent: "delete.dedent" });
+  return true;
+}
 
 import {
   analyzeSqlEditorText,
@@ -239,6 +318,8 @@ export function SqlCodeEditor({
   const onRunRef = useRef(onRun);
   const onSelectionRef = useRef(onSelectionChange);
   const onOpenAiAssistRef = useRef(onOpenAiAssist);
+  /** 快速输入后在补全防抖（25ms）尚未落定前按 Tab，暂存 200ms 待采纳窗口，补全激活瞬间自动采纳 */
+  const pendingTabAcceptUntilRef = useRef(0);
 
   // 每实例独立 Compartment，避免同页存在多个编辑器实例时互相覆盖配置
   const editableCompartmentRef = useRef(new Compartment());
@@ -285,11 +366,35 @@ export function SqlCodeEditor({
         doc: value,
         extensions: [
           basicSetup,
+          // 本地内存元数据补全无需 100ms 防抖与 75ms 交互锁，避免刚敲完字立刻按 Tab 被忽略
+          autocompletion({
+            activateOnTypingDelay: 25,
+            interactionDelay: 0,
+          }),
           appleEditorTheme,
           frameCompartment.of(borderless ? borderlessTheme : []),
           lintGutter(),
-          Prec.high(
+          Prec.highest(
             keymap.of([
+              {
+                key: "Tab",
+                run: (editorView) => {
+                  if (acceptCompletion(editorView)) {
+                    pendingTabAcceptUntilRef.current = 0;
+                    return true;
+                  }
+                  // 补全查询正处于 pending 防抖态：立即吃掉 Tab 防焦点跳出，待激活瞬间自动采纳
+                  if (completionStatus(editorView.state) === "pending") {
+                    pendingTabAcceptUntilRef.current = Date.now() + 200;
+                    return true;
+                  }
+                  return indentSqlWithTab(editorView);
+                },
+              },
+              {
+                key: "Shift-Tab",
+                run: outdentSqlWithShiftTab,
+              },
               {
                 key: "Mod-Enter",
                 run: () => {
@@ -312,10 +417,28 @@ export function SqlCodeEditor({
           lintCompartment.of(sqlLintExtension(queryErrorMsg, driver)),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
+              // 用户继续打字或编辑文档时取消旧的待采纳 Tab 标记
+              if (pendingTabAcceptUntilRef.current > 0) {
+                pendingTabAcceptUntilRef.current = 0;
+              }
               onChangeRef.current(update.state.doc.toString());
             }
             if (update.docChanged || update.selectionSet) {
               publishSelection(update.state);
+            }
+            if (
+              pendingTabAcceptUntilRef.current > 0 &&
+              completionStatus(update.state) === "active"
+            ) {
+              const stillFresh = Date.now() <= pendingTabAcceptUntilRef.current;
+              pendingTabAcceptUntilRef.current = 0;
+              if (stillFresh) {
+                queueMicrotask(() => {
+                  if (viewRef.current === update.view) {
+                    acceptCompletion(update.view);
+                  }
+                });
+              }
             }
           }),
         ],
@@ -325,11 +448,12 @@ export function SqlCodeEditor({
     viewRef.current = view;
     publishSelection(view.state);
     return () => {
+      pendingTabAcceptUntilRef.current = 0;
       view.destroy();
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [EDITOR_SETUP_VERSION]);
 
   useEffect(() => {
     const view = viewRef.current;

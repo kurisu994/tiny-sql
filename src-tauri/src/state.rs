@@ -139,6 +139,13 @@ impl Driver for ActiveDriver {
         self.inner().begin_session()
     }
 
+    fn begin_session_with_database<'a>(
+        &'a self,
+        database: Option<&'a str>,
+    ) -> DriverFuture<'a, Box<dyn DriverSession>> {
+        self.inner().begin_session_with_database(database)
+    }
+
     fn browse_table<'a>(
         &'a self,
         scope: &'a MetadataScope,

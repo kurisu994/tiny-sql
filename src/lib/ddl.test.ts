@@ -296,6 +296,93 @@ describe("buildAlterTableStatements（FR-253 修改表）", () => {
     };
   }
 
+  it("MySQL：上下拖动调整列顺序生成最小化 FIRST / AFTER 语句并保护主键与默认值/注释", () => {
+    const original: ColumnMeta[] = [
+      col({ name: "id", dataType: "bigint", nullable: false, columnKey: "PRI" }),
+      col({ name: "passed", dataType: "tinyint(1)", nullable: false, defaultValue: "0" }),
+      col({
+        name: "compliance_level",
+        dataType: "enum('fully_compliant','non_compliant')",
+        nullable: true,
+        defaultValue: "fully_compliant",
+        comment: "合规等级",
+      }),
+      col({ name: "item_score", dataType: "decimal(5,2)", nullable: false, defaultValue: "0.00" }),
+    ];
+
+    // 1) 把 item_score 上移到 passed 后面：仅移动 item_score，其余列与主键零干扰
+    const moveMiddle: AlterTableInput = {
+      driver: "mysql",
+      mysqlMajor: 8,
+      database: "fw_agreas",
+      table: "quality_check_details",
+      original,
+      columns: [
+        alterCol("id", { dataType: "bigint", nullable: false }),
+        alterCol("passed", { dataType: "tinyint(1)", nullable: false, defaultValue: "0" }),
+        alterCol("item_score", { dataType: "decimal(5,2)", nullable: false, defaultValue: "0.00" }),
+        alterCol("compliance_level", {
+          dataType: "enum('fully_compliant','non_compliant')",
+          nullable: true,
+          defaultValue: "fully_compliant",
+        }),
+      ],
+    };
+    expect(validateAlterTable(moveMiddle)).toBeNull();
+    const middleStmts = buildAlterTableStatements(moveMiddle);
+    expect(middleStmts).toEqual([
+      {
+        kind: "reorder",
+        sql: "ALTER TABLE `fw_agreas`.`quality_check_details` MODIFY COLUMN `item_score` decimal(5,2) NOT NULL DEFAULT 0.00 AFTER `passed`;",
+        dangerous: false,
+      },
+    ]);
+
+    // 2) 把 compliance_level 移到首列（主键前）：生成 FIRST，自动给 enum 裸默认值补单引号并保留 COMMENT，且绝不触碰主键列 id
+    const moveFirst: AlterTableInput = {
+      ...moveMiddle,
+      columns: [
+        alterCol("compliance_level", {
+          dataType: "enum('fully_compliant','non_compliant')",
+          nullable: true,
+          defaultValue: "fully_compliant",
+        }),
+        alterCol("id", { dataType: "bigint", nullable: false }),
+        alterCol("passed", { dataType: "tinyint(1)", nullable: false, defaultValue: "0" }),
+        alterCol("item_score", { dataType: "decimal(5,2)", nullable: false, defaultValue: "0.00" }),
+      ],
+    };
+    expect(buildAlterTableSql(moveFirst)).toBe(
+      "ALTER TABLE `fw_agreas`.`quality_check_details` MODIFY COLUMN `compliance_level` enum('fully_compliant','non_compliant') DEFAULT 'fully_compliant' COMMENT '合规等级' FIRST;",
+    );
+
+    // 3) 组合场景：改名 passed -> is_passed + 新增列插在 is_passed 后 + 删 item_score
+    const combo: AlterTableInput = {
+      ...moveMiddle,
+      columns: [
+        alterCol("id", { dataType: "bigint", nullable: false }),
+        alterCol("passed", {
+          name: "is_passed",
+          dataType: "tinyint(1)",
+          nullable: false,
+          defaultValue: "0",
+        }),
+        alterCol(null, { name: "reviewer", dataType: "varchar(64)", nullable: true }),
+        alterCol("compliance_level", {
+          dataType: "enum('fully_compliant','non_compliant')",
+          nullable: true,
+          defaultValue: "fully_compliant",
+        }),
+      ],
+    };
+    expect(validateAlterTable(combo)).toBeNull();
+    expect(buildAlterTableStatements(combo).map((s) => s.sql)).toEqual([
+      "ALTER TABLE `fw_agreas`.`quality_check_details` RENAME COLUMN `passed` TO `is_passed`;",
+      "ALTER TABLE `fw_agreas`.`quality_check_details` ADD COLUMN `reviewer` varchar(64) AFTER `is_passed`;",
+      "ALTER TABLE `fw_agreas`.`quality_check_details` DROP COLUMN `item_score`;",
+    ]);
+  });
+
   it("MySQL：含 enum/set 列与存量未改动列可正常改表，修改 enum 候选值生成 MODIFY COLUMN", () => {
     const enumType =
       "enum('fully_compliant','mostly_compliant','partially_compliant','slightly_non_compliant','non_compliant')";

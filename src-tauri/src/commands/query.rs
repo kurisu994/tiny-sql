@@ -329,8 +329,10 @@ pub async fn db_schema_overview(
 ///
 /// `row_limit` 用于区分表浏览 1000 行与 SQL 编辑器 10w 行；后端会强制 clamp。
 /// `allow_write` 只表示前端已做二次确认，真正的多语句/写操作护栏仍在 db-driver。
+/// `database` 为当前会话选中的 database：MySQL 在执行连接上 `USE` 切库，并同步写入 SQL 历史；
 /// `schema` 仅用于 SQL 历史元信息（FR-106），PostgreSQL 前端传当前选中 schema。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn db_query(
     state: State<'_, AppState>,
     id: String,
@@ -338,9 +340,15 @@ pub async fn db_query(
     query_id: Option<String>,
     row_limit: Option<u32>,
     allow_write: Option<bool>,
+    database: Option<String>,
     schema: Option<String>,
 ) -> Result<RowSet, QueryCommandError> {
     reject_query_if_read_only(&state, &id, &sql, allow_write.unwrap_or(false))?;
+    let active_db = database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let query_id = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     // 与 close/reconnect 串行化“取 driver + 注册 token”：这样重连要么能看到并
     // 取消本查询，要么查询取得的就是新 session driver，不会落进两个阶段之间。
@@ -368,6 +376,7 @@ pub async fn db_query(
             row_limit: row_limit.map(|v| v as usize).unwrap_or(QUERY_RESULT_LIMIT),
             allow_write: allow_write.unwrap_or(false),
             read_timeout,
+            database: active_db.clone(),
         },
         token,
     )
@@ -380,6 +389,7 @@ pub async fn db_query(
         &id,
         &driver,
         &sql,
+        active_db.as_deref(),
         schema.as_deref(),
         result.is_ok(),
     );
@@ -392,6 +402,7 @@ pub(crate) fn record_history(
     connection_id: &str,
     driver: &ActiveDriver,
     sql: &str,
+    database_override: Option<&str>,
     schema: Option<&str>,
     success: bool,
 ) {
@@ -399,7 +410,7 @@ pub(crate) fn record_history(
     if sql.is_empty() {
         return;
     }
-    let (connection_name, database) = {
+    let (connection_name, stored_database) = {
         let store = state.store.lock().unwrap();
         store
             .load()
@@ -412,6 +423,11 @@ pub(crate) fn record_history(
             })
             .unwrap_or_default()
     };
+    let database = database_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(stored_database);
     let mut sql_text = sql.to_string();
     if sql_text.chars().count() > HISTORY_SQL_MAX_CHARS {
         sql_text = sql_text.chars().take(HISTORY_SQL_MAX_CHARS).collect();
@@ -617,9 +633,15 @@ pub async fn db_query_many(
     sql: String,
     query_id: Option<String>,
     allow_write: Option<bool>,
+    database: Option<String>,
     schema: Option<String>,
 ) -> Result<db_driver::MultiQueryResult, QueryCommandError> {
     reject_query_if_read_only(&state, &id, &sql, allow_write.unwrap_or(false))?;
+    let active_db = database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let query_id = query_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let (driver, read_timeout, token) = {
         let lifecycle = state.connection_lifecycle(&id);
@@ -644,6 +666,7 @@ pub async fn db_query_many(
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: allow_write.unwrap_or(false),
             read_timeout,
+            database: active_db.clone(),
         },
         token,
     )
@@ -659,7 +682,15 @@ pub async fn db_query_many(
                 .all(|stmt| !matches!(stmt.outcome, db_driver::StatementOutcome::Error { .. }))
         })
         .unwrap_or(false);
-    record_history(&state, &id, &driver, &sql, schema.as_deref(), success);
+    record_history(
+        &state,
+        &id,
+        &driver,
+        &sql,
+        active_db.as_deref(),
+        schema.as_deref(),
+        success,
+    );
     result.map_err(QueryCommandError::from)
 }
 

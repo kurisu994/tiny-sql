@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   AlertCircleIcon,
-  InfoIcon,
+  GripVerticalIcon,
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
@@ -13,6 +13,11 @@ import {
 
 import { typeOptionsForDriver } from "@/components/ddl/column-types";
 import { SqlPreviewTray } from "@/components/ddl/sql-preview-tray";
+import {
+  SheetMaximizeButton,
+  SheetResizeHandles,
+  useResizableSheet,
+} from "@/components/ddl/use-resizable-sheet";
 import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
 import { createOperationTarget } from "@/components/shared/operation-target";
 import { Badge } from "@/components/ui/badge";
@@ -26,9 +31,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useDragSort } from "@/hooks/use-drag-sort";
 import {
   buildAlterTableSql,
   buildAlterTableStatements,
+  computeMovedMysqlColumnKeys,
   isValidDataType,
   mysqlMajorFromVersion,
   validateAlterTable,
@@ -194,6 +201,75 @@ export function AlterTableDialog({
     () => (validation ? [] : buildAlterTableStatements(input)),
     [input, validation],
   );
+  const movedOriginKeys = useMemo(
+    () =>
+      driver === "mysql"
+        ? computeMovedMysqlColumnKeys(original, activeColumns)
+        : new Set<string>(),
+    [driver, original, activeColumns],
+  );
+
+  const resizable = useResizableSheet({
+    open,
+    defaultWidth: 860,
+    defaultHeight: 660,
+    minWidth: 640,
+    minHeight: 440,
+    storageKey: "tiny-sql:ddl-sheet-size",
+  });
+
+  const rowIds = useMemo(() => rows.map((row) => row.rowId), [rows]);
+  const dragSort = useDragSort<HTMLDivElement>(
+    rowIds,
+    (nextIds, groupKey) => {
+      setRows((prev) => {
+        if (groupKey === "added") {
+          const addedMap = new Map(
+            prev
+              .filter((item) => item.originName === null)
+              .map((item) => [item.rowId, item] as const),
+          );
+          const reorderedAdded = nextIds
+            .map((id) => addedMap.get(id))
+            .filter((item): item is AlterRowState => Boolean(item));
+          let cursor = 0;
+          return prev.map((item) =>
+            item.originName === null
+              ? (reorderedAdded[cursor++] ?? item)
+              : item,
+          );
+        }
+        const byId = new Map(prev.map((item) => [item.rowId, item] as const));
+        const next = nextIds
+          .map((id) => byId.get(id))
+          .filter((item): item is AlterRowState => Boolean(item));
+        return next.length === prev.length ? next : prev;
+      });
+    },
+    driver === "mysql" ? undefined : { groupAttr: "data-drag-group" },
+  );
+
+  /** 当前拖拽指示线命中的行 ID 与位置（top / bottom），用 inset box-shadow 绘制避免破坏 table 结构 */
+  const dropIndicator = useMemo(() => {
+    if (dragSort.draggingId === null || dragSort.dropIndex === null) {
+      return null;
+    }
+    const scoped =
+      driver === "mysql"
+        ? rows
+        : rows.filter((item) => item.originName === null);
+    if (scoped.length === 0) return null;
+    if (dragSort.dropIndex < scoped.length) {
+      return {
+        rowId: scoped[dragSort.dropIndex].rowId,
+        edge: "top" as const,
+      };
+    }
+    return {
+      rowId: scoped[scoped.length - 1].rowId,
+      edge: "bottom" as const,
+    };
+  }, [dragSort.draggingId, dragSort.dropIndex, driver, rows]);
 
   function patchRow(rowId: string, patch: Partial<AlterRowState>) {
     setRows((items) =>
@@ -219,6 +295,12 @@ export function AlterTableDialog({
     if (row.originName === null || row.markedDeleted) return false;
     const orig = originalByName.get(row.originName);
     if (!orig) return false;
+    if (
+      driver === "mysql" &&
+      movedOriginKeys.has(row.originName.trim().toLowerCase())
+    ) {
+      return true;
+    }
     return (
       row.name !== orig.name ||
       normalizeText(row.dataType).toLowerCase() !==
@@ -266,6 +348,7 @@ export function AlterTableDialog({
         try {
           await dbApi.query(openId, statement.sql, {
             allowWrite: true,
+            database,
             schema,
           });
           appliedCount += 1;
@@ -294,7 +377,7 @@ export function AlterTableDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         size="sheet"
-        className="sm:max-w-3xl max-h-[88vh]"
+        style={resizable.sheetStyle}
         showCloseButton={false}
       >
         <form onSubmit={onSubmit} className="flex min-h-0 flex-1 flex-col">
@@ -308,27 +391,33 @@ export function AlterTableDialog({
                 />
                 <DialogTitle>修改表结构</DialogTitle>
               </div>
-              <ConnectionIdentityBadge
-                target={operationTarget}
-                variant="sheet"
-              />
+              <div className="flex items-center gap-1.5">
+                <ConnectionIdentityBadge
+                  target={operationTarget}
+                  variant="sheet"
+                />
+                <SheetMaximizeButton
+                  isMaximized={resizable.isMaximized}
+                  onToggle={resizable.toggleMaximize}
+                  disabled={saving}
+                />
+              </div>
             </div>
           </DialogHeader>
 
-          {/* 独立可滚动正文区 */}
-          <DialogBody className="flex flex-col gap-3">
-            {/* 方言与主键保护提示 */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-sidebar/50 px-3 py-2 text-[11px] text-muted-foreground">
-              <div className="flex items-center gap-1.5">
-                <InfoIcon
-                  className="size-3.5 shrink-0 text-primary-accent"
-                  strokeWidth={1.75}
-                />
-                <span>
-                  {driver === "sqlite"
-                    ? "SQLite 仅支持新增列、删除列与非主键列重命名；修改类型、空性或默认值需重建表。"
-                    : "主键列不可重命名或删除；非主键列支持改名，危险变更将在下方独立成条高亮。"}
+          {/* 弹性正文区：拉高弹窗时列编辑表格自动扩展可见行数 */}
+          <DialogBody className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+            {/* 列定义顶栏：与新建表对齐，去掉冗余说明框把空间还给列网格 */}
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-foreground tabular-nums">
+                  列定义（{activeRowCount}）
                 </span>
+                {driver === "sqlite" && (
+                  <span className="text-[11px] text-muted-foreground">
+                    仅支持增删列与改名
+                  </span>
+                )}
               </div>
               <Button
                 type="button"
@@ -343,11 +432,17 @@ export function AlterTableDialog({
             </div>
 
             {/* 列定义 Diff 网格 */}
-            <div className="max-h-64 overflow-auto rounded-xl border border-border bg-card">
+            <div
+              ref={dragSort.containerRef}
+              className="min-h-48 flex-1 overflow-auto rounded-xl border border-border bg-card"
+            >
               <table className="w-full border-collapse text-xs">
                 <thead className="sticky top-0 z-10 bg-sidebar/95 backdrop-blur-sm">
                   <tr className="border-b border-border text-left text-[11px] font-medium text-muted-foreground">
-                    <th className="w-8 px-2 py-2 text-center font-medium">
+                    <th className="w-7 px-1 py-2 text-center font-medium">
+                      <span className="sr-only">排序</span>
+                    </th>
+                    <th className="w-8 px-1.5 py-2 text-center font-medium">
                       态
                     </th>
                     <th className="px-2 py-2 font-medium">列名</th>
@@ -373,15 +468,34 @@ export function AlterTableDialog({
                         row.dataType &&
                         !isValidDataType(row.dataType),
                     );
+                    const canDrag =
+                      !saving &&
+                      !row.markedDeleted &&
+                      (driver === "mysql" ? !isExistingPrimary : !existing);
+                    const isDragging = dragSort.draggingId === row.rowId;
+                    const indicatorEdge =
+                      dropIndicator?.rowId === row.rowId
+                        ? dropIndicator.edge
+                        : null;
+                    const dragGroup = existing ? "existing" : "added";
 
                     if (row.markedDeleted) {
                       return (
                         <tr
                           key={row.rowId}
+                          data-drag-id={row.rowId}
+                          data-drag-group={dragGroup}
                           data-alter-state="deleted"
-                          className="border-b border-grid-border bg-danger-subtle/40 text-muted-foreground last:border-b-0"
+                          className={cn(
+                            "border-b border-grid-border bg-danger-subtle/40 text-muted-foreground last:border-b-0",
+                            indicatorEdge === "top" &&
+                              "[&>td]:shadow-[inset_0_2px_0_0_var(--color-primary-accent)]",
+                            indicatorEdge === "bottom" &&
+                              "[&>td]:shadow-[inset_0_-2px_0_0_var(--color-primary-accent)]",
+                          )}
                         >
-                          <td className="px-2 py-1.5 text-center">
+                          <td className="px-1 py-1.5 text-center" />
+                          <td className="px-1.5 py-1.5 text-center">
                             <Badge variant="danger" size="xs">
                               -
                             </Badge>
@@ -421,6 +535,8 @@ export function AlterTableDialog({
                     return (
                       <tr
                         key={row.rowId}
+                        data-drag-id={row.rowId}
+                        data-drag-group={dragGroup}
                         data-alter-state={
                           !existing
                             ? "added"
@@ -432,9 +548,44 @@ export function AlterTableDialog({
                           "border-b border-grid-border last:border-b-0",
                           !existing && "bg-success-subtle/35",
                           modified && "bg-warning-subtle/35",
+                          isDragging && "bg-primary-subtle/35 opacity-55",
+                          indicatorEdge === "top" &&
+                            "[&>td]:shadow-[inset_0_2px_0_0_var(--color-primary-accent)]",
+                          indicatorEdge === "bottom" &&
+                            "[&>td]:shadow-[inset_0_-2px_0_0_var(--color-primary-accent)]",
                         )}
                       >
-                        <td className="px-2 py-1.5 text-center">
+                        <td className="px-1 py-1.5 text-center">
+                          <button
+                            type="button"
+                            disabled={!canDrag}
+                            aria-label={`拖动排序列 ${row.name || row.rowId}`}
+                            title={
+                              canDrag
+                                ? "拖动调整顺序"
+                                : isExistingPrimary
+                                  ? "主键列位置固定"
+                                  : "不支持调整已有列顺序"
+                            }
+                            onPointerDown={(e) => {
+                              if (!canDrag) return;
+                              e.preventDefault();
+                              dragSort.startDrag(row.rowId, e);
+                            }}
+                            className={cn(
+                              "inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors",
+                              canDrag
+                                ? "cursor-grab hover:bg-accent hover:text-foreground active:cursor-grabbing"
+                                : "cursor-not-allowed opacity-30",
+                            )}
+                          >
+                            <GripVerticalIcon
+                              className="size-3.5"
+                              strokeWidth={1.75}
+                            />
+                          </button>
+                        </td>
+                        <td className="px-1.5 py-1.5 text-center">
                           {!existing ? (
                             <Badge variant="success" size="xs">
                               +
@@ -551,6 +702,7 @@ export function AlterTableDialog({
 
             {/* 同屏可折叠实时 SQL 预览托盘 */}
             <SqlPreviewTray
+              className="shrink-0"
               statements={statements}
               hint={
                 validation ??
@@ -562,7 +714,7 @@ export function AlterTableDialog({
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
+                className="flex shrink-0 items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
               >
                 <AlertCircleIcon
                   className="mt-0.5 size-3.5 shrink-0"
@@ -593,6 +745,10 @@ export function AlterTableDialog({
             </Button>
           </DialogFooter>
         </form>
+        <SheetResizeHandles
+          onStartResize={resizable.startResize}
+          onResetSize={resizable.resetSize}
+        />
       </DialogContent>
     </Dialog>
   );

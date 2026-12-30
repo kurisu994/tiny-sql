@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 pub mod browse_filter;
 pub mod data_diff;
 pub mod error_sanitize;
+mod mysql_context;
 mod postgres;
 mod postgres_edits;
 pub mod postgres_ssl;
@@ -236,7 +237,7 @@ fn extract_sql_error_line(detail: &str) -> Option<u32> {
 }
 
 /// SQL 执行选项。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct QueryOptions {
     /// 最多返回多少行；后端会强制 clamp 到 `1..=QUERY_RESULT_LIMIT`。
     pub row_limit: usize,
@@ -244,6 +245,8 @@ pub struct QueryOptions {
     pub allow_write: bool,
     /// 读查询语句级超时；`None` 表示不启用。仅作用于只读路径，不作用于写语句。
     pub read_timeout: Option<Duration>,
+    /// 当前会话选中的数据库上下文（MySQL 用于在执行连接上 `USE` 切库；PG / SQLite 忽略）。
+    pub database: Option<String>,
 }
 
 impl Default for QueryOptions {
@@ -252,6 +255,7 @@ impl Default for QueryOptions {
             row_limit: QUERY_RESULT_LIMIT,
             allow_write: false,
             read_timeout: None,
+            database: None,
         }
     }
 }
@@ -262,10 +266,11 @@ impl QueryOptions {
             row_limit: TABLE_PREVIEW_LIMIT,
             allow_write: false,
             read_timeout: None,
+            database: None,
         }
     }
 
-    fn effective_limit(self) -> usize {
+    fn effective_limit(&self) -> usize {
         self.row_limit.clamp(1, QUERY_RESULT_LIMIT)
     }
 }
@@ -399,6 +404,9 @@ pub struct ColumnMeta {
     pub column_key: String,
     pub default_value: Option<String>,
     pub comment: Option<String>,
+    /// 枚举列候选值（PostgreSQL 来自 pg_enum；MySQL 由 data_type 中的 enum(...) 承载）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<Vec<String>>,
 }
 
 /// 查询结果集 —— v0.1 所有单元格统一转成字符串展示，None 表示 SQL NULL
@@ -841,6 +849,15 @@ pub trait Driver: Send + Sync {
     /// 普通查询继续走 `query` 的 pool 路径，两者互不影响。
     fn begin_session(&self) -> DriverFuture<'_, Box<dyn DriverSession>>;
 
+    /// 按可选默认数据库上下文开启独占事务 session（MySQL 在 START TRANSACTION 前执行 `USE`；其他方言忽略 `database`）。
+    fn begin_session_with_database<'a>(
+        &'a self,
+        database: Option<&'a str>,
+    ) -> DriverFuture<'a, Box<dyn DriverSession>> {
+        let _ = database;
+        self.begin_session()
+    }
+
     /// 浏览表数据：服务端筛选 / 排序 / 分页 + 总行数（FR-242）。
     ///
     /// `query.filters` 的列名必须先经应用层白名单校验；driver 负责标识符引用
@@ -912,6 +929,8 @@ pub struct MySqlDriver {
     pool: MySqlPool,
     /// 独立 control pool：只用于 `KILL QUERY`，不从主 pool 借连接，避免主 pool 满时取消也卡住。
     control_pool: MySqlPool,
+    /// 连接建立时配置的初始默认数据库（留空为 `None`），用于稳定返回 `is_current` 与缺省回退。
+    default_database: Option<String>,
 }
 
 /// MySQL SSL 模式。默认禁用以适配内网 MySQL；需要 TLS 时由连接配置显式启用。
@@ -1022,8 +1041,13 @@ impl MySqlDriver {
         let control_pool = connect_pool(opts, 1, settings.connect_timeout)
             .await
             .map_err(|e| reclassify_tls(e, settings.ssl_mode))?;
+        let default_database = (!database.trim().is_empty()).then(|| database.trim().to_string());
 
-        Ok(Self { pool, control_pool })
+        Ok(Self {
+            pool,
+            control_pool,
+            default_database,
+        })
     }
 
     /// 用完整 `mysql://` URL 建立连接池。
@@ -1031,6 +1055,11 @@ impl MySqlDriver {
     /// integration 测试用 `TINY_SQL_TEST_MYSQL_URL`，未来隧道桥接也走本地端口 URL。
     pub async fn connect_url(url: &str) -> Result<Self, DriverError> {
         let opts = mysql_options_from_url(url)?;
+        let default_database = opts
+            .get_database()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let pool = MySqlPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(10))
@@ -1043,7 +1072,11 @@ impl MySqlDriver {
             .connect_with(opts)
             .await
             .map_err(|e| DriverError::ConnectFailed(e.to_string()))?;
-        Ok(Self { pool, control_pool })
+        Ok(Self {
+            pool,
+            control_pool,
+            default_database,
+        })
     }
 
     /// 跑一条 `SELECT 1`，用于连接测试。
@@ -1066,20 +1099,17 @@ impl MySqlDriver {
 
     /// 列出所有可见 database。
     pub async fn list_databases(&self) -> Result<Vec<DatabaseMeta>, DriverError> {
-        let current: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(query_failed)?;
         let rows = sqlx::query_as::<_, (String,)>(
             "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(query_failed)?;
+        let current = self.default_database.as_deref();
         Ok(rows
             .into_iter()
             .map(|(name,)| DatabaseMeta {
-                is_current: current.as_deref() == Some(name.as_str()),
+                is_current: current == Some(name.as_str()),
                 temporary: false,
                 name,
             })
@@ -1171,6 +1201,7 @@ impl MySqlDriver {
                     column_key,
                     default_value,
                     comment,
+                    enum_values: None,
                 },
             )
             .collect())
@@ -1415,6 +1446,7 @@ impl MySqlDriver {
                 column_key,
                 default_value,
                 comment: comment.filter(|text| !text.is_empty()),
+                enum_values: None,
             });
         }
 
@@ -1533,7 +1565,7 @@ impl MySqlDriver {
             .collect())
     }
 
-    /// 执行 SQL，支持顶层安全追加 LIMIT、10w 硬上限与 `KILL QUERY` 取消。
+    /// 执行 SQL，支持顶层安全追加 LIMIT、10w 硬上限、当前选中库上下文与 `KILL QUERY` 取消。
     pub async fn query_with_options(
         &self,
         sql: &str,
@@ -1543,21 +1575,29 @@ impl MySqlDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let prepared = prepare_query_sql(sql, options)?;
+        let prepared = prepare_query_sql(sql, &options)?;
         // 事务控制语句在 pool 连接上执行会把事务状态泄漏给下一个借用者（FR-244），
         // 必须走 begin_session 的独占连接
         if matches!(prepared.kind, PreparedSqlKind::TxControl(_)) {
             return Err(DriverError::TxRequiresSession);
         }
-        self.execute_prepared(&prepared, options.read_timeout, cancel_token)
+        let target_db = mysql_context::resolve_mysql_target_database(
+            options.database.as_deref(),
+            self.default_database.as_deref(),
+        );
+        if let Some(db) = target_db {
+            mysql_context::build_use_database_sql(db)?;
+        }
+        self.execute_prepared(&prepared, target_db, options.read_timeout, cancel_token)
             .await
     }
 
-    /// 按已分类语句在 pool 新连接上执行（`query` / `query_many` 共用）。
+    /// 按已分类语句在 pool 新连接上执行。
     /// 仅对 `PreparedSqlKind::Read` 施加 `read_timeout`；写语句不启用读超时。
     async fn execute_prepared(
         &self,
         prepared: &PreparedSql,
+        target_db: Option<&str>,
         read_timeout: Option<Duration>,
         cancel_token: CancellationToken,
     ) -> Result<RowSet, DriverError> {
@@ -1582,6 +1622,9 @@ impl MySqlDriver {
                             res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
                         }
                     };
+                    if let Some(db) = target_db {
+                        mysql_context::select_mysql_database(&mut conn, db, &exec_token).await?;
+                    }
                     self.fetch_read_rows(
                         &prepared.sql,
                         limit,
@@ -1611,6 +1654,9 @@ impl MySqlDriver {
                         res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
                     }
                 };
+                if let Some(db) = target_db {
+                    mysql_context::select_mysql_database(&mut conn, db, &cancel_token).await?;
+                }
                 self.execute_write(&prepared.sql, &mut conn, mysql_thread_id, cancel_token, true)
                     .await
             }
@@ -1618,7 +1664,10 @@ impl MySqlDriver {
         }
     }
 
-    /// 执行多语句脚本（FR-243）：拆分 → 预检 → 顺序执行，首错 / 取消中止。
+    /// 执行多语句脚本（FR-243）：拆分 → 预检 → 复用单条物理连接顺序执行，首错 / 取消中止。
+    ///
+    /// 复用同一条连接使脚本内 `USE` / `SET @var` / 临时表等会话态自然延续，
+    /// 结束前统一 `RESET CONNECTION` 清理后归还连接池，避免污染后续请求。
     pub async fn query_many(
         &self,
         sql: &str,
@@ -1628,21 +1677,105 @@ impl MySqlDriver {
         if cancel_token.is_cancelled() {
             return Err(DriverError::QueryCancelled);
         }
-        let (statements, prepared_list) = prepare_statements(sql, options, SqlDialect::MySql)?;
-        let driver = self.clone();
+        let (statements, prepared_list) = prepare_statements(sql, &options, SqlDialect::MySql)?;
+        let target_db = mysql_context::resolve_mysql_target_database(
+            options.database.as_deref(),
+            self.default_database.as_deref(),
+        );
+        if let Some(db) = target_db {
+            mysql_context::build_use_database_sql(db)?;
+        }
+
+        let mut conn = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(DriverError::QueryCancelled),
+            res = self.pool.acquire() => res.map_err(|e| DriverError::QueryFailed(e.to_string()))?,
+        };
+        let mysql_thread_id: u64 = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                conn.close_on_drop();
+                return Err(DriverError::QueryCancelled);
+            }
+            res = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut *conn) => {
+                res.map_err(|e| DriverError::QueryFailed(e.to_string()))?
+            }
+        };
+        if let Some(db) = target_db {
+            mysql_context::select_mysql_database(&mut conn, db, &cancel_token).await?;
+        }
+
         let read_timeout = options.read_timeout;
-        query_many_with(
-            statements,
-            prepared_list,
-            move |prepared, token| {
-                let driver = driver.clone();
-                Box::pin(
-                    async move { driver.execute_prepared(prepared, read_timeout, token).await },
-                )
-            },
-            cancel_token,
-        )
-        .await
+        let mut results: Vec<StatementResult> = Vec::with_capacity(statements.len());
+        let mut iter = statements.iter().zip(&prepared_list);
+        let mut stopped = false;
+        for (stmt, prepared) in iter.by_ref() {
+            if cancel_token.is_cancelled() {
+                stopped = true;
+                break;
+            }
+            let outcome = match prepared.kind {
+                PreparedSqlKind::Read {
+                    limit,
+                    server_capped,
+                } => {
+                    run_with_read_timeout(read_timeout, &cancel_token, |exec_token| {
+                        self.fetch_read_rows(
+                            &prepared.sql,
+                            limit,
+                            server_capped,
+                            &mut conn,
+                            mysql_thread_id,
+                            exec_token,
+                            false,
+                        )
+                    })
+                    .await
+                }
+                PreparedSqlKind::Write => {
+                    self.execute_write(
+                        &prepared.sql,
+                        &mut conn,
+                        mysql_thread_id,
+                        cancel_token.clone(),
+                        false,
+                    )
+                    .await
+                }
+                PreparedSqlKind::TxControl(_) => unreachable!("TxControl 已在 prepare 后拒绝"),
+            };
+            match outcome {
+                Ok(row_set) => results.push(StatementResult {
+                    sql: truncate_statement_sql(stmt),
+                    outcome: StatementOutcome::Ok { row_set },
+                }),
+                Err(error) => {
+                    results.push(StatementResult {
+                        sql: truncate_statement_sql(stmt),
+                        outcome: StatementOutcome::Error {
+                            key: error.i18n_key().to_string(),
+                            line: error.sql_line(),
+                            detail: error.sanitized_sql_detail(),
+                        },
+                    });
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        if stopped {
+            for (stmt, _) in iter {
+                results.push(StatementResult {
+                    sql: truncate_statement_sql(stmt),
+                    outcome: StatementOutcome::Skipped,
+                });
+            }
+        }
+        // 清理多语句期间可能改动的 USE / 会话变量 / 临时表，防止污染连接池
+        MySqlSession::cleanup(conn).await;
+        Ok(MultiQueryResult {
+            statements: results,
+        })
     }
 
     /// 浏览表数据（FR-242 / R3 / R4）：服务端筛选 / 排序 / 分页，COUNT 超时降级 None。
@@ -1869,7 +2002,8 @@ impl MySqlDriver {
             }
         };
 
-        let mut rows = sqlx::query(sql).fetch(&mut **conn);
+        // 自由 SQL 不进入连接级预处理缓存（persistent(false)），防止多库同名表在 USE 切库后误复用旧库 statement_id
+        let mut rows = sqlx::query(sql).persistent(false).fetch(&mut **conn);
         let mut data: Vec<Vec<Option<String>>> = Vec::new();
         let mut truncated = false;
 
@@ -2292,8 +2426,16 @@ impl Driver for MySqlDriver {
     }
 
     fn begin_session(&self) -> DriverFuture<'_, Box<dyn DriverSession>> {
+        self.begin_session_with_database(None)
+    }
+
+    fn begin_session_with_database<'a>(
+        &'a self,
+        database: Option<&'a str>,
+    ) -> DriverFuture<'a, Box<dyn DriverSession>> {
         Box::pin(async move {
-            Ok(Box::new(MySqlSession::begin(self.clone()).await?) as Box<dyn DriverSession>)
+            Ok(Box::new(MySqlSession::begin(self.clone(), database).await?)
+                as Box<dyn DriverSession>)
         })
     }
 
@@ -2376,11 +2518,21 @@ pub struct MySqlSession {
     conn: Option<sqlx::pool::PoolConnection<sqlx::MySql>>,
     mysql_thread_id: u64,
     in_transaction: bool,
+    /// 最近一次由应用层上下文注入的默认库；侧栏未切库时不重复发 USE，保留事务内手写 `USE` 效果。
+    applied_context_db: Option<String>,
 }
 
 impl MySqlSession {
-    /// 从主 pool 取一条连接并开启事务。
-    async fn begin(driver: MySqlDriver) -> Result<Self, DriverError> {
+    /// 从主 pool 取一条连接，按需切换默认库后开启事务。
+    async fn begin(driver: MySqlDriver, database: Option<&str>) -> Result<Self, DriverError> {
+        let target_db = mysql_context::resolve_mysql_target_database(
+            database,
+            driver.default_database.as_deref(),
+        )
+        .map(str::to_string);
+        if let Some(db) = target_db.as_deref() {
+            mysql_context::build_use_database_sql(db)?;
+        }
         let mut conn = driver
             .pool
             .acquire()
@@ -2390,6 +2542,9 @@ impl MySqlSession {
             .fetch_one(&mut *conn)
             .await
             .map_err(|e| DriverError::QueryFailed(e.to_string()))?;
+        if let Some(db) = target_db.as_deref() {
+            mysql_context::select_mysql_database(&mut conn, db, &CancellationToken::new()).await?;
+        }
         // 事务/会话管理语句走 text protocol：MySQL 预处理协议不支持（1295 ER_UNSUPPORTED_PS）
         conn.execute(sqlx::raw_sql("START TRANSACTION"))
             .await
@@ -2399,6 +2554,7 @@ impl MySqlSession {
             conn: Some(conn),
             mysql_thread_id,
             in_transaction: true,
+            applied_context_db: target_db,
         })
     }
 
@@ -2449,10 +2605,21 @@ impl DriverSession for MySqlSession {
             if cancel_token.is_cancelled() {
                 return Err(DriverError::QueryCancelled);
             }
-            let prepared = prepare_query_sql(sql, options)?;
+            let prepared = prepare_query_sql(sql, &options)?;
             let Some(conn) = self.conn.as_mut() else {
                 return Err(DriverError::SessionBroken);
             };
+            if let Some(explicit_db) = options
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if self.applied_context_db.as_deref() != Some(explicit_db) {
+                    mysql_context::select_mysql_database(conn, explicit_db, &cancel_token).await?;
+                    self.applied_context_db = Some(explicit_db.to_string());
+                }
+            }
             match prepared.kind {
                 PreparedSqlKind::Read {
                     limit,
@@ -3219,9 +3386,10 @@ where
 /// 多语句预检：拆分 + 逐条 guard 分类；事务控制语句整体拒绝（FR-243）。
 fn prepare_statements(
     sql: &str,
-    options: QueryOptions,
+    options: impl std::borrow::Borrow<QueryOptions>,
     dialect: SqlDialect,
 ) -> Result<(Vec<String>, Vec<PreparedSql>), DriverError> {
+    let options = options.borrow();
     let statements = split_statements(sql, dialect)?;
     let mut prepared_list = Vec::with_capacity(statements.len());
     for stmt in &statements {
@@ -3248,15 +3416,19 @@ pub enum SqlDialect {
 ///   `SELECT *` JOIN 的重名列在包装后会报 1060 Duplicate column name）；
 /// - MySQL SHOW/EXPLAIN/DESC、PostgreSQL SHOW/EXPLAIN 按元数据读处理；
 /// - 其余语句仅在 `allow_write=true` 时执行，作为 best-effort 写操作二次确认。
-fn prepare_query_sql(sql: &str, options: QueryOptions) -> Result<PreparedSql, DriverError> {
-    prepare_query_sql_for_dialect(sql, options, SqlDialect::MySql)
+fn prepare_query_sql(
+    sql: &str,
+    options: impl std::borrow::Borrow<QueryOptions>,
+) -> Result<PreparedSql, DriverError> {
+    prepare_query_sql_for_dialect(sql, options.borrow(), SqlDialect::MySql)
 }
 
 fn prepare_query_sql_for_dialect(
     sql: &str,
-    options: QueryOptions,
+    options: impl std::borrow::Borrow<QueryOptions>,
     dialect: SqlDialect,
 ) -> Result<PreparedSql, DriverError> {
+    let options = options.borrow();
     let sanitized = match dialect {
         SqlDialect::MySql => strip_literals_and_comments_for_dialect(sql, dialect),
         SqlDialect::Sqlite => mask_sqlite_trigger_body_semicolons(
@@ -3871,13 +4043,13 @@ mod tests {
             ("RELEASE SAVEPOINT sp1", TxControl::Neutral),
         ];
         for (sql, expected) in cases {
-            let prepared = prepare_query_sql(sql, options)
+            let prepared = prepare_query_sql(sql, &options)
                 .unwrap_or_else(|e| panic!("{sql} 应通过 guard: {e:?}"));
             assert!(
                 matches!(prepared.kind, PreparedSqlKind::TxControl(tx) if tx == *expected),
                 "{sql} 应识别为 TxControl::{expected:?}"
             );
-            let prepared_pg = prepare_query_sql_for_dialect(sql, options, SqlDialect::PostgreSql)
+            let prepared_pg = prepare_query_sql_for_dialect(sql, &options, SqlDialect::PostgreSql)
                 .unwrap_or_else(|e| panic!("PG: {sql} 应通过 guard: {e:?}"));
             assert!(
                 matches!(prepared_pg.kind, PreparedSqlKind::TxControl(tx) if tx == *expected),
@@ -3890,9 +4062,9 @@ mod tests {
     fn tx_keywords_inside_literals_are_not_tx_control() {
         let options = QueryOptions::default();
         // 字符串 / 注释里的 BEGIN 不触发事务控制分类
-        let prepared = prepare_query_sql("SELECT 'BEGIN'", options).expect("字面量应忽略");
+        let prepared = prepare_query_sql("SELECT 'BEGIN'", &options).expect("字面量应忽略");
         assert!(matches!(prepared.kind, PreparedSqlKind::Read { .. }));
-        let prepared = prepare_query_sql("SELECT 1 /* COMMIT */", options).expect("注释应忽略");
+        let prepared = prepare_query_sql("SELECT 1 /* COMMIT */", &options).expect("注释应忽略");
         assert!(matches!(prepared.kind, PreparedSqlKind::Read { .. }));
     }
 
@@ -4192,7 +4364,7 @@ mod tests {
             ..Default::default()
         };
 
-        let read = prepare_query_sql_for_dialect("SELECT * FROM t", options, SqlDialect::Sqlite)
+        let read = prepare_query_sql_for_dialect("SELECT * FROM t", &options, SqlDialect::Sqlite)
             .expect("SELECT 应按读处理");
         assert_eq!(
             read.kind,
@@ -4205,7 +4377,7 @@ mod tests {
 
         // 已有 LIMIT 的语句不再追加
         let capped =
-            prepare_query_sql_for_dialect("SELECT * FROM t LIMIT 3", options, SqlDialect::Sqlite)
+            prepare_query_sql_for_dialect("SELECT * FROM t LIMIT 3", &options, SqlDialect::Sqlite)
                 .expect("带 LIMIT 的 SELECT 应按读处理");
         assert_eq!(
             capped.kind,
@@ -4216,7 +4388,7 @@ mod tests {
         );
 
         // SQLite 的裸 VALUES 不能追加 LIMIT（语法错误），只能客户端截断
-        let values = prepare_query_sql_for_dialect("VALUES (1), (2)", options, SqlDialect::Sqlite)
+        let values = prepare_query_sql_for_dialect("VALUES (1), (2)", &options, SqlDialect::Sqlite)
             .expect("VALUES 应按读处理");
         assert_eq!(
             values.kind,
@@ -4230,7 +4402,7 @@ mod tests {
         for sql in ["PRAGMA table_info('t')", "EXPLAIN QUERY PLAN SELECT 1"] {
             assert!(
                 matches!(
-                    prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite)
+                    prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite)
                         .expect("元数据语句应免写确认")
                         .kind,
                     PreparedSqlKind::Read {
@@ -4245,7 +4417,7 @@ mod tests {
         // 无参数的 PRAGMA 是查询形式，一定只读
         for sql in ["PRAGMA journal_mode", "PRAGMA user_version"] {
             assert!(
-                prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite).is_ok(),
+                prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite).is_ok(),
                 "{sql} 是查询形式应放行"
             );
         }
@@ -4258,7 +4430,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite),
+                    prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite),
                     Err(DriverError::WriteRequiresConfirmation)
                 ),
                 "{sql} 会改库，应要求写确认"
@@ -4271,18 +4443,18 @@ mod tests {
             "PRAGMA index_list('t')",
         ] {
             assert!(
-                prepare_query_sql_for_dialect(sql, options, SqlDialect::Sqlite).is_ok(),
+                prepare_query_sql_for_dialect(sql, &options, SqlDialect::Sqlite).is_ok(),
                 "{sql} 是内省 pragma 应放行"
             );
         }
 
         // MySQL 专属的 SHOW / DESCRIBE 在 SQLite 里不是读语句
         assert!(matches!(
-            prepare_query_sql_for_dialect("SHOW TABLES", options, SqlDialect::Sqlite),
+            prepare_query_sql_for_dialect("SHOW TABLES", &options, SqlDialect::Sqlite),
             Err(DriverError::WriteRequiresConfirmation)
         ));
         assert!(matches!(
-            prepare_query_sql_for_dialect("DELETE FROM t", options, SqlDialect::Sqlite),
+            prepare_query_sql_for_dialect("DELETE FROM t", &options, SqlDialect::Sqlite),
             Err(DriverError::WriteRequiresConfirmation)
         ));
     }

@@ -1,13 +1,24 @@
 "use client";
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertCircleIcon, PlusIcon, Table2Icon, Trash2Icon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  GripVerticalIcon,
+  PlusIcon,
+  Table2Icon,
+  Trash2Icon,
+} from "lucide-react";
 
 import {
   defaultIdType,
   typeOptionsForDriver,
 } from "@/components/ddl/column-types";
 import { SqlPreviewTray } from "@/components/ddl/sql-preview-tray";
+import {
+  SheetMaximizeButton,
+  SheetResizeHandles,
+  useResizableSheet,
+} from "@/components/ddl/use-resizable-sheet";
 import { ConnectionIdentityBadge } from "@/components/shared/connection-identity-badge";
 import { createOperationTarget } from "@/components/shared/operation-target";
 import { Button } from "@/components/ui/button";
@@ -20,6 +31,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { useDragSort } from "@/hooks/use-drag-sort";
 import {
   buildCreateTableSql,
   isValidDataType,
@@ -27,8 +39,16 @@ import {
   type CreateTableColumnInput,
 } from "@/lib/ddl";
 import { dbApi, translateError, type DriverKind } from "@/lib/tauri-api";
+import { cn } from "@/lib/utils";
 import { useConfirmStore } from "@/stores/confirm-store";
 import { useSessionStore } from "@/stores/session-store";
+
+/** 新建表行状态：附带稳定 rowId 供拖拽排序与 React key 绑定 */
+interface CreateColumnRowState extends CreateTableColumnInput {
+  rowId: string;
+}
+
+let createColSeq = 0;
 
 /** CreateTableDialog 公开属性契约 */
 export interface CreateTableDialogProps {
@@ -39,8 +59,10 @@ export interface CreateTableDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-function emptyColumn(): CreateTableColumnInput {
+function emptyColumn(): CreateColumnRowState {
+  createColSeq += 1;
   return {
+    rowId: `create_col_${createColSeq}`,
     name: "",
     dataType: "",
     nullable: true,
@@ -50,7 +72,7 @@ function emptyColumn(): CreateTableColumnInput {
   };
 }
 
-function initialColumns(driver: DriverKind): CreateTableColumnInput[] {
+function initialColumns(driver: DriverKind): CreateColumnRowState[] {
   return [
     {
       ...emptyColumn(),
@@ -81,11 +103,51 @@ export function CreateTableDialog({
 
   const [table, setTable] = useState("");
   const [comment, setComment] = useState("");
-  const [columns, setColumns] = useState<CreateTableColumnInput[]>(() =>
+  const [columns, setColumns] = useState<CreateColumnRowState[]>(() =>
     initialColumns(driver),
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const resizable = useResizableSheet({
+    open,
+    defaultWidth: 860,
+    defaultHeight: 660,
+    minWidth: 640,
+    minHeight: 440,
+    storageKey: "tiny-sql:ddl-sheet-size",
+  });
+
+  const columnIds = useMemo(() => columns.map((c) => c.rowId), [columns]);
+  const dragSort = useDragSort<HTMLDivElement>(columnIds, (nextIds) => {
+    setColumns((prev) => {
+      const byId = new Map(prev.map((item) => [item.rowId, item] as const));
+      const next = nextIds
+        .map((id) => byId.get(id))
+        .filter((item): item is CreateColumnRowState => Boolean(item));
+      return next.length === prev.length ? next : prev;
+    });
+  });
+
+  const dropIndicator = useMemo(() => {
+    if (
+      dragSort.draggingId === null ||
+      dragSort.dropIndex === null ||
+      columns.length === 0
+    ) {
+      return null;
+    }
+    if (dragSort.dropIndex < columns.length) {
+      return {
+        rowId: columns[dragSort.dropIndex].rowId,
+        edge: "top" as const,
+      };
+    }
+    return {
+      rowId: columns[columns.length - 1].rowId,
+      edge: "bottom" as const,
+    };
+  }, [dragSort.draggingId, dragSort.dropIndex, columns]);
 
   // 每次重新打开或切换方言时重置为干净的默认主键列
   useEffect(() => {
@@ -171,6 +233,8 @@ export function CreateTableDialog({
     try {
       await dbApi.query(openId, sql, {
         allowWrite: true,
+        database,
+        schema,
       });
       await refreshMetadata();
       onOpenChange(false);
@@ -185,7 +249,7 @@ export function CreateTableDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         size="sheet"
-        className="sm:max-w-3xl max-h-[88vh]"
+        style={resizable.sheetStyle}
         showCloseButton={false}
       >
         <form onSubmit={onSubmit} className="flex min-h-0 flex-1 flex-col">
@@ -199,17 +263,24 @@ export function CreateTableDialog({
                 />
                 <DialogTitle>新建表</DialogTitle>
               </div>
-              <ConnectionIdentityBadge
-                target={operationTarget}
-                variant="sheet"
-              />
+              <div className="flex items-center gap-1.5">
+                <ConnectionIdentityBadge
+                  target={operationTarget}
+                  variant="sheet"
+                />
+                <SheetMaximizeButton
+                  isMaximized={resizable.isMaximized}
+                  onToggle={resizable.toggleMaximize}
+                  disabled={saving}
+                />
+              </div>
             </div>
           </DialogHeader>
 
-          {/* 独立可滚动正文区 */}
-          <DialogBody className="flex flex-col gap-3.5">
+          {/* 独立可滚动正文区：拉高弹窗时列网格同步扩展 */}
+          <DialogBody className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto">
             {/* 表基本属性 */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid shrink-0 grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="flex flex-col gap-1.5 text-xs">
                 <span className="font-medium text-foreground">表名</span>
                 <Input
@@ -242,8 +313,8 @@ export function CreateTableDialog({
             </div>
 
             {/* 列编辑网格 */}
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between">
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              <div className="flex shrink-0 items-center justify-between">
                 <span className="text-xs font-medium text-foreground">
                   列定义（{columns.length}）
                 </span>
@@ -261,10 +332,16 @@ export function CreateTableDialog({
                 </Button>
               </div>
 
-              <div className="max-h-60 overflow-auto rounded-xl border border-border bg-card">
+              <div
+                ref={dragSort.containerRef}
+                className="min-h-48 flex-1 overflow-auto rounded-xl border border-border bg-card"
+              >
                 <table className="w-full border-collapse text-xs">
                   <thead className="sticky top-0 z-10 bg-sidebar/95 backdrop-blur-sm">
                     <tr className="border-b border-border text-left text-[11px] font-medium text-muted-foreground">
+                      <th className="w-7 px-1 py-2 text-center font-medium">
+                        <span className="sr-only">排序</span>
+                      </th>
                       <th className="px-2.5 py-2 font-medium">列名</th>
                       <th className="px-2.5 py-2 font-medium">类型</th>
                       <th className="w-12 px-2 py-2 text-center font-medium">
@@ -287,11 +364,43 @@ export function CreateTableDialog({
                       const typeInvalid = Boolean(
                         column.dataType && !isValidDataType(column.dataType),
                       );
+                      const isDragging = dragSort.draggingId === column.rowId;
+                      const indicatorEdge =
+                        dropIndicator?.rowId === column.rowId
+                          ? dropIndicator.edge
+                          : null;
                       return (
                         <tr
-                          key={index}
-                          className="border-b border-grid-border last:border-b-0"
+                          key={column.rowId}
+                          data-drag-id={column.rowId}
+                          className={cn(
+                            "border-b border-grid-border last:border-b-0",
+                            isDragging && "bg-primary-subtle/35 opacity-55",
+                            indicatorEdge === "top" &&
+                              "[&>td]:shadow-[inset_0_2px_0_0_var(--color-primary-accent)]",
+                            indicatorEdge === "bottom" &&
+                              "[&>td]:shadow-[inset_0_-2px_0_0_var(--color-primary-accent)]",
+                          )}
                         >
+                          <td className="px-1 py-1.5 text-center">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              aria-label={`拖动排序列 ${column.name || `第 ${index + 1} 列`}`}
+                              title="拖动调整顺序"
+                              onPointerDown={(e) => {
+                                if (saving) return;
+                                e.preventDefault();
+                                dragSort.startDrag(column.rowId, e);
+                              }}
+                              className="inline-flex size-6 cursor-grab items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-30"
+                            >
+                              <GripVerticalIcon
+                                className="size-3.5"
+                                strokeWidth={1.75}
+                              />
+                            </button>
+                          </td>
                           <td className="px-2 py-1.5">
                             <Input
                               sizeVariant="sm"
@@ -418,6 +527,7 @@ export function CreateTableDialog({
 
             {/* 同屏可折叠实时 SQL 预览托盘 */}
             <SqlPreviewTray
+              className="shrink-0"
               sql={sqlPreview}
               hint={validation}
               invalid={Boolean(validation)}
@@ -426,7 +536,7 @@ export function CreateTableDialog({
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
+                className="flex shrink-0 items-start gap-2 rounded-xl border border-danger/25 bg-danger-subtle/55 px-3 py-2 text-xs text-danger-foreground"
               >
                 <AlertCircleIcon
                   className="mt-0.5 size-3.5 shrink-0"
@@ -452,6 +562,10 @@ export function CreateTableDialog({
             </Button>
           </DialogFooter>
         </form>
+        <SheetResizeHandles
+          onStartResize={resizable.startResize}
+          onResetSize={resizable.resetSize}
+        />
       </DialogContent>
     </Dialog>
   );

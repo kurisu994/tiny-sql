@@ -247,6 +247,7 @@ mod tests {
             column_key: String::new(),
             default_value: None,
             comment: None,
+            enum_values: None,
         }
     }
 

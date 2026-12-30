@@ -384,4 +384,60 @@ describe("EditableTable（FR-250）", () => {
     expect(screen.getByText("外键引用")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /打开引用行/ })).toBeNull();
   });
+
+  it("枚举列双击渲染下拉选择并即选即写回，同时检查器也展示枚举下拉", () => {
+    const enumRowSet: RowSet = {
+      columns: ["id", "score_level"],
+      rows: [
+        ["1", "unqualified"],
+        ["2", null],
+      ],
+      truncated: false,
+    };
+    const { onCellEdit } = renderTable([], {
+      rowSet: enumRowSet,
+      columnMetas: [
+        {
+          name: "id",
+          dataType: "bigint",
+          nullable: false,
+          columnKey: "PRI",
+          defaultValue: null,
+          comment: null,
+        },
+        {
+          name: "score_level",
+          dataType: "enum('good','qualified','needs_improvement','unqualified')",
+          nullable: true,
+          columnKey: "",
+          defaultValue: null,
+          comment: null,
+        },
+      ],
+    });
+
+    // 双击已有枚举值 → 渲染下拉选择并直接选 "good"
+    fireEvent.doubleClick(screen.getByText("unqualified"));
+    const select = screen.getByLabelText("选择 score_level 枚举值") as HTMLSelectElement;
+    expect(select.value).toBe("v:unqualified");
+    fireEvent.change(select, { target: { value: "v:good" } });
+    expect(onCellEdit).toHaveBeenCalledWith('"1"', "score_level", "good");
+
+    // 双击 NULL 枚举单元格 → 选择 "qualified" 写回；也可切回 NULL
+    onCellEdit.mockClear();
+    fireEvent.doubleClick(screen.getByText("NULL"));
+    const nullSelect = screen.getByLabelText("选择 score_level 枚举值") as HTMLSelectElement;
+    expect(nullSelect.value).toBe("null");
+    fireEvent.change(nullSelect, { target: { value: "v:qualified" } });
+    expect(onCellEdit).toHaveBeenCalledWith('"2"', "score_level", "qualified");
+
+    // 打开右侧检查器 → 展示 ENUM 徽章与下拉选择
+    onCellEdit.mockClear();
+    fireEvent.click(screen.getByText("unqualified"));
+    fireEvent.click(screen.getByRole("button", { name: "检查器编辑" }));
+    expect(screen.getByText("ENUM")).toBeInTheDocument();
+    const inspectorSelect = screen.getByLabelText("枚举值选择") as HTMLSelectElement;
+    fireEvent.change(inspectorSelect, { target: { value: "v:needs_improvement" } });
+    expect(onCellEdit).toHaveBeenCalledWith('"1"', "score_level", "needs_improvement");
+  });
 });

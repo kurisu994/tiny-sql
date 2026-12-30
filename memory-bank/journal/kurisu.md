@@ -99,3 +99,26 @@
 - **根因**：`src/lib/ddl.ts` 原 `DATA_TYPE_PATTERN` 仅允许类型括号内出现数字精度（`\d+(,\d+)*`），导致 MySQL `information_schema.columns.column_type` 返回的 `enum('...')` / `set('...')` 被前端误判为不合法；且 `validateAlterTable` 对未改动的存量列也无条件走白名单校验，直接锁死整张表的「修改表结构」提交。
 - **修复**：新增线性扫描的 `isValidEnumOrSetType`（支持 `''` 与 `\'` 转义及字符集/排序规则修饰词，零 ReDoS 风险，拒绝空列表与括号外注入），扩展 `GENERAL_DATA_TYPE_PATTERN` 覆盖 `double precision`、`interval`、PG 数组 `[]` 与 `schema.type`；`validateAlterTable` 与 `AlterTableDialog` 对完全未改动的存量列豁免前端类型拦截；`SqlPreviewTray` 按 `hint` 自动区分「待填写必填项」与「校验未通过」。`tsc --noEmit` 与 DDL 32 条单测全绿。
 
+## 2026-12-30 — 改表与建表弹窗拖拽缩放与列上下拖拽排序
+
+- **弹窗拖拽缩放**：新增 `src/components/ddl/use-resizable-sheet.tsx`，利用居中 Sheet 单边位移 `×2` 与鼠标 1:1 跟手算法支持左/右/下边缘与左下/右下角拖拽缩放、双击抓手复原、顶栏最大化/还原及 `localStorage`（`tiny-sql:ddl-sheet-size`）记忆；同步解除 `AlterTableDialog` 与 `CreateTableDialog` 内层表格 `max-h-64`/`max-h-60` 限制改为 `min-h-48 flex-1 overflow-auto`，缩放弹窗时可见行数与列宽实时同步扩展。
+- **列拖拽排序与 MySQL `FIRST` / `AFTER` 引擎**：拆出独立子模块 `src/lib/ddl-mysql-order.ts` 控制 `ddl.ts` 体量；通过带权 LIS 将主键列权重置 10000 锚定不动（防 `MODIFY COLUMN` 误伤后端未携带的 `AUTO_INCREMENT`），仅对真正挪动列和插队新增列生成最小化 `FIRST`/`AFTER` 语句，并安全补齐 `information_schema` 枚举/字符串裸默认值的单引号与保留 `COMMENT`；UI 复用指针式 `useDragSort`（规避 Tauri WebView HTML5 拖放问题），PostgreSQL/SQLite 改表仅对新增列分组开放拖拽。
+
+## 2026-12-30 — 数据网格枚举列下拉选择与「退出编辑」按钮优化
+
+- **右上角按钮文案**：`BrowseView` 进入编辑态后将右上角按钮从被动状态词「编辑中」改为明确动作词「退出编辑」（配 `XIcon`，保留浅琥珀色激活态提示）。
+- **枚举列下拉编辑（MySQL + PostgreSQL）**：Rust `ColumnMeta` 扩展可选 `enum_values`（PostgreSQL `list_columns` 通过 `pg_enum` 子查询返回有序枚举标签）；前端新建 `src/lib/column-enum.ts` 统一解析 `enumValues` 与 MySQL `enum(...)` 字面量；`BrowseView` 按绑定作用域读取/缓存 `ColumnMeta[]` 透传给 `EditableTable`，同时把内联单元格编辑器抽离为 `src/components/grid/inline-cell-editor.tsx`（减轻 1088 行的 `editable-table.tsx` 体量），并在 `CellInspector` 同步接入 `NativeSelect` 下拉选择。
+
+## 2026-12-30 — SQL 编辑器支持 `Tab` 键采纳自动补全
+
+- 通过 `pnpm add @codemirror/autocomplete@^6.20.4` 显式声明锁文件中已有的 `@codemirror/autocomplete`（复用 `basicSetup` 单一 6.20.4 实例，保证 `completionState` `StateField` 身份一致），在 `src/components/sql-code-editor.tsx` 的 `Prec.high(keymap.of(...))` 绑定 `{ key: "Tab", run: acceptCompletion }`，并在 `sql-code-editor.test.tsx` 补齐 `follow_re` → `Tab` → `follow_record` 回归测试。
+
+
+## 2026-12-30 — 修复 MySQL 已选数据库执行 SQL 仍报 `1046 (3D000): No database selected`
+
+- **根因**：连接配置未填默认 `database`（多库浏览场景如 `test1`）时 `MySqlPool` 物理连接 `DATABASE()` 为 `NULL`；即便填了默认库，侧栏切换 `selectedDb` 后池连接仍停留在旧库。此前自由 SQL 执行（`db_query` / `db_query_many` / `transaction_begin` / `transaction_query` / `db_export_query` / `db_import_dump`）均未向驱动透传 `database` 上下文，导致无库名前缀查询直接报 `1046` 且 `record_history` 丢失库名。
+- **关键防坑设计**：
+  - 抽离独立子模块 `crates/db-driver/src/mysql_context.rs`：先校验库名并反引号转义，切库前调用 `conn.clear_cached_statements()` 并用文本协议 `sqlx::raw_sql("USE ...")`（避开预处理协议 `1295`），切库失败即中止绝不落到旧库执行；同步把 `fetch_read_rows` 自由读查询改为 `.persistent(false)`，根除 `sqlx-mysql` 按裸 SQL 文本缓存 `statement_id` 导致的多库同名表串库隐患。
+  - `MySqlDriver::query_many` 改为单条物理连接顺序执行并结束时 `RESET CONNECTION` 清理归池；`MySqlSession` 记录 `applied_context_db`，既在 `START TRANSACTION` 前切库，又仅在侧栏 `selectedDb` 变化时再切库，保留事务内手写 `USE` 语义；`MySqlDriver::list_databases` 基于连接初始 `default_database` 稳定计算 `is_current`。
+  - 前端 `session-store.ts`（`resolveExecutionDatabase`）、`tauri-api.ts`、`use-workbench-actions.ts` 与各 DDL/同步弹窗同步透传目标 `database`。
+

@@ -166,6 +166,7 @@ export function CloneTableDialog({
     try {
       const result = await dbApi.queryMany(connection.id, sql, {
         allowWrite: true,
+        database,
         schema,
       });
       const failed = result.statements.find(

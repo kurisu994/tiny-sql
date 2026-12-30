@@ -123,4 +123,88 @@ describe("AlterTableDialog 列名编辑权限与软删除回归", () => {
       screen.getByDisplayValue("id", { normalizer: (s) => s }),
     ).not.toBeDisabled();
   });
+
+  it("支持最大化/还原弹窗尺寸，并可通过指针拖拽 MySQL 非主键列生成 AFTER 排序语句", () => {
+    const threeCols: ColumnMeta[] = [
+      {
+        name: "id",
+        dataType: "int",
+        nullable: false,
+        defaultValue: null,
+        columnKey: "PRI",
+        comment: null,
+      },
+      {
+        name: "alpha",
+        dataType: "varchar(64)",
+        nullable: true,
+        defaultValue: null,
+        columnKey: "",
+        comment: null,
+      },
+      {
+        name: "beta",
+        dataType: "decimal(5,2)",
+        nullable: false,
+        defaultValue: "0.00",
+        columnKey: "",
+        comment: null,
+      },
+    ];
+
+    render(
+      <AlterTableDialog
+        open
+        driver="mysql"
+        database="demo"
+        schema={null}
+        table="items"
+        original={threeCols}
+        onOpenChange={vi.fn()}
+        onApplied={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // 1) 最大化 / 还原尺寸切换
+    const dialog = screen.getByRole("dialog");
+    const maxBtn = screen.getByRole("button", { name: "最大化弹窗" });
+    fireEvent.click(maxBtn);
+    expect(dialog).toHaveStyle({ width: "calc(100vw - 2rem)" });
+    const restoreBtn = screen.getByRole("button", { name: "还原弹窗尺寸" });
+    fireEvent.click(restoreBtn);
+    expect(dialog.style.width).toMatch(/^\d+px$/);
+
+    // 2) 主键列手柄禁用，非主键列手柄可用
+    expect(screen.getByRole("button", { name: "拖动排序列 id" })).toBeDisabled();
+    const betaHandle = screen.getByRole("button", { name: "拖动排序列 beta" });
+    expect(betaHandle).not.toBeDisabled();
+
+    // 模拟 3 行垂直坐标：id [0..40], alpha [40..80], beta [80..120]
+    const dragRows = Array.from(
+      dialog.querySelectorAll<HTMLElement>("[data-drag-id]"),
+    );
+    expect(dragRows).toHaveLength(3);
+    dragRows.forEach((rowEl, idx) => {
+      vi.spyOn(rowEl, "getBoundingClientRect").mockReturnValue({
+        top: idx * 40,
+        bottom: (idx + 1) * 40,
+        left: 0,
+        right: 600,
+        width: 600,
+        height: 40,
+        x: 0,
+        y: idx * 40,
+        toJSON: () => ({}),
+      });
+    });
+
+    // 把 beta 从 y=100 向上拖到 y=45（落在 alpha 上半区 → 插在 id 之后、alpha 之前）
+    fireEvent.pointerDown(betaHandle, { button: 0, clientY: 100 });
+    fireEvent.pointerMove(window, { clientY: 45 });
+    fireEvent.pointerUp(window, { clientY: 45 });
+
+    expect(
+      screen.getByText(/MODIFY COLUMN `beta` decimal\(5,2\) NOT NULL DEFAULT 0\.00 AFTER `id`/),
+    ).toBeInTheDocument();
+  });
 });

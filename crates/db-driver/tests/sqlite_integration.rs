@@ -50,6 +50,7 @@ fn write_options() -> QueryOptions {
         row_limit: db_driver::QUERY_RESULT_LIMIT,
         allow_write: true,
         read_timeout: None,
+        ..Default::default()
     }
 }
 
@@ -312,6 +313,7 @@ async fn sqlite_query_applies_row_limit_and_marks_truncation() {
                 row_limit: 2,
                 allow_write: false,
                 read_timeout: None,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -390,6 +392,7 @@ async fn sqlite_bare_values_statement_executes() {
                 row_limit: 2,
                 allow_write: false,
                 read_timeout: None,
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1297,6 +1300,7 @@ async fn sqlite_read_timeout_interrupts_slow_read_only_and_keeps_pool_healthy() 
                 row_limit: 10,
                 allow_write: false,
                 read_timeout: Some(Duration::from_millis(40)),
+                ..Default::default()
             },
             CancellationToken::new(),
         )
@@ -1316,6 +1320,7 @@ async fn sqlite_read_timeout_interrupts_slow_read_only_and_keeps_pool_healthy() 
                 row_limit: 10,
                 allow_write: true,
                 read_timeout: Some(Duration::from_millis(500)),
+                ..Default::default()
             },
             CancellationToken::new(),
         )
