@@ -31,6 +31,8 @@ export interface SqlPreviewTrayProps {
   hint?: string | null;
   /** 是否存在校验错误 */
   invalid?: boolean;
+  /** 校验失败时的徽章文案（缺省按 hint 语义自动区分「校验未通过」与「待填写必填项」） */
+  invalidLabel?: string;
   /** 默认展开状态，默认 true */
   defaultExpanded?: boolean;
   /** 最大滚动高度类名，默认 max-h-36 */
@@ -48,6 +50,7 @@ export function SqlPreviewTray({
   statements,
   hint,
   invalid = false,
+  invalidLabel,
   defaultExpanded = true,
   maxHeightClassName = "max-h-36",
   className,
@@ -75,6 +78,12 @@ export function SqlPreviewTray({
     }
   }
 
+  const resolvedInvalidLabel =
+    invalidLabel ??
+    (hint && /不合法|不支持|不能|重复|必须|要求|无效|非法/.test(hint)
+      ? "校验未通过"
+      : "待填写必填项");
+
   return (
     <div
       data-slot="sql-preview-tray"
@@ -100,7 +109,7 @@ export function SqlPreviewTray({
           <span>{title}</span>
           {invalid ? (
             <Badge variant="warning" size="xs">
-              待填写必填项
+              {resolvedInvalidLabel}
             </Badge>
           ) : dangerCount > 0 ? (
             <Badge variant="danger" size="xs" className="tabular-nums">

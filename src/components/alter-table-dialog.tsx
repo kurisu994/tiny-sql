@@ -369,6 +369,7 @@ export function AlterTableDialog({
                     const modified = isModifiedExisting(row);
                     const typeInvalid = Boolean(
                       !row.markedDeleted &&
+                        (!existing || modified) &&
                         row.dataType &&
                         !isValidDataType(row.dataType),
                     );

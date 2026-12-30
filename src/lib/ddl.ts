@@ -62,13 +62,81 @@ export interface CreateTableInput {
   comment?: string;
 }
 
-/** 类型白名单格式：类型名 + 可选修饰词（varying 可在括号前）+ 可选 (n) / (n,n) 精度 + 常见修饰词，拒绝注入字符 */
-const DATA_TYPE_PATTERN =
-  /^[a-zA-Z][a-zA-Z0-9_]*(\s+(varying))?(\s*\(\s*\d+(\s*,\s*\d+)*\s*\))?(\s+(unsigned|zerofill|with time zone|without time zone))*$/i;
+/** 通用 SQL 类型白名单格式（支持多词标准类型、精度/参数、MySQL 修饰词与 PostgreSQL 数组），拒绝注入字符 */
+const GENERAL_DATA_TYPE_PATTERN =
+  /^(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?(?:double\s+precision|(?:national\s+)?(?:character|char)\s+varying|bit\s+varying|long\s+(?:varbinary|varchar)|(?:unsigned\s+)?big\s+int|interval(?:\s+(?:year|month|day|hour|minute|second)(?:\s+to\s+(?:year|month|day|hour|minute|second))?)?|[a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\(\s*[a-zA-Z0-9_]+(?:\s*,\s*[a-zA-Z0-9_]+)*\s*\))?(?:\s+(?:unsigned|zerofill|binary|ascii|unicode|with\s+time\s+zone|without\s+time\s+zone|character\s+set\s+[a-zA-Z0-9_]+|charset\s+[a-zA-Z0-9_]+|collate\s+[a-zA-Z0-9_]+))*(?:\s*\[\s*\d*\s*\])*$/i;
 
-/** 类型文本合法性（新建表表单用；非法类型禁止生成 SQL） */
+/** MySQL ENUM/SET 括号后的合法字符集/排序规则修饰词 */
+const ENUM_SET_TRAILING_PATTERN =
+  /^(?:\s+(?:character\s+set\s+[a-zA-Z0-9_]+|charset\s+[a-zA-Z0-9_]+|collate\s+[a-zA-Z0-9_]+|binary|ascii|unicode))*$/i;
+
+/**
+ * 线性校验 MySQL `enum('a', 'b', ...)` / `set('a', 'b', ...)` 字面量列表，
+ * 支持单引号双写 `''` 与反斜杠转义 `\'`，拒绝空列表、未闭合引号及括号外注入片段。
+ */
+function isValidEnumOrSetType(trimmed: string): boolean {
+  const head = /^(?:enum|set)\s*\(/i.exec(trimmed);
+  if (!head) return false;
+
+  let index = head[0].length;
+  let itemCount = 0;
+  const len = trimmed.length;
+
+  while (index < len) {
+    while (index < len && /\s/.test(trimmed[index])) index += 1;
+    // 每一项都必须是以单引号包裹的字符串字面量
+    if (index >= len || trimmed[index] !== "'") return false;
+    index += 1;
+
+    let closed = false;
+    while (index < len) {
+      const ch = trimmed[index];
+      if (ch === "\\") {
+        // MySQL 反斜杠转义：必须存在后续被转义字符
+        if (index + 1 >= len) return false;
+        index += 2;
+        continue;
+      }
+      if (ch === "'") {
+        if (index + 1 < len && trimmed[index + 1] === "'") {
+          // SQL 标准双写单引号转义
+          index += 2;
+          continue;
+        }
+        index += 1;
+        closed = true;
+        break;
+      }
+      index += 1;
+    }
+    if (!closed) return false;
+    itemCount += 1;
+
+    while (index < len && /\s/.test(trimmed[index])) index += 1;
+    if (index >= len) return false;
+    if (trimmed[index] === ",") {
+      index += 1;
+      continue;
+    }
+    if (trimmed[index] === ")") {
+      index += 1;
+      const tail = trimmed.slice(index);
+      return itemCount > 0 && ENUM_SET_TRAILING_PATTERN.test(tail);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/** 类型文本合法性（建表/改表表单用；支持 MySQL enum/set、PG 多词与数组类型，拒绝注入字符） */
 export function isValidDataType(dataType: string): boolean {
-  return DATA_TYPE_PATTERN.test(dataType.trim());
+  const trimmed = dataType.trim();
+  if (!trimmed) return false;
+  if (/^(?:enum|set)\s*\(/i.test(trimmed)) {
+    return isValidEnumOrSetType(trimmed);
+  }
+  return GENERAL_DATA_TYPE_PATTERN.test(trimmed);
 }
 
 /** 新建表表单校验：返回首个错误文案，合法返回 null */
@@ -343,22 +411,43 @@ function isPrimaryColumn(column: ColumnMeta): boolean {
   return column.columnKey === "PRI";
 }
 
+/** 判断存量列是否完全未改动（未改动列不会生成任何 ALTER 语句） */
+function isUnchangedExistingColumn(
+  column: AlterColumnInput,
+  originals: Map<string, ColumnMeta>,
+): boolean {
+  if (!column.originName) return false;
+  const original = originals.get(column.originName.trim().toLowerCase());
+  if (!original) return false;
+  return (
+    original.name === column.name.trim() &&
+    normalizeType(original.dataType) === normalizeType(column.dataType) &&
+    original.nullable === column.nullable &&
+    normalizeDefault(original.defaultValue) === normalizeDefault(column.defaultValue)
+  );
+}
+
 /** 修改表单校验：返回首个错误文案，合法返回 null */
 export function validateAlterTable(input: AlterTableInput): string | null {
   if (!input.table.trim()) return "表名不能为空";
   if (input.columns.length === 0) return "至少需要一列";
+  const originals = new Map(
+    input.original.map((item) => [item.name.toLowerCase(), item]),
+  );
   for (const column of input.columns) {
     if (!column.name.trim()) return "列名不能为空";
-    if (!isValidDataType(column.dataType)) {
+    // 完全未修改的存量列不会拼入任何 ALTER SQL，豁免其服务端原始类型校验，避免冷门扩展类型阻断同表改表
+    if (
+      !isUnchangedExistingColumn(column, originals) &&
+      !isValidDataType(column.dataType)
+    ) {
       return `列「${column.name}」类型不合法：${column.dataType}`;
     }
     if (
       column.originName &&
       column.originName.trim() !== column.name.trim()
     ) {
-      const original = input.original.find(
-        (item) => item.name.toLowerCase() === column.originName!.trim().toLowerCase(),
-      );
+      const original = originals.get(column.originName.trim().toLowerCase());
       if (original && isPrimaryColumn(original)) {
         return `不能重命名主键列「${original.name}」`;
       }

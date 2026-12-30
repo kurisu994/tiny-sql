@@ -94,3 +94,8 @@
 - **全量门禁与文档对齐**：同步更新 `CHANGELOG.md`、`docs/`（77 命令 / 10 事件 / Phase 3 暂缓项）与 `memory-bank/`（`11-db-driver.md` 4,892、`12-tauri-shell.md` 5,882、`20-frontend.md` 8,215，均 `< 9000`）；`just fmt && just check` 全绿（Rust 267 + Vitest 59 文件 453 用例 = 720 通过，0 warnings，Next.js 16.1.6 静态导出通过），主工作区保持在 `v0.10.0-rc1` 未提交状态待用户审阅。
 
 
+## 2026-12-30 — 修复 MySQL `enum(...)` / `set(...)` 在改表弹窗被误判为非法类型
+
+- **根因**：`src/lib/ddl.ts` 原 `DATA_TYPE_PATTERN` 仅允许类型括号内出现数字精度（`\d+(,\d+)*`），导致 MySQL `information_schema.columns.column_type` 返回的 `enum('...')` / `set('...')` 被前端误判为不合法；且 `validateAlterTable` 对未改动的存量列也无条件走白名单校验，直接锁死整张表的「修改表结构」提交。
+- **修复**：新增线性扫描的 `isValidEnumOrSetType`（支持 `''` 与 `\'` 转义及字符集/排序规则修饰词，零 ReDoS 风险，拒绝空列表与括号外注入），扩展 `GENERAL_DATA_TYPE_PATTERN` 覆盖 `double precision`、`interval`、PG 数组 `[]` 与 `schema.type`；`validateAlterTable` 与 `AlterTableDialog` 对完全未改动的存量列豁免前端类型拦截；`SqlPreviewTray` 按 `hint` 自动区分「待填写必填项」与「校验未通过」。`tsc --noEmit` 与 DDL 32 条单测全绿。
+

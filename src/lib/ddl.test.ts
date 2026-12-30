@@ -228,13 +228,36 @@ describe("buildCreateTableSql（FR-251 新建表）", () => {
     expect(validateCreateTable(input())).toBeNull();
   });
 
-  it("isValidDataType 白名单：常规类型通过，注入字符拒绝", () => {
+  it("isValidDataType 白名单：常规类型与 enum/set/多词/数组通过，注入字符拒绝", () => {
     expect(isValidDataType("int")).toBe(true);
     expect(isValidDataType("varchar(255)")).toBe(true);
     expect(isValidDataType("decimal(10, 2)")).toBe(true);
     expect(isValidDataType("int unsigned")).toBe(true);
+    expect(isValidDataType("bigint(20) unsigned zerofill")).toBe(true);
     expect(isValidDataType("timestamp with time zone")).toBe(true);
+    expect(isValidDataType("timestamp(6) with time zone")).toBe(true);
     expect(isValidDataType("character varying(50)")).toBe(true);
+    expect(isValidDataType("character varying(50)[]")).toBe(true);
+    expect(isValidDataType("double precision")).toBe(true);
+    expect(isValidDataType("integer[]")).toBe(true);
+    expect(isValidDataType("public.compliance_level")).toBe(true);
+    expect(isValidDataType("geometry(Point, 4326)")).toBe(true);
+    expect(
+      isValidDataType(
+        "enum('fully_compliant','mostly_compliant','partially_compliant','slightly_non_compliant','non_compliant')",
+      ),
+    ).toBe(true);
+    expect(isValidDataType("enum('it''s', 'a, b', 'c\\'d', '')")).toBe(true);
+    expect(
+      isValidDataType("set('read','write') character set utf8mb4 collate utf8mb4_unicode_ci"),
+    ).toBe(true);
+    expect(isValidDataType("enum()")).toBe(false);
+    expect(isValidDataType("enum('a',)")).toBe(false);
+    expect(isValidDataType("enum('a'); DROP TABLE t")).toBe(false);
+    expect(isValidDataType("enum('a') --")).toBe(false);
+    expect(isValidDataType("enum(1, 2)")).toBe(false);
+    expect(isValidDataType("int DEFAULT 0")).toBe(false);
+    expect(isValidDataType("int NOT NULL")).toBe(false);
     expect(isValidDataType("int); DROP")).toBe(false);
     expect(isValidDataType("int --")).toBe(false);
     expect(isValidDataType("")).toBe(false);
@@ -272,6 +295,35 @@ describe("buildAlterTableStatements（FR-253 修改表）", () => {
       ...overrides,
     };
   }
+
+  it("MySQL：含 enum/set 列与存量未改动列可正常改表，修改 enum 候选值生成 MODIFY COLUMN", () => {
+    const enumType =
+      "enum('fully_compliant','mostly_compliant','partially_compliant','slightly_non_compliant','non_compliant')";
+    const nextEnumType =
+      "enum('fully_compliant','mostly_compliant','partially_compliant','non_compliant')";
+    const base: AlterTableInput = {
+      driver: "mysql",
+      mysqlMajor: 8,
+      database: "fw_agreas",
+      table: "quality_check_details",
+      original: [
+        col({ name: "id", dataType: "bigint", nullable: false, columnKey: "PRI" }),
+        col({ name: "compliance_level", dataType: enumType, nullable: true }),
+        col({ name: "exotic_col", dataType: "vendor_type(1, 'raw')", nullable: true }),
+      ],
+      columns: [
+        alterCol("id", { dataType: "bigint", nullable: false }),
+        alterCol("compliance_level", { dataType: nextEnumType, nullable: true }),
+        alterCol("exotic_col", { dataType: "vendor_type(1, 'raw')", nullable: true }),
+        alterCol(null, { name: "remark", dataType: "varchar(255)", nullable: true }),
+      ],
+    };
+    expect(validateAlterTable(base)).toBeNull();
+    expect(buildAlterTableSql(base)).toBe(
+      "ALTER TABLE `fw_agreas`.`quality_check_details` ADD COLUMN `remark` varchar(255);\n" +
+        `ALTER TABLE \`fw_agreas\`.\`quality_check_details\` MODIFY COLUMN \`compliance_level\` ${nextEnumType};`,
+    );
+  });
 
   it("无变更时输出空序列", () => {
     expect(buildAlterTableStatements(mysqlInput())).toEqual([]);
